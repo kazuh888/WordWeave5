@@ -1,0 +1,175 @@
+{
+  "schemaVersion": 1,
+  "summaryOnly": true,
+  "accepted": false,
+  "trialA": {
+    "id": "repeat-u2-a",
+    "exit": 2,
+    "complete": false,
+    "frequency": 10000000,
+    "processTimesFrom": "claim",
+    "processes": [
+      {
+        "name": "record",
+        "exit": 2,
+        "enrolled": true,
+        "active": 0,
+        "eof": [
+          true,
+          true
+        ],
+        "reason": null,
+        "peakBytes": 166883328,
+        "startMs": 270.7962,
+        "endMs": 10510.9944
+      },
+      {
+        "name": "report",
+        "exit": 2,
+        "enrolled": true,
+        "active": 0,
+        "eof": [
+          true,
+          true
+        ],
+        "reason": null,
+        "peakBytes": 152842240,
+        "startMs": 455.3884,
+        "endMs": 10439.801
+      },
+      {
+        "name": "launch",
+        "exit": 1,
+        "enrolled": true,
+        "active": 0,
+        "eof": [
+          true,
+          true
+        ],
+        "reason": null,
+        "peakBytes": 138625024,
+        "startMs": 565.8816,
+        "endMs": 10367.9577
+      },
+      {
+        "name": "verify",
+        "exit": 1,
+        "enrolled": true,
+        "active": 0,
+        "eof": [
+          true,
+          true
+        ],
+        "reason": null,
+        "peakBytes": 122982400,
+        "startMs": 771.6345,
+        "endMs": 10298.9106
+      },
+      {
+        "name": "controller",
+        "exit": 2,
+        "enrolled": true,
+        "active": 0,
+        "eof": [
+          true,
+          true
+        ],
+        "reason": null,
+        "peakBytes": 107192320,
+        "startMs": 943.0179,
+        "endMs": 10217.1353
+      },
+      {
+        "name": "pwsh",
+        "exit": 2,
+        "enrolled": true,
+        "active": 0,
+        "eof": [
+          true,
+          true
+        ],
+        "reason": "deadline",
+        "peakBytes": 90263552,
+        "startMs": 1189.8503,
+        "endMs": 10134.2659
+      }
+    ],
+    "collector": {
+      "pwshStartMs": 77.0018,
+      "jobEndMs": 9021.4174,
+      "failure": {
+        "message": "input deadline",
+        "type": "ValueError"
+      },
+      "reserved": [
+        "CollectorCopy-Base"
+      ],
+      "missing": [
+        "CollectorCopy-Base/raw.json",
+        "CollectorCopy-Base/result.json"
+      ],
+      "notRun": [
+        "CollectorCopy-Help",
+        "CollectorCopy-Reserved",
+        "AssertionsCopy-Base",
+        "AssertionsCopy-Help",
+        "AssertionsCopy-Reserved"
+      ],
+      "receipts": 0,
+      "permits": 0,
+      "diagnostics": null,
+      "analyzerException": null
+    },
+    "evidence": {
+      "claim.json": {
+        "bytes": 127,
+        "sha256": "51550C97AE8C263EA05F6E9CAC9CFDADFDEECD5AB5BAA118B725506EE593E8A4"
+      },
+      "finish.json": {
+        "bytes": 796,
+        "sha256": "83DDC4363690003673D3A29BF500A6D64E7FDE08C183F472A0D98D24CAC62AED"
+      },
+      "request.json": {
+        "bytes": 2380,
+        "sha256": "65FD876640389CAA15C7E0D1402BEB30210022CA51B45E0D3A44ED52892FBC9C"
+      },
+      "runtime/terminal.json": {
+        "bytes": 608,
+        "sha256": "3602A518CD837F6975EE29E3DB29EA3116B8FC5EA430997E7B7B680998A394D4"
+      },
+      "stage3/repeat-u2-a/launch.json": {
+        "bytes": 4643,
+        "sha256": "891DF4D2AF23F5E8AE18A356767203A0C31EDBFE4E056E2692AB81BDAC06031B"
+      },
+      "stage3/repeat-u2-a/manifest.json": {
+        "bytes": 29976,
+        "sha256": "154AD768B55CA44F4946929ED35235A191941E8FD49870C95B2326DF77E860BF"
+      },
+      "stage3/repeat-u2-a/outer.json": {
+        "bytes": 489,
+        "sha256": "B1AB0DCF323FA06FA097C6F4A4009F6F93881A0E47AD5ED9C094C3CA21883C4D"
+      },
+      "stage3/repeat-u2-a/reserved.json": {
+        "bytes": 643,
+        "sha256": "89B787300ECE7D84183BDE6E4B692EE12755A01159D1585481320C67FFA19035"
+      },
+      "stage3/repeat-u2-a/run-01/collection.json": {
+        "bytes": 957,
+        "sha256": "D96B99345CB1959FE4FC7EBA23BDD3CCAAE982E976D5DB52AFE1308ADC9D7B37"
+      },
+      "stage3/repeat-u2-a/run-01/CollectorCopy.process.json": {
+        "bytes": 873,
+        "sha256": "208AAE1BDFA9068E27B24887DEBCACEFB2783AEBBAB208A87B4DAAC9FE8DD1DC"
+      },
+      "stage3/repeat-u2-a/witness.json": {
+        "bytes": 4312,
+        "sha256": "BF22D6DC4D1B62EC8EB6D537BC9351A3DADE6CCEA21E1405EA38989C45351403"
+      }
+    }
+  },
+  "trialB": {
+    "id": "repeat-u2-b",
+    "status": "NotRun",
+    "manifest": "674401170DE7394827AC7A3FF2F69F9890062D08EDB19AA3C1953F11B56960EB"
+  }
+}
