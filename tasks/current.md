@@ -1,14 +1,14 @@
 # 現在のタスク要約
 
-更新：2026-10-24。これは再開用の索引である。旧経過・完全SHA・コマンド・承認原文は下表の正本を必要時だけ参照する。
+更新：2026-12-12。これは再開用の索引である。旧経過・完全SHA・コマンド・承認原文は下表の正本を必要時だけ参照する。
 
 ## 目標と現在の範囲
 
 ACOUSTIC-HISTORY-001：原音・固定例文・音響解析・Qwen助言を保存し、同条件の履歴をグラフ・表・再生で比較する。WordWeave5と単独音読ツールは共通ライブラリを利用する。現在はET3の安全な試用EXE提供に向けた検証中であり、機能全体・試用提供とも未完了である。
 
-現在の単一工程は、利用者承認済みPSSAエラー採取方式の限定見直しである。規則・失敗判定を維持した設計／独立レビュー／必要な検証手順修正までを対象とする。元33入力・実OS ENV01・compile・製品EXE/buildは今回未解除である。
+今回の検査方式は次版Collectorと固定Assertionsの2入力に限定して採用した。[テストと判定根拠の保存版](PSSA-PRESERVE-001/README.md)と[検査結果](PSSA-PRESERVE-001/results.md)を参照。次工程はこの2入力の反復検査である。元33入力、実OS ENV01、製品試用、Rust保存OS5は未実施である。
 
-## 確認済み・未解決
+## 保全前の経緯と未解決事項
 
 - Save closure内のGet-CapHash解決失敗を診断し、同義BCL SHA式への一行修正後、新C01は固定11期待PASSとなった。
 - 最新caseobs一回はC01 PASS／C02 Unexpected／残18 NotRun、実PSSA両roleはNotRun、exit2／retry0である。C02はordinary0／unknown1、PipelineとrecordRefs実型はList<Object>、primaryErrorは取得済みnullだった。観測全体はPartialであり、state固有欠測2とtruncated=null契約不適合を保持する。
@@ -17,7 +17,7 @@ ACOUSTIC-HISTORY-001：原音・固定例文・音響解析・Qwen助言を保�
 - 元Assertions AFA82E80…のPSSA1.25内部NullReference、旧UNKNOWN-DESCENDANT／旧cancel原因は未解決である。過去の診断成功・局所PASSを別gateへ転用しない。
 - 候補保存点da1f701までGitHubへ反映済み、ブランチはcodex/development-agent-team。最新identity原証拠の復元patchB44BCDC9…は独立保存Pre PASS、後続解除不可を維持する。実際のHEADとdirty状態は必ずgitで確認する。
 
-## 次のアクション
+## 過去の再開手順（旧判定の記録）
 
 1. 原証拠保存は完了。設計7ED8371B…の14箇所だけを是正した新Test（CAP/typed-output-7c98c831-f8e8-42d3-91b9-60b54c1d11a2、688FED51…/97363bytes）は独立code Pre PASS、逆適用AB7E全bytes/BOM一致。3配列式の空/1/65入力の別9回帰もPASS、CAP対象実行0である。
 2. canonical新B727443AE…／R259BAEA7…（cmd1BDBAFED…）は独立binding Pre PASS。復元patch02C62D34…は新9節と旧alias3件の全bytes/SHA一致、独立復元Pre PASS。親freeze60043B77…を作成済みである。

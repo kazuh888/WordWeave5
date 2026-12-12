@@ -1,0 +1,776 @@
+{
+  "schemaVersion": 1,
+  "head": "981ab314a386aa8c5ddd5d1677cf2b0a7b345b91",
+  "inventory": {
+    "bytes": 36846,
+    "sha256": "9EC82496ADA1C9F1AF52EDA739FED07964F576FAFA116ADF99D0A470BE6F1335"
+  },
+  "historicalOnly": true,
+  "previous": [
+    {
+      "path": "tasks/PSSA-NRE-INVESTIGATION-001/results.md",
+      "bytes": 13688,
+      "sha256": "EC3EB2E711C2F1D5C87ACA81EE1A6DDF4FC21B5F68F1FD2C355476B25CC62C0B"
+    },
+    {
+      "path": "tasks/PSSA-C06-SUPPLEMENT-001/results.md",
+      "bytes": 5394,
+      "sha256": "8030945A5855689E700B06B492DEFB3FE5220E83828B5E37B01FA6943940D75E"
+    },
+    {
+      "path": "tasks/PSSA-QUALIFICATION-V2-001/results.md",
+      "bytes": 4884,
+      "sha256": "14DFDBD0B70042CFB9676A3142610508B3DF83DC9553608AAB4B93C3CC8722C5"
+    }
+  ],
+  "synthetic": {
+    "cases": [
+      {
+        "id": "C01",
+        "expectations": 11,
+        "matched": true,
+        "caseMs": 1121.6346
+      },
+      {
+        "id": "C02",
+        "expectations": 10,
+        "matched": true,
+        "caseMs": 148.6681
+      },
+      {
+        "id": "C03",
+        "expectations": 10,
+        "matched": true,
+        "caseMs": 47.2493
+      },
+      {
+        "id": "C04",
+        "expectations": 10,
+        "matched": true,
+        "caseMs": 61.637
+      },
+      {
+        "id": "C05",
+        "expectations": 10,
+        "matched": true,
+        "caseMs": 47.4645
+      },
+      {
+        "id": "C06",
+        "expectations": 11,
+        "matched": true,
+        "caseMs": 539.8161
+      },
+      {
+        "id": "C07",
+        "expectations": 14,
+        "matched": true,
+        "caseMs": 199.3091
+      },
+      {
+        "id": "C08",
+        "expectations": 13,
+        "matched": true,
+        "caseMs": 41.1024
+      },
+      {
+        "id": "C09",
+        "expectations": 6,
+        "matched": true,
+        "caseMs": 44.2106
+      },
+      {
+        "id": "C10",
+        "expectations": 5,
+        "matched": true,
+        "caseMs": 62.9441
+      },
+      {
+        "id": "C11",
+        "expectations": 9,
+        "matched": true,
+        "caseMs": 45.7562
+      },
+      {
+        "id": "C12",
+        "expectations": 7,
+        "matched": true,
+        "caseMs": 83.2829
+      },
+      {
+        "id": "C13",
+        "expectations": 6,
+        "matched": true,
+        "caseMs": 79.0312
+      },
+      {
+        "id": "C14",
+        "expectations": 3,
+        "matched": true,
+        "caseMs": 39.4532
+      },
+      {
+        "id": "C15",
+        "expectations": 4,
+        "matched": true,
+        "caseMs": 31.4601
+      },
+      {
+        "id": "C16",
+        "expectations": 5,
+        "matched": true,
+        "caseMs": 211.6716
+      },
+      {
+        "id": "C17",
+        "expectations": 7,
+        "matched": true,
+        "caseMs": 661.4324
+      },
+      {
+        "id": "C18",
+        "expectations": 4,
+        "matched": true,
+        "caseMs": 31.861
+      },
+      {
+        "id": "C19",
+        "expectations": 5,
+        "matched": true,
+        "caseMs": 47.6765
+      },
+      {
+        "id": "C20",
+        "expectations": 10,
+        "matched": true,
+        "caseMs": 44.8658
+      }
+    ],
+    "c06": {
+      "direct": 11,
+      "copy": 10,
+      "rejected": "primaryIdentity"
+    },
+    "evidence": [
+      {
+        "path": "tasks/PSSA-PIPELINE-V2-001/stage1-full/run-01/stdout.txt",
+        "bytes": 41673,
+        "sha256": "4710F28E7368D94E4459C6BE4CFBA89548905DD210318E6E42AAC8543E7E7FD9"
+      },
+      {
+        "path": "tasks/PSSA-PIPELINE-V2-001/stage1-full/run-01/run.json",
+        "bytes": 1335,
+        "sha256": "0A5317C2EF27241F6529790D5CA5667CD5DEB2895B0534B543D341CCEBB6FB2E"
+      },
+      {
+        "path": "tasks/PSSA-PIPELINE-V2-001/stage1-full/runner.json",
+        "bytes": 347,
+        "sha256": "9F8D7AA9EEF23991C49AA27EDF73F8A2B36B3F8D85D34FB8998CF574C5C9F958"
+      },
+      {
+        "path": "tasks/PSSA-PIPELINE-V2-001/stage1-full/results.md",
+        "bytes": 1109,
+        "sha256": "E20841F7D6C03C5359DFFB238AAEA228A10DCD24A7E8CEEEB2E98D54B5CACCFB"
+      }
+    ]
+  },
+  "controls": [
+    {
+      "mode": "split",
+      "fixture": "a",
+      "counts": {},
+      "fields": 11,
+      "multisetEqual": true,
+      "sources": [
+        {
+          "path": "tasks/PSSA-PIPELINE-V2-001/stage2/split-a/verified.json",
+          "bytes": 9076,
+          "sha256": "BD1311D2A25C0EA9B8BDEC735B994CE8B7CC35D2FBBDC7162AA614E84F735BC2"
+        },
+        {
+          "path": "tasks/PSSA-PIPELINE-V2-001/stage2/full-a/verified.json",
+          "bytes": 9136,
+          "sha256": "B9C6D3B1AE2D80D244090847A7418053153CD306C232395CEDF7A76143E351CB"
+        }
+      ]
+    },
+    {
+      "mode": "split",
+      "fixture": "b",
+      "counts": {
+        "PSAvoidUsingWriteHost": 2,
+        "PSReservedCmdletChar": 1,
+        "PSProvideCommentHelp": 1
+      },
+      "fields": 11,
+      "multisetEqual": true,
+      "sources": [
+        {
+          "path": "tasks/PSSA-PIPELINE-V2-001/stage2/split-b/verified.json",
+          "bytes": 11780,
+          "sha256": "6E0C305FBB5068D83D95A4B81E8CA4FE716BA8CDB6537BB72F28EFD491FA1143"
+        },
+        {
+          "path": "tasks/PSSA-PIPELINE-V2-001/stage2/full-b/verified.json",
+          "bytes": 11839,
+          "sha256": "B32EF62641C46B9F5590D09C07951D4AA39B513E993578C49387F74C51A07D52"
+        }
+      ]
+    },
+    {
+      "mode": "serial",
+      "fixture": "a",
+      "counts": {},
+      "fields": 11,
+      "multisetEqual": true,
+      "sources": [
+        {
+          "path": "tasks/PSSA-PIPELINE-V2-001/stage3/serial-a/run-01/a.json",
+          "bytes": 2994,
+          "sha256": "2EBB056D987E40F40753F4BC69C95BDA3CC40B3DACAEA6E2D16664CE5649474F"
+        },
+        {
+          "path": "tasks/PSSA-PIPELINE-V2-001/stage3/serial-full-a/run-01/a.json",
+          "bytes": 1370,
+          "sha256": "0C7DE7C2AD21424A202425D24A19996DED3C85DB380F74BB0D22CFD5FD1B5DD1"
+        }
+      ]
+    },
+    {
+      "mode": "serial",
+      "fixture": "b",
+      "counts": {
+        "PSAvoidUsingWriteHost": 2,
+        "PSReservedCmdletChar": 1,
+        "PSProvideCommentHelp": 1
+      },
+      "fields": 11,
+      "multisetEqual": true,
+      "sources": [
+        {
+          "path": "tasks/PSSA-PIPELINE-V2-001/stage3/serial-b/run-01/b.json",
+          "bytes": 5835,
+          "sha256": "7EA55EE808FCE8E2DF4D55C4ECD8883DD350A31F890F48ED049FF03213441EAB"
+        },
+        {
+          "path": "tasks/PSSA-PIPELINE-V2-001/stage3/serial-full-b/run-01/b.json",
+          "bytes": 4204,
+          "sha256": "607F7ABDC5C96954FE5BF473DC08571216CD013AB66F3FC9C3C8333385436F6B"
+        }
+      ]
+    }
+  ],
+  "formal": [
+    {
+      "run": "PV2-formal",
+      "accepted": false,
+      "complete": false,
+      "firstFailure": {
+        "message": "input deadline",
+        "type": "ValueError"
+      },
+      "notRun": [
+        "CollectorCopy-Help",
+        "CollectorCopy-Reserved",
+        "AssertionsCopy-Base",
+        "AssertionsCopy-Help",
+        "AssertionsCopy-Reserved"
+      ],
+      "inputs": [
+        {
+          "id": "CollectorCopy",
+          "passes": [
+            {
+              "mode": "Base",
+              "counts": {
+                "engineOccurrences": 0,
+                "signal": 0,
+                "engineGroups": 0,
+                "unknown": 0,
+                "ordinary": 0,
+                "auxiliary": 0
+              },
+              "flags": {
+                "moduleReady": true,
+                "invokeReturned": true,
+                "postBindingsMatched": true,
+                "captureComplete": true,
+                "savedWithinDeadline": true,
+                "invokeStarted": true
+              },
+              "saves": {
+                "raw": {
+                  "bytes": 918,
+                  "sha256": "947529829DEED9F046B5886DEEC4B68F4986F86CDE1F7F09F481E46E6D2FB94B"
+                },
+                "result": {
+                  "bytes": 1407,
+                  "sha256": "8EACB4D713FCFFC562840CCA37475472B221232E5DE690C91E0B8B4CF4AE2434"
+                }
+              }
+            }
+          ],
+          "permits": 0,
+          "processExit": 2,
+          "processEvidence": {
+            "path": "tasks/PSSA-PIPELINE-V2-001/stage3/formal/run-01/CollectorCopy.process.json",
+            "bytes": 2544,
+            "sha256": "22BB94ABA84CE55CC66FC6177521E3FF60C8CE92FB44A3AF4DD2D6E570E82223"
+          }
+        }
+      ],
+      "evidence": [
+        {
+          "path": "tasks/PSSA-PIPELINE-V2-001/stage3/formal/manifest.json",
+          "bytes": 21727,
+          "sha256": "9FB0911A648D907EF156FBEB01EEB3373E8CBF06B138BC14E4C54DEC8E0AF1B9"
+        },
+        {
+          "path": "tasks/PSSA-PIPELINE-V2-001/stage3/formal/run-01/collection.json",
+          "bytes": 1342,
+          "sha256": "55D1A8F7621ECA3BAADBAABAE7A0DB287236FCC0636D3DA27BCDD91716492F1A"
+        },
+        {
+          "path": "tasks/PSSA-PIPELINE-V2-001/stage3-formal/terminal.json",
+          "bytes": 609,
+          "sha256": "17FEC0DCE6B544C50AEC64E72D29305D53914232004C3986ACB2254E3FB545F2"
+        },
+        {
+          "path": "tasks/PSSA-PIPELINE-V2-001/stage3-formal/results.md",
+          "bytes": 2883,
+          "sha256": "5AC9B03AE0C85D35A16C7F9722612E0B81BD59F12C2DAD312D1A72E0C4AE5297"
+        }
+      ]
+    },
+    {
+      "run": "PV2-formal-r1",
+      "accepted": false,
+      "complete": false,
+      "firstFailure": {
+        "message": "input deadline",
+        "type": "ValueError"
+      },
+      "notRun": [
+        "AssertionsCopy-Base",
+        "AssertionsCopy-Help",
+        "AssertionsCopy-Reserved"
+      ],
+      "inputs": [
+        {
+          "id": "CollectorCopy",
+          "passes": [
+            {
+              "mode": "Base",
+              "counts": {
+                "engineOccurrences": 0,
+                "unknown": 0,
+                "engineGroups": 0,
+                "auxiliary": 0,
+                "ordinary": 0,
+                "signal": 0
+              },
+              "flags": {
+                "postBindingsMatched": true,
+                "invokeStarted": true,
+                "savedWithinDeadline": true,
+                "invokeReturned": true,
+                "moduleReady": true,
+                "captureComplete": true
+              },
+              "saves": {
+                "raw": {
+                  "bytes": 921,
+                  "sha256": "5ECD9FD67C0AD4A4A1A8FCDDF812B95354A4873F47EA21185F7819CA4BB7EDF4"
+                },
+                "result": {
+                  "bytes": 1413,
+                  "sha256": "BEF200A79D5555B4F028D2AB08EEF51CB07B1FD86BD94E11C99D3F86BC6A328B"
+                }
+              }
+            },
+            {
+              "mode": "Help",
+              "counts": {
+                "engineOccurrences": 0,
+                "unknown": 0,
+                "engineGroups": 0,
+                "auxiliary": 0,
+                "ordinary": 0,
+                "signal": 0
+              },
+              "flags": {
+                "postBindingsMatched": true,
+                "invokeStarted": true,
+                "savedWithinDeadline": true,
+                "invokeReturned": true,
+                "moduleReady": true,
+                "captureComplete": true
+              },
+              "saves": {
+                "raw": {
+                  "bytes": 896,
+                  "sha256": "9AAE05A933A346DCBBBF205E4D2F7A571DA714102A81E9395C8011EC90C894E8"
+                },
+                "result": {
+                  "bytes": 1388,
+                  "sha256": "22C99DCF61EDC3EA6F1BA59A91F89215E3682387226785AE905F10833A6DDA81"
+                }
+              }
+            },
+            {
+              "mode": "Reserved",
+              "counts": {
+                "engineOccurrences": 0,
+                "unknown": 0,
+                "engineGroups": 0,
+                "auxiliary": 0,
+                "ordinary": 0,
+                "signal": 0
+              },
+              "flags": {
+                "postBindingsMatched": true,
+                "invokeStarted": true,
+                "savedWithinDeadline": true,
+                "invokeReturned": true,
+                "moduleReady": true,
+                "captureComplete": true
+              },
+              "saves": {
+                "raw": {
+                  "bytes": 900,
+                  "sha256": "C7EC4F4E159559072C8B392430713584317C956DCB489D6CF0BAC617237B2E94"
+                },
+                "result": {
+                  "bytes": 1396,
+                  "sha256": "F66D9EC90B7F8321FA19B5E405407C9C56D38FDB409DFA27D0515E17FD20FE95"
+                }
+              }
+            }
+          ],
+          "permits": 2,
+          "processExit": 0,
+          "processEvidence": {
+            "path": "tasks/PSSA-PIPELINE-V2-001/stage3/formal-r1/run-01/CollectorCopy.process.json",
+            "bytes": 6501,
+            "sha256": "C3FEF3E9ED9230BCBB521593FB44D02070E9A16C8B71CB711A468ACC0BBAD023"
+          }
+        }
+      ],
+      "evidence": [
+        {
+          "path": "tasks/PSSA-PIPELINE-V2-001/stage3/formal-r1/manifest.json",
+          "bytes": 21962,
+          "sha256": "2B84514BD801AB20381A292C5D00F6504978144997C1CC95086F112298506CCE"
+        },
+        {
+          "path": "tasks/PSSA-PIPELINE-V2-001/stage3/formal-r1/run-01/collection.json",
+          "bytes": 2346,
+          "sha256": "0397C07AF5D7CFE393CF286F0208760B5411CBE89E446AAC8DFF381F2599BBDA"
+        },
+        {
+          "path": "tasks/PSSA-PIPELINE-V2-001/stage3-formal-r1/terminal.json",
+          "bytes": 612,
+          "sha256": "8F29530D9CCDDF8CC5291EF29AFFDD49DB2EB62A42155BCAA97E6746AB8497E4"
+        },
+        {
+          "path": "tasks/PSSA-PIPELINE-V2-001/stage3-formal-r1/results.md",
+          "bytes": 2496,
+          "sha256": "72CD805B7E52E61E03BC193EA3BB1F5EFB26E245725E1FFA3B696A4389FE2445"
+        }
+      ]
+    },
+    {
+      "run": "PV2-formal-r2",
+      "accepted": true,
+      "complete": true,
+      "firstFailure": null,
+      "notRun": [],
+      "inputs": [
+        {
+          "id": "CollectorCopy",
+          "passes": [
+            {
+              "mode": "Base",
+              "counts": {
+                "unknown": 0,
+                "ordinary": 0,
+                "signal": 0,
+                "auxiliary": 0,
+                "engineGroups": 0,
+                "engineOccurrences": 0
+              },
+              "flags": {
+                "invokeReturned": true,
+                "moduleReady": true,
+                "invokeStarted": true,
+                "savedWithinDeadline": true,
+                "postBindingsMatched": true,
+                "captureComplete": true
+              },
+              "saves": {
+                "raw": {
+                  "bytes": 921,
+                  "sha256": "9FC113C31FCFF13BCCE3A9637605C0913FA791527CCF0BC759625F215DBFE419"
+                },
+                "result": {
+                  "bytes": 1413,
+                  "sha256": "2FCFDC2EE7763EC6CFCE082213CB2A7BAC7B7A81D206EC1E0D85904E94D2B711"
+                }
+              }
+            },
+            {
+              "mode": "Help",
+              "counts": {
+                "unknown": 0,
+                "ordinary": 0,
+                "signal": 0,
+                "auxiliary": 0,
+                "engineGroups": 0,
+                "engineOccurrences": 0
+              },
+              "flags": {
+                "invokeReturned": true,
+                "moduleReady": true,
+                "invokeStarted": true,
+                "savedWithinDeadline": true,
+                "postBindingsMatched": true,
+                "captureComplete": true
+              },
+              "saves": {
+                "raw": {
+                  "bytes": 896,
+                  "sha256": "981FCAD2C184E262B8B02579A9848EFDAF4D71DB957508E69171B90124C5C474"
+                },
+                "result": {
+                  "bytes": 1388,
+                  "sha256": "7F611830EF0FF63A5A76DE75385DF9A8A83D622A5D7B5375EDBB7577FBEDCDAA"
+                }
+              }
+            },
+            {
+              "mode": "Reserved",
+              "counts": {
+                "unknown": 0,
+                "ordinary": 0,
+                "signal": 0,
+                "auxiliary": 0,
+                "engineGroups": 0,
+                "engineOccurrences": 0
+              },
+              "flags": {
+                "invokeReturned": true,
+                "moduleReady": true,
+                "invokeStarted": true,
+                "savedWithinDeadline": true,
+                "postBindingsMatched": true,
+                "captureComplete": true
+              },
+              "saves": {
+                "raw": {
+                  "bytes": 900,
+                  "sha256": "4FEFB9D664F595883FDCE4FDEC125963E74F0D3A1F99206592E8583D50FC5E10"
+                },
+                "result": {
+                  "bytes": 1396,
+                  "sha256": "FC27DC981F48EF086C65F414EF0603EA5CDB0624FE399466E31023E86E441194"
+                }
+              }
+            }
+          ],
+          "permits": 2,
+          "processExit": 0,
+          "processEvidence": {
+            "path": "tasks/PSSA-PIPELINE-V2-001/stage3/formal-r2/run-01/CollectorCopy.process.json",
+            "bytes": 6501,
+            "sha256": "A16E30BFD7F9FC6036085C883B601506E3A5BEE00F81D00251B405A58BE3C77E"
+          },
+          "workMs": 7544.9557,
+          "savedMs": 7579.8433,
+          "summary": {
+            "path": "tasks/PSSA-PIPELINE-V2-001/stage3/formal-r2/run-01/CollectorCopy.json",
+            "bytes": 3059,
+            "sha256": "166E50AB9355EC76E851F23B1A9F7DE55484699095DD60B0DE1B7B408FB3502F"
+          }
+        },
+        {
+          "id": "AssertionsCopy",
+          "passes": [
+            {
+              "mode": "Base",
+              "counts": {
+                "engineOccurrences": 0,
+                "engineGroups": 0,
+                "auxiliary": 0,
+                "signal": 0,
+                "ordinary": 0,
+                "unknown": 0
+              },
+              "flags": {
+                "invokeStarted": true,
+                "moduleReady": true,
+                "postBindingsMatched": true,
+                "captureComplete": true,
+                "invokeReturned": true,
+                "savedWithinDeadline": true
+              },
+              "saves": {
+                "raw": {
+                  "bytes": 930,
+                  "sha256": "7FFFD4B6F08D0FF612717A903659B5B66FE56F889372850D6BAC2191DBA126CC"
+                },
+                "result": {
+                  "bytes": 1423,
+                  "sha256": "F823AC239F8DFF54A8927F6BECA40BD66D118160FBD3789ECFEF5290CFE0F6F5"
+                }
+              }
+            },
+            {
+              "mode": "Help",
+              "counts": {
+                "engineOccurrences": 0,
+                "engineGroups": 0,
+                "auxiliary": 0,
+                "signal": 0,
+                "ordinary": 0,
+                "unknown": 0
+              },
+              "flags": {
+                "invokeStarted": true,
+                "moduleReady": true,
+                "postBindingsMatched": true,
+                "captureComplete": true,
+                "invokeReturned": true,
+                "savedWithinDeadline": true
+              },
+              "saves": {
+                "raw": {
+                  "bytes": 905,
+                  "sha256": "0BE9FDECB96CF870C0D4DF43A96481C85411CCD8F5A88D753384B10255C2A483"
+                },
+                "result": {
+                  "bytes": 1398,
+                  "sha256": "129ABBA6906B26D1F1DA9676CED9FD2ECD2E14F7F71A5BA806631045645FC0D1"
+                }
+              }
+            },
+            {
+              "mode": "Reserved",
+              "counts": {
+                "engineOccurrences": 0,
+                "engineGroups": 0,
+                "auxiliary": 0,
+                "signal": 0,
+                "ordinary": 0,
+                "unknown": 0
+              },
+              "flags": {
+                "invokeStarted": true,
+                "moduleReady": true,
+                "postBindingsMatched": true,
+                "captureComplete": true,
+                "invokeReturned": true,
+                "savedWithinDeadline": true
+              },
+              "saves": {
+                "raw": {
+                  "bytes": 909,
+                  "sha256": "9BC0C964F22072F69BCC5B91E668CFFB34E74C8F4B358196AE640575678C5AEA"
+                },
+                "result": {
+                  "bytes": 1406,
+                  "sha256": "6FA36B00247B3C02A9495D3AA42C1E1D83C72E55CA9F9DC50FF3EA45D11A1E84"
+                }
+              }
+            }
+          ],
+          "permits": 2,
+          "processExit": 0,
+          "processEvidence": {
+            "path": "tasks/PSSA-PIPELINE-V2-001/stage3/formal-r2/run-01/AssertionsCopy.process.json",
+            "bytes": 6508,
+            "sha256": "D5D324624C0545ABC9F40EA49F104EBB97ABAA2A5BEAE0DE2B6826F75B094C6D"
+          },
+          "workMs": 4560.4816,
+          "savedMs": 4602.9513,
+          "summary": {
+            "path": "tasks/PSSA-PIPELINE-V2-001/stage3/formal-r2/run-01/AssertionsCopy.json",
+            "bytes": 3064,
+            "sha256": "D6FD55A08B3E9408402F5FC0911ACD2D21FDD8D84916E58457B22F750DD0893E"
+          }
+        }
+      ],
+      "evidence": [
+        {
+          "path": "tasks/PSSA-PIPELINE-V2-001/stage3/formal-r2/manifest.json",
+          "bytes": 21962,
+          "sha256": "B4D615EAF72BCB716D244A1FD4DCABA9E79CB585F0B1EB6567EA40065ABA339E"
+        },
+        {
+          "path": "tasks/PSSA-PIPELINE-V2-001/stage3/formal-r2/run-01/collection.json",
+          "bytes": 1521,
+          "sha256": "FB4D204AF78E908723CE021D5A78852404AE352F539D195C92716C5ACFEF1112"
+        },
+        {
+          "path": "tasks/PSSA-PIPELINE-V2-001/stage3-formal-r2/terminal.json",
+          "bytes": 2670,
+          "sha256": "3EA344282C6B1C773A6CEF6141ADADD772991575414AE110C3284D363D950FC1"
+        },
+        {
+          "path": "tasks/PSSA-PIPELINE-V2-001/stage3-formal-r2/results.md",
+          "bytes": 4427,
+          "sha256": "7DCDF5CC63C1F257C8DCB13336BD82A6B78C171A39F6A5FBC1ECB15E8BAF692E"
+        }
+      ]
+    }
+  ],
+  "accepted": {
+    "contract": "PV2-serial-v1",
+    "run": "PV2-formal-r2",
+    "attempts": 6,
+    "permits": 4,
+    "count": 0,
+    "elapsedMs": 13277.9234,
+    "evidence": [
+      {
+        "path": "tasks/PSSA-PIPELINE-V2-001/stage3/formal-r2/verified.json",
+        "bytes": 749,
+        "sha256": "6CFCF5A330A13C13A7C2C3B14E3625FD6EEFDE572B0239A745854518A23DBACE"
+      },
+      {
+        "path": "tasks/PSSA-PIPELINE-V2-001/stage3/formal-r2/final.json",
+        "bytes": 985,
+        "sha256": "B9EF6D58DD9F6F37EBBC40F3F2C8F9231A70EFE62DAFD8162FF81C708449D9D0"
+      },
+      {
+        "path": "tasks/PSSA-PIPELINE-V2-001/stage3/formal-r2/witness.json",
+        "bytes": 1789,
+        "sha256": "FE52199FBFBAF9F976F09599D1EDD90A3A7198825A0A8B8F5D7CFC0658A6FDF8"
+      },
+      {
+        "path": "tasks/PSSA-PIPELINE-V2-001/stage3/formal-r2/launch.json",
+        "bytes": 2276,
+        "sha256": "3473726865C25DD1ADA106B71426AC9B7C1047AEAF4B07A685804E0BAC3264E0"
+      },
+      {
+        "path": "tasks/PSSA-PIPELINE-V2-001/stage3/formal-r2/outer.json",
+        "bytes": 536,
+        "sha256": "DB3E0C2B302258CA5D4A69F135C5D58E1E8B85FBB4D9D86557523164D312CE23"
+      },
+      {
+        "path": "tasks/PSSA-PIPELINE-V2-001/stage3-formal-r2/run-report.md",
+        "bytes": 3368,
+        "sha256": "F5C0D5BB6A993B9A09633E4CEAC94CA77AEAD1DCF87E3A2A3CA36E3C9002811E"
+      },
+      {
+        "path": "tasks/PSSA-PIPELINE-V2-001/stage4/decision.md",
+        "bytes": 6155,
+        "sha256": "938C3D270CCDE48E0B37BCA4712AFC80328761A6054D382B80CD6BD8571F31B4"
+      },
+      {
+        "path": "tasks/PSSA-PIPELINE-V2-001/stage2/job-control.json",
+        "bytes": 1030,
+        "sha256": "59D35D0964A8F5F5E379BB8C087D9B2AF0362E949E9682494F14A5C7029E4B17"
+      }
+    ]
+  }
+}

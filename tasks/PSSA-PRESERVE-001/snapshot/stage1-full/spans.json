@@ -1,0 +1,100 @@
+{
+  "sources": {
+    "CAP": "@@ROOT_JSON@@\\target\\early-trial-build\\et3\\cargo-gate\\verification\\argv-path01\\05685244-e82d-4a76-8be8-4366a8872b6d\\pssa-capture\\Invoke-PssaCapture.ps1",
+    "Test": "@@ROOT_JSON@@\\target\\early-trial-build\\et3\\cargo-gate\\verification\\argv-path01\\05685244-e82d-4a76-8be8-4366a8872b6d\\pssa-capture\\typed-output-7c98c831-f8e8-42d3-91b9-60b54c1d11a2\\Test-PssaCapture.ps1",
+    "Expected": "@@ROOT_JSON@@\\target\\early-trial-build\\et3\\cargo-gate\\verification\\argv-path01\\05685244-e82d-4a76-8be8-4366a8872b6d\\pssa-capture\\expectations.json",
+    "Binding": "@@ROOT_JSON@@\\target\\early-trial-build\\et3\\cargo-gate\\verification\\argv-path01\\05685244-e82d-4a76-8be8-4366a8872b6d\\pssa-capture\\capture-binding.json"
+  },
+  "hashes": {
+    "Test": "688FED51387B43BDCAB5E12EAA1709A0B08446130CB9186F351EBFC848F417F5",
+    "CAP": "39B5BC40CA83F5E088873B67047243182EF806D96BE8BC5D3372235808187613",
+    "Expected": "0E20118B8C11714B21DEDE0A1AEC66EAA928FAFF1D845B83DB04847EAB7062C0",
+    "Binding": "BCF399B86EC11EDE26AF817DBB6CC93258B50C2BE5A413C038124DE8BAB022B8"
+  },
+  "spans": [
+    {
+      "source": "CAP",
+      "name": "Add-PssaCaptureRecord",
+      "start": 1327,
+      "end": 10213,
+      "sha256": "C7B16227CEB393B70B88827EDAE61BDD9CCCCBC8CF1F7EF9C40A1C1D8122E3F6"
+    },
+    {
+      "source": "CAP",
+      "name": "Invoke-PssaCapturePipeline",
+      "start": 10215,
+      "end": 12157,
+      "sha256": "E42712AD70218518C50F36C13C4B9BF3563EB218144F785DE40EC9F6758C2C3D"
+    },
+    {
+      "source": "CAP",
+      "name": "Complete-PssaCapture",
+      "start": 12159,
+      "end": 24598,
+      "sha256": "2CB57DD5A977FAA560C0E7E838ECC9018D97F24F3612DCB2FD04B5E730B4252A"
+    },
+    {
+      "source": "CAP",
+      "name": "state",
+      "start": 24866,
+      "end": 25929,
+      "sha256": "281B41EF9CC35955A95D853EF5835ACCB2F91BD8ABDC63F383105EC43EA17AF8"
+    },
+    {
+      "source": "Test",
+      "name": "Assert-CapCondition",
+      "start": 1306,
+      "end": 1489,
+      "sha256": "06185E0F3F20F9F1E9D098CD54B91CA82E58B64C28C6FC46F5D34BD24C754959"
+    },
+    {
+      "source": "Test",
+      "name": "Get-CapHash",
+      "start": 1491,
+      "end": 1625,
+      "sha256": "4A9B14CC61D86221A22DB84C776EB89F1CB276CC8231D9BBEAEE700DEE297188"
+    },
+    {
+      "source": "Test",
+      "name": "Test-CapKeys",
+      "start": 1627,
+      "end": 1939,
+      "sha256": "FB599F7836AA3D5101F39214846E3612964A4C436A550981CC667FA143AA3626"
+    },
+    {
+      "source": "Test",
+      "name": "New-CapError",
+      "start": 8340,
+      "end": 8625,
+      "sha256": "C765E6B61A0CB5F78C2C42EADECF5ED6B5FFA989832ABB033C06F755CAADFA9E"
+    },
+    {
+      "source": "Test",
+      "name": "New-CapDiagnostic",
+      "start": 8627,
+      "end": 9537,
+      "sha256": "969F4CC2317DF39E1CB45FB4F2AB7E3DB2A87BEF94E29EFD1433AC0FB6205647"
+    },
+    {
+      "source": "Test",
+      "name": "New-CapFixture",
+      "start": 23592,
+      "end": 28777,
+      "sha256": "4D26085D576C581CD460434806ECED40789D3EE9FA6EE35D067B8008A9C74134"
+    },
+    {
+      "source": "Test",
+      "name": "Invoke-CapFixture",
+      "start": 28779,
+      "end": 30205,
+      "sha256": "8D4A444D8BC6F20A825FD88BE0C787DF94BD1F963422ABD343739FCF8E8F4901"
+    },
+    {
+      "source": "Test",
+      "name": "Test-CapResult",
+      "start": 30207,
+      "end": 39747,
+      "sha256": "117FD5E9FC87C9A8BEFF0FF8EFCAD36EE1F68585BD637725A2042DB0A1B89B4E"
+    }
+  ]
+}

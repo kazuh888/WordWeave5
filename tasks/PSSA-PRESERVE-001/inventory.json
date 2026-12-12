@@ -1,0 +1,1175 @@
+{
+  "schemaVersion": 1,
+  "sourceBase": "tasks/PSSA-PIPELINE-V2-001",
+  "files": [
+    {
+      "path": "stage1-full/Add.ps1",
+      "source": {
+        "bytes": 11334,
+        "sha256": "E3764B08AB839C88DCDA122A013323B91438DA20033E20E765AF50E2D8ADE296"
+      },
+      "public": {
+        "bytes": 11334,
+        "sha256": "E3764B08AB839C88DCDA122A013323B91438DA20033E20E765AF50E2D8ADE296"
+      },
+      "tokens": {},
+      "purpose": "Synthetic C01-C20 and fixed expectations",
+      "acceptance": "PV2-S11"
+    },
+    {
+      "path": "stage1-full/bound-spans.json",
+      "source": {
+        "bytes": 1501,
+        "sha256": "2072367208F7C36F2E83554FF1BA868500CE94C187FF28E240B548A1BBAABB11"
+      },
+      "public": {
+        "bytes": 1396,
+        "sha256": "FA7E798672FB13DE16B4B67A7A5B971055368E0C3F2CD7C16DDC825F4D9629E1"
+      },
+      "tokens": {
+        "@@ROOT_JSON@@": 4
+      },
+      "purpose": "Synthetic C01-C20 and fixed expectations (restore LF to CRLF before replacing tokens)",
+      "acceptance": "PV2-S11"
+    },
+    {
+      "path": "stage1-full/BoundFunctions.ps1",
+      "source": {
+        "bytes": 14288,
+        "sha256": "DDAB409AA35C6A012E3630DBAEC4437D1B3E51CAFAA1B04BB137C7B79BED4FDD"
+      },
+      "public": {
+        "bytes": 14288,
+        "sha256": "DDAB409AA35C6A012E3630DBAEC4437D1B3E51CAFAA1B04BB137C7B79BED4FDD"
+      },
+      "tokens": {},
+      "purpose": "Synthetic C01-C20 and fixed expectations",
+      "acceptance": "PV2-S11"
+    },
+    {
+      "path": "stage1-full/Checks-Candidate.ps1",
+      "source": {
+        "bytes": 18080,
+        "sha256": "31754ABE6F50504F0496FCBEE531843176A4C0AFFA177FD8D0411F84923D57CD"
+      },
+      "public": {
+        "bytes": 18080,
+        "sha256": "31754ABE6F50504F0496FCBEE531843176A4C0AFFA177FD8D0411F84923D57CD"
+      },
+      "tokens": {},
+      "purpose": "Synthetic C01-C20 and fixed expectations",
+      "acceptance": "PV2-S11"
+    },
+    {
+      "path": "stage1-full/Checks-Getter.ps1",
+      "source": {
+        "bytes": 8609,
+        "sha256": "10D7795AA4DA9E336E3D61527C94CBA50761B732C25D004582CBC88048697886"
+      },
+      "public": {
+        "bytes": 8609,
+        "sha256": "10D7795AA4DA9E336E3D61527C94CBA50761B732C25D004582CBC88048697886"
+      },
+      "tokens": {},
+      "purpose": "Synthetic C01-C20 and fixed expectations",
+      "acceptance": "PV2-S11"
+    },
+    {
+      "path": "stage1-full/Checks-Save.ps1",
+      "source": {
+        "bytes": 9381,
+        "sha256": "0EC54B93356D6D60CC21AADFD2A85527EC11C51425DCACE330F1497B82E7AEFA"
+      },
+      "public": {
+        "bytes": 9381,
+        "sha256": "0EC54B93356D6D60CC21AADFD2A85527EC11C51425DCACE330F1497B82E7AEFA"
+      },
+      "tokens": {},
+      "purpose": "Synthetic C01-C20 and fixed expectations",
+      "acceptance": "PV2-S11"
+    },
+    {
+      "path": "stage1-full/Checks.ps1",
+      "source": {
+        "bytes": 17464,
+        "sha256": "E24579BA2AD10F449FAF1C6C25BE7FF752BC21C6F7047B3278545FA02A94B945"
+      },
+      "public": {
+        "bytes": 17464,
+        "sha256": "E24579BA2AD10F449FAF1C6C25BE7FF752BC21C6F7047B3278545FA02A94B945"
+      },
+      "tokens": {},
+      "purpose": "Synthetic C01-C20 and fixed expectations",
+      "acceptance": "PV2-S11"
+    },
+    {
+      "path": "stage1-full/Complete.ps1",
+      "source": {
+        "bytes": 16167,
+        "sha256": "05BC5B19E1C474ABF547E4F9D17C7675D77617D82A07E9E5263626D80FFB8C51"
+      },
+      "public": {
+        "bytes": 16167,
+        "sha256": "05BC5B19E1C474ABF547E4F9D17C7675D77617D82A07E9E5263626D80FFB8C51"
+      },
+      "tokens": {},
+      "purpose": "Synthetic C01-C20 and fixed expectations",
+      "acceptance": "PV2-S11"
+    },
+    {
+      "path": "stage1-full/Denial.ps1",
+      "source": {
+        "bytes": 3301,
+        "sha256": "1077CA183E927DD92780C81441483595B926531C1CC3D71D8743110CB7170276"
+      },
+      "public": {
+        "bytes": 3301,
+        "sha256": "1077CA183E927DD92780C81441483595B926531C1CC3D71D8743110CB7170276"
+      },
+      "tokens": {},
+      "purpose": "Synthetic C01-C20 and fixed expectations",
+      "acceptance": "PV2-S11"
+    },
+    {
+      "path": "stage1-full/expectations.json",
+      "source": {
+        "bytes": 7568,
+        "sha256": "0E20118B8C11714B21DEDE0A1AEC66EAA928FAFF1D845B83DB04847EAB7062C0"
+      },
+      "public": {
+        "bytes": 7568,
+        "sha256": "0E20118B8C11714B21DEDE0A1AEC66EAA928FAFF1D845B83DB04847EAB7062C0"
+      },
+      "tokens": {},
+      "purpose": "Synthetic C01-C20 and fixed expectations",
+      "acceptance": "PV2-S11"
+    },
+    {
+      "path": "stage1-full/Fixture.ps1",
+      "source": {
+        "bytes": 5294,
+        "sha256": "FB3AE5920AD7AEEFD3A23EA166104316725C1F84E595D67F2036E237A0FB7AE6"
+      },
+      "public": {
+        "bytes": 5294,
+        "sha256": "FB3AE5920AD7AEEFD3A23EA166104316725C1F84E595D67F2036E237A0FB7AE6"
+      },
+      "tokens": {},
+      "purpose": "Synthetic C01-C20 and fixed expectations",
+      "acceptance": "PV2-S11"
+    },
+    {
+      "path": "stage1-full/Gate.ps1",
+      "source": {
+        "bytes": 2325,
+        "sha256": "9708E076614A0FD9F53A27D10D8ECE73949AB7000DDD78BDD83B39D2D9A7121B"
+      },
+      "public": {
+        "bytes": 2325,
+        "sha256": "9708E076614A0FD9F53A27D10D8ECE73949AB7000DDD78BDD83B39D2D9A7121B"
+      },
+      "tokens": {},
+      "purpose": "Synthetic C01-C20 and fixed expectations",
+      "acceptance": "PV2-S11"
+    },
+    {
+      "path": "stage1-full/Invoke-Series.ps1",
+      "source": {
+        "bytes": 23476,
+        "sha256": "328D1AC13F3BFFCBEDCB3E29FD2749FA797653449F011BC9A2C45FEC4953433E"
+      },
+      "public": {
+        "bytes": 23442,
+        "sha256": "2121FBECE24D725C83B652C6ED08159ECE4F3C7F5466BD5FAC5021F66FE3165B"
+      },
+      "tokens": {
+        "@@ROOT_WIN@@": 1,
+        "@@PWSH_WIN@@": 1
+      },
+      "purpose": "Synthetic C01-C20 and fixed expectations",
+      "acceptance": "PV2-S11"
+    },
+    {
+      "path": "stage1-full/Probe.ps1",
+      "source": {
+        "bytes": 25025,
+        "sha256": "E0737DFB25C23A42FE8872D81BC6EA6C91C93608F3B0DF4D35C730558907D984"
+      },
+      "public": {
+        "bytes": 24903,
+        "sha256": "810E0639B7E11015AA745E551C599E2A98003FC088977114A0C5CD7DD0B2CB87"
+      },
+      "tokens": {
+        "@@ROOT_WIN@@": 1,
+        "@@MODULE_WIN@@": 1,
+        "@@PWSH_WIN@@": 1
+      },
+      "purpose": "Synthetic C01-C20 and fixed expectations",
+      "acceptance": "PV2-S11"
+    },
+    {
+      "path": "stage1-full/QChecks.ps1",
+      "source": {
+        "bytes": 22783,
+        "sha256": "CCF15AF42309988896B4369BF767ADBCC9C9F3E5593C61DE1E98EB4D5DF31714"
+      },
+      "public": {
+        "bytes": 22783,
+        "sha256": "CCF15AF42309988896B4369BF767ADBCC9C9F3E5593C61DE1E98EB4D5DF31714"
+      },
+      "tokens": {},
+      "purpose": "Synthetic C01-C20 and fixed expectations",
+      "acceptance": "PV2-S11"
+    },
+    {
+      "path": "stage1-full/QFunctions.ps1",
+      "source": {
+        "bytes": 9815,
+        "sha256": "9B57C6B53FC1BC4317E06E5D7FDBD465951B9E5D9EE7198F7FF45951654190A7"
+      },
+      "public": {
+        "bytes": 9815,
+        "sha256": "9B57C6B53FC1BC4317E06E5D7FDBD465951B9E5D9EE7198F7FF45951654190A7"
+      },
+      "tokens": {},
+      "purpose": "Synthetic C01-C20 and fixed expectations",
+      "acceptance": "PV2-S11"
+    },
+    {
+      "path": "stage1-full/QGate.ps1",
+      "source": {
+        "bytes": 23606,
+        "sha256": "06A0587E2F0D1CC72174178D78FBC5A8ED09A9604E370C580CC01F30FCE6FFE2"
+      },
+      "public": {
+        "bytes": 23379,
+        "sha256": "24BE67F22E141017BDB8B38C027CBDF1C4B4CAB93948DCEDD7A6E059C6264252"
+      },
+      "tokens": {
+        "@@ROOT_WIN@@": 2,
+        "@@MODULE_WIN@@": 2,
+        "@@PWSH_WIN@@": 1
+      },
+      "purpose": "Synthetic C01-C20 and fixed expectations",
+      "acceptance": "PV2-S11"
+    },
+    {
+      "path": "stage1-full/Reference.ps1",
+      "source": {
+        "bytes": 41253,
+        "sha256": "4C724C2DE1FCE6365CC1EBBA2D2415B9B076F86397F38AF9982EAD1F891E4A2F"
+      },
+      "public": {
+        "bytes": 41253,
+        "sha256": "4C724C2DE1FCE6365CC1EBBA2D2415B9B076F86397F38AF9982EAD1F891E4A2F"
+      },
+      "tokens": {},
+      "purpose": "Synthetic C01-C20 and fixed expectations",
+      "acceptance": "PV2-S11"
+    },
+    {
+      "path": "stage1-full/Save-Controls.ps1",
+      "source": {
+        "bytes": 2102,
+        "sha256": "6B144696561B8C240DAFA92FACD24ACFB6C1F5A0A71103DE616414115E520E36"
+      },
+      "public": {
+        "bytes": 2102,
+        "sha256": "6B144696561B8C240DAFA92FACD24ACFB6C1F5A0A71103DE616414115E520E36"
+      },
+      "tokens": {},
+      "purpose": "Synthetic C01-C20 and fixed expectations",
+      "acceptance": "PV2-S11"
+    },
+    {
+      "path": "stage1-full/seed.txt",
+      "source": {
+        "bytes": 1063,
+        "sha256": "281B41EF9CC35955A95D853EF5835ACCB2F91BD8ABDC63F383105EC43EA17AF8"
+      },
+      "public": {
+        "bytes": 1063,
+        "sha256": "281B41EF9CC35955A95D853EF5835ACCB2F91BD8ABDC63F383105EC43EA17AF8"
+      },
+      "tokens": {},
+      "purpose": "Synthetic C01-C20 and fixed expectations",
+      "acceptance": "PV2-S11"
+    },
+    {
+      "path": "stage1-full/spans.json",
+      "source": {
+        "bytes": 3642,
+        "sha256": "561E61BC5D4DF0B150B285F2E29E686F49F0B00D83F0663691D06215C951AEA8"
+      },
+      "public": {
+        "bytes": 3467,
+        "sha256": "2DA04FF2E08C5AA777161B6141016D9DCFB2DB070A4AA501DA5C6FF53E503303"
+      },
+      "tokens": {
+        "@@ROOT_JSON@@": 4
+      },
+      "purpose": "Synthetic C01-C20 and fixed expectations (restore LF to CRLF before replacing tokens)",
+      "acceptance": "PV2-S11"
+    },
+    {
+      "path": "stage1-full/SuiteChecks.ps1",
+      "source": {
+        "bytes": 16814,
+        "sha256": "A13930CB7369C300C8CF50655FEDB0A6E73DD457C91A4D53890AAD51F836902D"
+      },
+      "public": {
+        "bytes": 16814,
+        "sha256": "A13930CB7369C300C8CF50655FEDB0A6E73DD457C91A4D53890AAD51F836902D"
+      },
+      "tokens": {},
+      "purpose": "Synthetic C01-C20 and fixed expectations",
+      "acceptance": "PV2-S11"
+    },
+    {
+      "path": "stage1-full/SuitePair.ps1",
+      "source": {
+        "bytes": 4012,
+        "sha256": "4B4C3FD2EB5C6A22D65FFEACA7EBF25478EF9B89080453E44CC2A1D30B2171F7"
+      },
+      "public": {
+        "bytes": 4012,
+        "sha256": "4B4C3FD2EB5C6A22D65FFEACA7EBF25478EF9B89080453E44CC2A1D30B2171F7"
+      },
+      "tokens": {},
+      "purpose": "Synthetic C01-C20 and fixed expectations",
+      "acceptance": "PV2-S11"
+    },
+    {
+      "path": "stage1-full/Test-Receipt.ps1",
+      "source": {
+        "bytes": 4216,
+        "sha256": "FF553B3D98FF2B66E8DE593506B2BBB3B104328ACF4101741E16911C3C60F5DC"
+      },
+      "public": {
+        "bytes": 4216,
+        "sha256": "FF553B3D98FF2B66E8DE593506B2BBB3B104328ACF4101741E16911C3C60F5DC"
+      },
+      "tokens": {},
+      "purpose": "Synthetic C01-C20 and fixed expectations",
+      "acceptance": "PV2-S11"
+    },
+    {
+      "path": "stage1-full/Test-Wire.ps1",
+      "source": {
+        "bytes": 1715,
+        "sha256": "618858BBDBCC165D23370BCD1CA1BDF4C72205C95BD572CA7BB5E718AAD0AAD7"
+      },
+      "public": {
+        "bytes": 1715,
+        "sha256": "618858BBDBCC165D23370BCD1CA1BDF4C72205C95BD572CA7BB5E718AAD0AAD7"
+      },
+      "tokens": {},
+      "purpose": "Synthetic C01-C20 and fixed expectations",
+      "acceptance": "PV2-S11"
+    },
+    {
+      "path": "stage1-full/Wire.ps1",
+      "source": {
+        "bytes": 2090,
+        "sha256": "F6D681144A6E02F32A9A2E055905A234373B11BA7A80F1887C2332908823D307"
+      },
+      "public": {
+        "bytes": 2090,
+        "sha256": "F6D681144A6E02F32A9A2E055905A234373B11BA7A80F1887C2332908823D307"
+      },
+      "tokens": {},
+      "purpose": "Synthetic C01-C20 and fixed expectations",
+      "acceptance": "PV2-S11"
+    },
+    {
+      "path": "stage2/Add.ps1",
+      "source": {
+        "bytes": 11334,
+        "sha256": "E3764B08AB839C88DCDA122A013323B91438DA20033E20E765AF50E2D8ADE296"
+      },
+      "public": {
+        "bytes": 11334,
+        "sha256": "E3764B08AB839C88DCDA122A013323B91438DA20033E20E765AF50E2D8ADE296"
+      },
+      "tokens": {},
+      "purpose": "Partition, fixture, merge and job controls",
+      "acceptance": "PV2-S03..S08"
+    },
+    {
+      "path": "stage2/Denial.ps1",
+      "source": {
+        "bytes": 3301,
+        "sha256": "1077CA183E927DD92780C81441483595B926531C1CC3D71D8743110CB7170276"
+      },
+      "public": {
+        "bytes": 3301,
+        "sha256": "1077CA183E927DD92780C81441483595B926531C1CC3D71D8743110CB7170276"
+      },
+      "tokens": {},
+      "purpose": "Partition, fixture, merge and job controls",
+      "acceptance": "PV2-S03..S08"
+    },
+    {
+      "path": "stage2/failure_controls.py",
+      "source": {
+        "bytes": 2328,
+        "sha256": "46CB64315607784F9255E85CFDED90A290A4E37C8BAF589BF114603D04FCAD94"
+      },
+      "public": {
+        "bytes": 2328,
+        "sha256": "46CB64315607784F9255E85CFDED90A290A4E37C8BAF589BF114603D04FCAD94"
+      },
+      "tokens": {},
+      "purpose": "Partition, fixture, merge and job controls",
+      "acceptance": "PV2-S03..S08"
+    },
+    {
+      "path": "stage2/fixtures/a/Probe.psm1",
+      "source": {
+        "bytes": 343,
+        "sha256": "199C349E30CD5053F0FAE145706316B215B4A6B92E1302019718C27F8ABC982E"
+      },
+      "public": {
+        "bytes": 343,
+        "sha256": "199C349E30CD5053F0FAE145706316B215B4A6B92E1302019718C27F8ABC982E"
+      },
+      "tokens": {},
+      "purpose": "Partition, fixture, merge and job controls",
+      "acceptance": "PV2-S03..S08"
+    },
+    {
+      "path": "stage2/fixtures/b/Probe.psm1",
+      "source": {
+        "bytes": 154,
+        "sha256": "A40FC2AF21A460DF2C4E12F6DC406355D4D2C000E3C87B92A9EE73002591FC0F"
+      },
+      "public": {
+        "bytes": 154,
+        "sha256": "A40FC2AF21A460DF2C4E12F6DC406355D4D2C000E3C87B92A9EE73002591FC0F"
+      },
+      "tokens": {},
+      "purpose": "Partition, fixture, merge and job controls",
+      "acceptance": "PV2-S03..S08"
+    },
+    {
+      "path": "stage2/gate.py",
+      "source": {
+        "bytes": 30574,
+        "sha256": "2C918C953A63ED05A399D009DB90B91E82BAB6303B8B12D757C0BC7F9BC52FD3"
+      },
+      "public": {
+        "bytes": 30559,
+        "sha256": "84126683B7386BD5C42EF9BFFAE5B860BE6B8DFE4AFA37660ACA170119307733"
+      },
+      "tokens": {
+        "@@PWSH_WIN@@": 1,
+        "@@PYTHON_WIN@@": 1
+      },
+      "purpose": "Partition, fixture, merge and job controls",
+      "acceptance": "PV2-S03..S08"
+    },
+    {
+      "path": "stage2/Invoke-Analysis.ps1",
+      "source": {
+        "bytes": 29263,
+        "sha256": "97EBDBEBCC0638E070845BCD97B84EC53C61886E5ACE754DFA73A2639FE57D77"
+      },
+      "public": {
+        "bytes": 29263,
+        "sha256": "97EBDBEBCC0638E070845BCD97B84EC53C61886E5ACE754DFA73A2639FE57D77"
+      },
+      "tokens": {},
+      "purpose": "Partition, fixture, merge and job controls",
+      "acceptance": "PV2-S03..S08"
+    },
+    {
+      "path": "stage2/job.py",
+      "source": {
+        "bytes": 9382,
+        "sha256": "F5056205A16CACAC8316DC2F9E0551770CF53035DD3FBC79E73FD45B2BF27C07"
+      },
+      "public": {
+        "bytes": 9382,
+        "sha256": "F5056205A16CACAC8316DC2F9E0551770CF53035DD3FBC79E73FD45B2BF27C07"
+      },
+      "tokens": {},
+      "purpose": "Partition, fixture, merge and job controls",
+      "acceptance": "PV2-S03..S08"
+    },
+    {
+      "path": "stage2/policy.py",
+      "source": {
+        "bytes": 4997,
+        "sha256": "3C43CCB885FF1EDEA0F33AABD7108DBC68FB626EA20107501F83DA623D3CE217"
+      },
+      "public": {
+        "bytes": 4997,
+        "sha256": "3C43CCB885FF1EDEA0F33AABD7108DBC68FB626EA20107501F83DA623D3CE217"
+      },
+      "tokens": {},
+      "purpose": "Partition, fixture, merge and job controls",
+      "acceptance": "PV2-S03..S08"
+    },
+    {
+      "path": "stage2/rules.txt",
+      "source": {
+        "bytes": 1540,
+        "sha256": "08F29CA0A17245536635AC4DA60CCE2F2BE7A4E8562C5C52BCDB8CDE1A2D79A9"
+      },
+      "public": {
+        "bytes": 1540,
+        "sha256": "08F29CA0A17245536635AC4DA60CCE2F2BE7A4E8562C5C52BCDB8CDE1A2D79A9"
+      },
+      "tokens": {},
+      "purpose": "Partition, fixture, merge and job controls",
+      "acceptance": "PV2-S03..S08"
+    },
+    {
+      "path": "stage2/Seal.ps1",
+      "source": {
+        "bytes": 16920,
+        "sha256": "D65032507EBB240E08F8691E57EDB50594183BCD52E8269D4E3EFF89C6455EA2"
+      },
+      "public": {
+        "bytes": 16920,
+        "sha256": "D65032507EBB240E08F8691E57EDB50594183BCD52E8269D4E3EFF89C6455EA2"
+      },
+      "tokens": {},
+      "purpose": "Partition, fixture, merge and job controls",
+      "acceptance": "PV2-S03..S08"
+    },
+    {
+      "path": "stage2/seed.txt",
+      "source": {
+        "bytes": 1063,
+        "sha256": "281B41EF9CC35955A95D853EF5835ACCB2F91BD8ABDC63F383105EC43EA17AF8"
+      },
+      "public": {
+        "bytes": 1063,
+        "sha256": "281B41EF9CC35955A95D853EF5835ACCB2F91BD8ABDC63F383105EC43EA17AF8"
+      },
+      "tokens": {},
+      "purpose": "Partition, fixture, merge and job controls",
+      "acceptance": "PV2-S03..S08"
+    },
+    {
+      "path": "stage2/Test-Budget.ps1",
+      "source": {
+        "bytes": 12412,
+        "sha256": "6012D821E32F007DBE63CE785AA429543B16F2B864F0E534D875866CD29A1A3F"
+      },
+      "public": {
+        "bytes": 12324,
+        "sha256": "F869F5EF30BEDD668048FD40A62CC570AA3777ABD5DF6D88A85341C5567C42FF"
+      },
+      "tokens": {
+        "@@MODULE_WIN@@": 1
+      },
+      "purpose": "Partition, fixture, merge and job controls",
+      "acceptance": "PV2-S03..S08"
+    },
+    {
+      "path": "stage2/test_flow.py",
+      "source": {
+        "bytes": 9591,
+        "sha256": "BA57CBDB4A923027DD40CE35177AC4BFC7AB1A558B3B69975B39DA8D21709FEF"
+      },
+      "public": {
+        "bytes": 9591,
+        "sha256": "BA57CBDB4A923027DD40CE35177AC4BFC7AB1A558B3B69975B39DA8D21709FEF"
+      },
+      "tokens": {},
+      "purpose": "Partition, fixture, merge and job controls",
+      "acceptance": "PV2-S03..S08"
+    },
+    {
+      "path": "stage2/test_gate.py",
+      "source": {
+        "bytes": 16381,
+        "sha256": "D15589ABE4E580BE16A25ADA30C695C145C480A786A4011178AA4510C0672B91"
+      },
+      "public": {
+        "bytes": 16381,
+        "sha256": "D15589ABE4E580BE16A25ADA30C695C145C480A786A4011178AA4510C0672B91"
+      },
+      "tokens": {},
+      "purpose": "Partition, fixture, merge and job controls",
+      "acceptance": "PV2-S03..S08"
+    },
+    {
+      "path": "stage2/test_job.py",
+      "source": {
+        "bytes": 2595,
+        "sha256": "7E1684F544DA61F074B422C317A3C1ECB9A7A4033878FA71EEFB1879012D14CB"
+      },
+      "public": {
+        "bytes": 2595,
+        "sha256": "7E1684F544DA61F074B422C317A3C1ECB9A7A4033878FA71EEFB1879012D14CB"
+      },
+      "tokens": {},
+      "purpose": "Partition, fixture, merge and job controls",
+      "acceptance": "PV2-S03..S08"
+    },
+    {
+      "path": "stage3-formal/official.py",
+      "source": {
+        "bytes": 19400,
+        "sha256": "7C42669A73B21029B42B71D22F5A8773A13634240B4A03CDC32E48039564DD24"
+      },
+      "public": {
+        "bytes": 19400,
+        "sha256": "7C42669A73B21029B42B71D22F5A8773A13634240B4A03CDC32E48039564DD24"
+      },
+      "tokens": {},
+      "purpose": "Comparison context for scan controls",
+      "acceptance": "FORMAL-S01"
+    },
+    {
+      "path": "stage3-formal-r1/Invoke-Serial.ps1",
+      "source": {
+        "bytes": 42020,
+        "sha256": "8477B5682D3423DFC5A241F3AA468823E15DFB6BE23688F926E0131C88E62142"
+      },
+      "public": {
+        "bytes": 41986,
+        "sha256": "D780348CF6CA1C85965630781267F95A9A3DA1F5E77EC0400DD967824D58CF94"
+      },
+      "tokens": {
+        "@@PWSH_WIN@@": 2
+      },
+      "purpose": "Parent of formal-r2 mechanical derivation",
+      "acceptance": "FORMAL-S01"
+    },
+    {
+      "path": "stage3-formal-r1/official.py",
+      "source": {
+        "bytes": 19416,
+        "sha256": "76933AD9EBDBE349CB4AD09E559CF2616672F01B755080E57BB0650FE6599716"
+      },
+      "public": {
+        "bytes": 19416,
+        "sha256": "76933AD9EBDBE349CB4AD09E559CF2616672F01B755080E57BB0650FE6599716"
+      },
+      "tokens": {},
+      "purpose": "Parent of formal-r2 mechanical derivation",
+      "acceptance": "FORMAL-S01"
+    },
+    {
+      "path": "stage3-formal-r1/record.py",
+      "source": {
+        "bytes": 2991,
+        "sha256": "DC577E86DCF9F61CE63D549F4BFAB76789A4C05041C83E7A4F44D21B0CD9AB26"
+      },
+      "public": {
+        "bytes": 2991,
+        "sha256": "DC577E86DCF9F61CE63D549F4BFAB76789A4C05041C83E7A4F44D21B0CD9AB26"
+      },
+      "tokens": {},
+      "purpose": "Parent of formal-r2 mechanical derivation",
+      "acceptance": "FORMAL-S01"
+    },
+    {
+      "path": "stage3-formal-r1/report.py",
+      "source": {
+        "bytes": 1506,
+        "sha256": "BF6CC4CE27BCD50EE7824EFC2970727E547BAD5C46B93D68310541983D0AF48A"
+      },
+      "public": {
+        "bytes": 1506,
+        "sha256": "BF6CC4CE27BCD50EE7824EFC2970727E547BAD5C46B93D68310541983D0AF48A"
+      },
+      "tokens": {},
+      "purpose": "Parent of formal-r2 mechanical derivation",
+      "acceptance": "FORMAL-S01"
+    },
+    {
+      "path": "stage3-formal-r1/scan.py",
+      "source": {
+        "bytes": 6787,
+        "sha256": "F496FD00CFB7C110F120BBE598C391B919294859F6AF22369B77379A0E700EBA"
+      },
+      "public": {
+        "bytes": 6787,
+        "sha256": "F496FD00CFB7C110F120BBE598C391B919294859F6AF22369B77379A0E700EBA"
+      },
+      "tokens": {},
+      "purpose": "Parent of formal-r2 mechanical derivation",
+      "acceptance": "FORMAL-S01"
+    },
+    {
+      "path": "stage3-formal-r1/test_chain.py",
+      "source": {
+        "bytes": 7310,
+        "sha256": "21AB5FA066065424225651305D8043EE3E3D07D22EB0910C75245A273C66FE74"
+      },
+      "public": {
+        "bytes": 7310,
+        "sha256": "21AB5FA066065424225651305D8043EE3E3D07D22EB0910C75245A273C66FE74"
+      },
+      "tokens": {},
+      "purpose": "Parent of formal-r2 mechanical derivation",
+      "acceptance": "FORMAL-S01"
+    },
+    {
+      "path": "stage3-formal-r1/test_formal.py",
+      "source": {
+        "bytes": 4581,
+        "sha256": "1EE51E3835DC36FF88C2BD712CB864F7AAE22BE8DC138D93B988EA764156CF24"
+      },
+      "public": {
+        "bytes": 4581,
+        "sha256": "1EE51E3835DC36FF88C2BD712CB864F7AAE22BE8DC138D93B988EA764156CF24"
+      },
+      "tokens": {},
+      "purpose": "Parent of formal-r2 mechanical derivation",
+      "acceptance": "FORMAL-S01"
+    },
+    {
+      "path": "stage3-formal-r1/test_identity.py",
+      "source": {
+        "bytes": 2902,
+        "sha256": "6DD2BA8B5B0A60C5D776808FCF1E20F0EAAC5D30008FAF507FE334A7F5B79285"
+      },
+      "public": {
+        "bytes": 2902,
+        "sha256": "6DD2BA8B5B0A60C5D776808FCF1E20F0EAAC5D30008FAF507FE334A7F5B79285"
+      },
+      "tokens": {},
+      "purpose": "Parent of formal-r2 mechanical derivation",
+      "acceptance": "FORMAL-S01"
+    },
+    {
+      "path": "stage3-formal-r1/test_scan.py",
+      "source": {
+        "bytes": 5474,
+        "sha256": "EA08B3298AB9175FF69A4A2CEA36DD0A4FF773F035EA9E84DE03E3D3FD8CF979"
+      },
+      "public": {
+        "bytes": 5474,
+        "sha256": "EA08B3298AB9175FF69A4A2CEA36DD0A4FF773F035EA9E84DE03E3D3FD8CF979"
+      },
+      "tokens": {},
+      "purpose": "Parent of formal-r2 mechanical derivation",
+      "acceptance": "FORMAL-S01"
+    },
+    {
+      "path": "stage3-formal-r2/derive.py",
+      "source": {
+        "bytes": 3994,
+        "sha256": "5C08724425AC749CF7AEB894C62402B83C83073A781C56537948676A86E1AC27"
+      },
+      "public": {
+        "bytes": 3994,
+        "sha256": "5C08724425AC749CF7AEB894C62402B83C83073A781C56537948676A86E1AC27"
+      },
+      "tokens": {},
+      "purpose": "Accepted fixed-pair implementation and regression tests",
+      "acceptance": "FORMAL-S01..S10"
+    },
+    {
+      "path": "stage3-formal-r2/derive_scan.py",
+      "source": {
+        "bytes": 3602,
+        "sha256": "EAA2BA57E02B33C0C5C1C569D103D73966B39DFAEE8045D2CCA45F84F3DEB5A6"
+      },
+      "public": {
+        "bytes": 3602,
+        "sha256": "EAA2BA57E02B33C0C5C1C569D103D73966B39DFAEE8045D2CCA45F84F3DEB5A6"
+      },
+      "tokens": {},
+      "purpose": "Accepted fixed-pair implementation and regression tests",
+      "acceptance": "FORMAL-S01..S10"
+    },
+    {
+      "path": "stage3-formal-r2/Invoke-Serial.ps1",
+      "source": {
+        "bytes": 42020,
+        "sha256": "1FAF75A471F8ACBBE85BF961F0F05EEBDF54DD0E0E54C1F4857AF99D9604F995"
+      },
+      "public": {
+        "bytes": 41986,
+        "sha256": "96159346294F03322E5F9575A2852099D96606EF497A7B451E2625E2D5B33117"
+      },
+      "tokens": {
+        "@@PWSH_WIN@@": 2
+      },
+      "purpose": "Accepted fixed-pair implementation and regression tests",
+      "acceptance": "FORMAL-S01..S10"
+    },
+    {
+      "path": "stage3-formal-r2/official.py",
+      "source": {
+        "bytes": 19455,
+        "sha256": "33CFAECB50878A3A07E9F4F713358DF4676A58370DFF42A9094555F52AD1675A"
+      },
+      "public": {
+        "bytes": 19455,
+        "sha256": "33CFAECB50878A3A07E9F4F713358DF4676A58370DFF42A9094555F52AD1675A"
+      },
+      "tokens": {},
+      "purpose": "Accepted fixed-pair implementation and regression tests",
+      "acceptance": "FORMAL-S01..S10"
+    },
+    {
+      "path": "stage3-formal-r2/record.py",
+      "source": {
+        "bytes": 2991,
+        "sha256": "D62BEF6862E9E1E3F8154C0F50F2CBFAE6F79B400C53947CD64135BB9DF93BE8"
+      },
+      "public": {
+        "bytes": 2991,
+        "sha256": "D62BEF6862E9E1E3F8154C0F50F2CBFAE6F79B400C53947CD64135BB9DF93BE8"
+      },
+      "tokens": {},
+      "purpose": "Accepted fixed-pair implementation and regression tests",
+      "acceptance": "FORMAL-S01..S10"
+    },
+    {
+      "path": "stage3-formal-r2/report.py",
+      "source": {
+        "bytes": 1506,
+        "sha256": "BF6CC4CE27BCD50EE7824EFC2970727E547BAD5C46B93D68310541983D0AF48A"
+      },
+      "public": {
+        "bytes": 1506,
+        "sha256": "BF6CC4CE27BCD50EE7824EFC2970727E547BAD5C46B93D68310541983D0AF48A"
+      },
+      "tokens": {},
+      "purpose": "Accepted fixed-pair implementation and regression tests",
+      "acceptance": "FORMAL-S01..S10"
+    },
+    {
+      "path": "stage3-formal-r2/scan.py",
+      "source": {
+        "bytes": 7021,
+        "sha256": "4B00EBDD6FEA06300001BD194AB522D5C7614AF345ADCD910A789EE816D09146"
+      },
+      "public": {
+        "bytes": 7021,
+        "sha256": "4B00EBDD6FEA06300001BD194AB522D5C7614AF345ADCD910A789EE816D09146"
+      },
+      "tokens": {},
+      "purpose": "Accepted fixed-pair implementation and regression tests",
+      "acceptance": "FORMAL-S01..S10"
+    },
+    {
+      "path": "stage3-formal-r2/test_chain.py",
+      "source": {
+        "bytes": 7310,
+        "sha256": "21AB5FA066065424225651305D8043EE3E3D07D22EB0910C75245A273C66FE74"
+      },
+      "public": {
+        "bytes": 7310,
+        "sha256": "21AB5FA066065424225651305D8043EE3E3D07D22EB0910C75245A273C66FE74"
+      },
+      "tokens": {},
+      "purpose": "Accepted fixed-pair implementation and regression tests",
+      "acceptance": "FORMAL-S01..S10"
+    },
+    {
+      "path": "stage3-formal-r2/test_formal.py",
+      "source": {
+        "bytes": 4581,
+        "sha256": "942CAA91A8C1856CE2D9AF3954C1503715CD341BC48ADF0182880F1ACCF01131"
+      },
+      "public": {
+        "bytes": 4581,
+        "sha256": "942CAA91A8C1856CE2D9AF3954C1503715CD341BC48ADF0182880F1ACCF01131"
+      },
+      "tokens": {},
+      "purpose": "Accepted fixed-pair implementation and regression tests",
+      "acceptance": "FORMAL-S01..S10"
+    },
+    {
+      "path": "stage3-formal-r2/test_identity.py",
+      "source": {
+        "bytes": 2902,
+        "sha256": "6DD2BA8B5B0A60C5D776808FCF1E20F0EAAC5D30008FAF507FE334A7F5B79285"
+      },
+      "public": {
+        "bytes": 2902,
+        "sha256": "6DD2BA8B5B0A60C5D776808FCF1E20F0EAAC5D30008FAF507FE334A7F5B79285"
+      },
+      "tokens": {},
+      "purpose": "Accepted fixed-pair implementation and regression tests",
+      "acceptance": "FORMAL-S01..S10"
+    },
+    {
+      "path": "stage3-formal-r2/test_load.py",
+      "source": {
+        "bytes": 2350,
+        "sha256": "7A1CBB11BB3D2D7DEC45FFD373FBFD3A1F28F50D0187DC097443AD0D5455EBDA"
+      },
+      "public": {
+        "bytes": 2350,
+        "sha256": "7A1CBB11BB3D2D7DEC45FFD373FBFD3A1F28F50D0187DC097443AD0D5455EBDA"
+      },
+      "tokens": {},
+      "purpose": "Accepted fixed-pair implementation and regression tests",
+      "acceptance": "FORMAL-S01..S10"
+    },
+    {
+      "path": "stage3-formal-r2/test_scan.py",
+      "source": {
+        "bytes": 5482,
+        "sha256": "B56D6A1F96E39997ACF4FDFA57219D07BF1388A2ACD92F7E79941846103851C1"
+      },
+      "public": {
+        "bytes": 5482,
+        "sha256": "B56D6A1F96E39997ACF4FDFA57219D07BF1388A2ACD92F7E79941846103851C1"
+      },
+      "tokens": {},
+      "purpose": "Accepted fixed-pair implementation and regression tests",
+      "acceptance": "FORMAL-S01..S10"
+    },
+    {
+      "path": "stage3-next/Add.ps1",
+      "source": {
+        "bytes": 11334,
+        "sha256": "E3764B08AB839C88DCDA122A013323B91438DA20033E20E765AF50E2D8ADE296"
+      },
+      "public": {
+        "bytes": 11334,
+        "sha256": "E3764B08AB839C88DCDA122A013323B91438DA20033E20E765AF50E2D8ADE296"
+      },
+      "tokens": {},
+      "purpose": "Analyzer, capture and policy dependencies",
+      "acceptance": "FORMAL-S01..S08"
+    },
+    {
+      "path": "stage3-next/Denial.ps1",
+      "source": {
+        "bytes": 3301,
+        "sha256": "1077CA183E927DD92780C81441483595B926531C1CC3D71D8743110CB7170276"
+      },
+      "public": {
+        "bytes": 3301,
+        "sha256": "1077CA183E927DD92780C81441483595B926531C1CC3D71D8743110CB7170276"
+      },
+      "tokens": {},
+      "purpose": "Analyzer, capture and policy dependencies",
+      "acceptance": "FORMAL-S01..S08"
+    },
+    {
+      "path": "stage3-next/gate.py",
+      "source": {
+        "bytes": 32503,
+        "sha256": "38C192000462995A97BCFE31234A4E837C98FCBFAAA7B948412212AE4404FD28"
+      },
+      "public": {
+        "bytes": 32488,
+        "sha256": "009B326B9FDECCA5FF6595F1269979111DE5FE856DB672D9FD9FA06CADFEE752"
+      },
+      "tokens": {
+        "@@PWSH_WIN@@": 1,
+        "@@PYTHON_WIN@@": 1
+      },
+      "purpose": "Analyzer, capture and policy dependencies",
+      "acceptance": "FORMAL-S01..S08"
+    },
+    {
+      "path": "stage3-next/Invoke-Analysis.ps1",
+      "source": {
+        "bytes": 34809,
+        "sha256": "B51DDAA5BA7D7411D917034409968532A383A587436D6B631531FE3C79B71014"
+      },
+      "public": {
+        "bytes": 34775,
+        "sha256": "BEC331684F94347D97BA40434D5B15D7F48A448998049F078A2ADE8EC1A75F67"
+      },
+      "tokens": {
+        "@@PWSH_WIN@@": 2
+      },
+      "purpose": "Analyzer, capture and policy dependencies",
+      "acceptance": "FORMAL-S01..S08"
+    },
+    {
+      "path": "stage3-next/job.py",
+      "source": {
+        "bytes": 9382,
+        "sha256": "F5056205A16CACAC8316DC2F9E0551770CF53035DD3FBC79E73FD45B2BF27C07"
+      },
+      "public": {
+        "bytes": 9382,
+        "sha256": "F5056205A16CACAC8316DC2F9E0551770CF53035DD3FBC79E73FD45B2BF27C07"
+      },
+      "tokens": {},
+      "purpose": "Analyzer, capture and policy dependencies",
+      "acceptance": "FORMAL-S01..S08"
+    },
+    {
+      "path": "stage3-next/policy.py",
+      "source": {
+        "bytes": 4997,
+        "sha256": "3C43CCB885FF1EDEA0F33AABD7108DBC68FB626EA20107501F83DA623D3CE217"
+      },
+      "public": {
+        "bytes": 4997,
+        "sha256": "3C43CCB885FF1EDEA0F33AABD7108DBC68FB626EA20107501F83DA623D3CE217"
+      },
+      "tokens": {},
+      "purpose": "Analyzer, capture and policy dependencies",
+      "acceptance": "FORMAL-S01..S08"
+    },
+    {
+      "path": "stage3-next/rules.txt",
+      "source": {
+        "bytes": 1540,
+        "sha256": "08F29CA0A17245536635AC4DA60CCE2F2BE7A4E8562C5C52BCDB8CDE1A2D79A9"
+      },
+      "public": {
+        "bytes": 1540,
+        "sha256": "08F29CA0A17245536635AC4DA60CCE2F2BE7A4E8562C5C52BCDB8CDE1A2D79A9"
+      },
+      "tokens": {},
+      "purpose": "Analyzer, capture and policy dependencies",
+      "acceptance": "FORMAL-S01..S08"
+    },
+    {
+      "path": "stage3-next/Seal.ps1",
+      "source": {
+        "bytes": 16920,
+        "sha256": "D65032507EBB240E08F8691E57EDB50594183BCD52E8269D4E3EFF89C6455EA2"
+      },
+      "public": {
+        "bytes": 16920,
+        "sha256": "D65032507EBB240E08F8691E57EDB50594183BCD52E8269D4E3EFF89C6455EA2"
+      },
+      "tokens": {},
+      "purpose": "Analyzer, capture and policy dependencies",
+      "acceptance": "FORMAL-S01..S08"
+    },
+    {
+      "path": "stage3-next/seed.txt",
+      "source": {
+        "bytes": 1063,
+        "sha256": "281B41EF9CC35955A95D853EF5835ACCB2F91BD8ABDC63F383105EC43EA17AF8"
+      },
+      "public": {
+        "bytes": 1063,
+        "sha256": "281B41EF9CC35955A95D853EF5835ACCB2F91BD8ABDC63F383105EC43EA17AF8"
+      },
+      "tokens": {},
+      "purpose": "Analyzer, capture and policy dependencies",
+      "acceptance": "FORMAL-S01..S08"
+    },
+    {
+      "path": "stage3-r1/inputs/Invoke-PssaCapture.ps1",
+      "source": {
+        "bytes": 43826,
+        "sha256": "0C8870451286024F8580E5C89B47DC0EC7257F130873CE8FE106A44782A18278"
+      },
+      "public": {
+        "bytes": 43710,
+        "sha256": "9FBA603F3A25C1A8C168E46EB00C7ADAA45161480BBF0AEB8FD54F3F33922E42"
+      },
+      "tokens": {
+        "@@ROOT_POSIX@@": 1,
+        "@@MODULE_POSIX@@": 1,
+        "@@PWSH_POSIX@@": 1
+      },
+      "purpose": "Approved fixed input pair",
+      "acceptance": "FORMAL-S01"
+    },
+    {
+      "path": "stage3-r1/inputs/PreparationAssertions.psm1",
+      "source": {
+        "bytes": 13163,
+        "sha256": "AFA82E807179DF852ECCB05D5A8C8F3919B9B1C4C9D981CFA0CD6F368FE824F4"
+      },
+      "public": {
+        "bytes": 13163,
+        "sha256": "AFA82E807179DF852ECCB05D5A8C8F3919B9B1C4C9D981CFA0CD6F368FE824F4"
+      },
+      "tokens": {},
+      "purpose": "Approved fixed input pair",
+      "acceptance": "FORMAL-S01"
+    },
+    {
+      "path": "stage3-serial/derive_job.py",
+      "source": {
+        "bytes": 3624,
+        "sha256": "71207E1429EFBDCFEABBE620F6D735AC26CA93D49030811A51D8CEF095646989"
+      },
+      "public": {
+        "bytes": 3624,
+        "sha256": "71207E1429EFBDCFEABBE620F6D735AC26CA93D49030811A51D8CEF095646989"
+      },
+      "tokens": {},
+      "purpose": "One child per input and permit protocol",
+      "acceptance": "FORMAL-S02..S03"
+    },
+    {
+      "path": "stage3-serial/derive_ps.py",
+      "source": {
+        "bytes": 11603,
+        "sha256": "E7272845B9340A3B6C07719EDCBFDC1A56F12A12761818E874BFA0F74FF1AB45"
+      },
+      "public": {
+        "bytes": 11603,
+        "sha256": "E7272845B9340A3B6C07719EDCBFDC1A56F12A12761818E874BFA0F74FF1AB45"
+      },
+      "tokens": {},
+      "purpose": "One child per input and permit protocol",
+      "acceptance": "FORMAL-S02..S03"
+    },
+    {
+      "path": "stage3-serial/Invoke-Serial.ps1",
+      "source": {
+        "bytes": 41779,
+        "sha256": "820AE62EC1D20D2F5A90ECDE9BB087C4CDF021464B450966F63DCC77F82C3C78"
+      },
+      "public": {
+        "bytes": 41745,
+        "sha256": "5E5CAB5E391B1D1D8572CBB379CA23C89E59BD0AD0BAE32BF5BE4B0444CD695C"
+      },
+      "tokens": {
+        "@@PWSH_WIN@@": 2
+      },
+      "purpose": "One child per input and permit protocol",
+      "acceptance": "FORMAL-S02..S03"
+    },
+    {
+      "path": "stage3-serial/job_serial.py",
+      "source": {
+        "bytes": 11458,
+        "sha256": "96B558C923193B3E189D991C2BD2F16AECA251C137F90AF67F4FBD2C97253EDC"
+      },
+      "public": {
+        "bytes": 11458,
+        "sha256": "96B558C923193B3E189D991C2BD2F16AECA251C137F90AF67F4FBD2C97253EDC"
+      },
+      "tokens": {},
+      "purpose": "One child per input and permit protocol",
+      "acceptance": "FORMAL-S02..S03"
+    },
+    {
+      "path": "stage3-serial/serial.py",
+      "source": {
+        "bytes": 17023,
+        "sha256": "DB077C8440D1455C648B2747B646503B7213E4FCCC2673132CA27CAB0E1CE706"
+      },
+      "public": {
+        "bytes": 17023,
+        "sha256": "DB077C8440D1455C648B2747B646503B7213E4FCCC2673132CA27CAB0E1CE706"
+      },
+      "tokens": {},
+      "purpose": "One child per input and permit protocol",
+      "acceptance": "FORMAL-S02..S03"
+    },
+    {
+      "path": "stage3-serial/test_serial.py",
+      "source": {
+        "bytes": 11984,
+        "sha256": "63B3C0A71D4C9A07022449F88F75690C45887DF25D1A64FA84C3486B1EB3814D"
+      },
+      "public": {
+        "bytes": 11984,
+        "sha256": "63B3C0A71D4C9A07022449F88F75690C45887DF25D1A64FA84C3486B1EB3814D"
+      },
+      "tokens": {},
+      "purpose": "One child per input and permit protocol",
+      "acceptance": "FORMAL-S02..S03"
+    }
+  ]
+}

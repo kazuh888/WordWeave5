@@ -1,0 +1,30 @@
+[
+  {
+    "source": "@@ROOT_JSON@@\\target\\early-trial-build\\et3\\cargo-gate\\verification\\argv-path01\\05685244-e82d-4a76-8be8-4366a8872b6d\\pssa-capture\\typed-output-7c98c831-f8e8-42d3-91b9-60b54c1d11a2\\Test-PssaCapture.ps1",
+    "name": "Get-CapAst",
+    "start": 2270,
+    "end": 2577,
+    "sha256": "1F8CB6060A5E3EEA4A3AB73D675618747BF6426DCFAA651263A5DDD8D28C513D"
+  },
+  {
+    "source": "@@ROOT_JSON@@\\target\\early-trial-build\\et3\\cargo-gate\\verification\\argv-path01\\05685244-e82d-4a76-8be8-4366a8872b6d\\pssa-capture\\typed-output-7c98c831-f8e8-42d3-91b9-60b54c1d11a2\\Test-PssaCapture.ps1",
+    "name": "Get-CapC16Adapter",
+    "start": 12664,
+    "end": 20186,
+    "sha256": "2A2DD99CD7A7C583841E0716B55C9BB7A67494CAEFD6719B7247824913B8A223"
+  },
+  {
+    "source": "@@ROOT_JSON@@\\target\\early-trial-build\\et3\\cargo-gate\\verification\\argv-path01\\05685244-e82d-4a76-8be8-4366a8872b6d\\pssa-capture\\typed-output-7c98c831-f8e8-42d3-91b9-60b54c1d11a2\\Test-PssaCapture.ps1",
+    "name": "Invoke-CapC16Adapter",
+    "start": 20188,
+    "end": 23590,
+    "sha256": "D8EF94F4D5AB853053D7221899D9EDCBC4B6E4EA2C3E102D5C8B53C75D0F733E"
+  },
+  {
+    "source": "@@ROOT_JSON@@\\tasks\\PSSA-QUALIFICATION-V2-001\\Probe.ps1",
+    "name": "Stop-OnAccessDenial",
+    "start": 718,
+    "end": 3771,
+    "sha256": "82B03BDF27FD82A7EA17A00BAE1C05C7A5024A5BABE4DE771533C4CF6EFCB2BD"
+  }
+]

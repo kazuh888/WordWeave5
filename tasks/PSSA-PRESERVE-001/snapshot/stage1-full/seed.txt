@@ -1,0 +1,16 @@
+$state = @{
+    targetPath = [string]$targetPath; outputRoot = [string]$OutputRoot
+    frequency = [long]$frequency; inputStartTick = [long]$inputStartTick
+    collectionStartTick = [long]$CollectionStartTick; rawBytes = [long]0; now = $now
+    records = [Collections.Generic.List[hashtable]]::new()
+    recordRefs = [Collections.Generic.List[object]]::new()
+    links = [Collections.Generic.List[hashtable]]::new()
+    secondaryErrors = [Collections.Generic.List[Management.Automation.ErrorRecord]]::new()
+    missing = [Collections.Generic.List[string]]::new()
+    artifacts = [Collections.Generic.List[hashtable]]::new()
+    flags = @{ moduleReady = $false; invokeStarted = $false; invokeReturned = $false
+        captureComplete = $false; postBindingsMatched = $false; savedWithinDeadline = $false }
+    counts = @{ ordinary = [int]0; engineOccurrences = [int]0; engineGroups = [int]0
+        unknown = [int]0; signal = [int]0; auxiliary = [int]0 }
+    primaryError = $null; overflow = $false; truncation = $false; captureBroken = $false; finalized = $false
+}
