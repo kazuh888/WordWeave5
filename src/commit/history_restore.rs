@@ -55,6 +55,189 @@ impl RestoreBase<'_, '_> {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct RestoreMetadataStamp {
+    pub(crate) sha256: Sha256,
+    pub(crate) bytes: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct RestoreMetadataSizes {
+    pub(crate) old_deck: Option<RestoreMetadataStamp>,
+    pub(crate) old_progress: Option<RestoreMetadataStamp>,
+    pub(crate) deck: RestoreMetadataStamp,
+    pub(crate) progress: RestoreMetadataStamp,
+    pub(crate) intent_bytes: u64,
+    pub(crate) migration_upper_bytes: u64,
+}
+
+impl RestoreBase<'_, '_> {
+    pub(crate) fn deck_text(&self) -> Option<&str> {
+        self.old_deck.as_deref()
+    }
+}
+
+pub(crate) fn check_history_restore_sizes_under_guard(
+    base: &RestoreBase<'_, '_>,
+    deck: &str,
+    candidate: &Progress,
+    incoming: Option<&RootRef>,
+) -> Result<RestoreMetadataSizes, String> {
+    check_history_restore_sizes_with_limits(base, deck, candidate, incoming, DEFAULT_LIMITS)
+}
+
+fn check_history_restore_sizes_with_limits(
+    base: &RestoreBase<'_, '_>,
+    deck: &str,
+    candidate: &Progress,
+    incoming: Option<&RootRef>,
+    limits: Limits,
+) -> Result<RestoreMetadataSizes, String> {
+    base.recheck_before_publication(limits)?;
+    let progress = serialize_restore_progress(candidate, limits.progress)?;
+    let transaction = RestoreTransactionRef {
+        old_deck: base.old_deck.as_deref(),
+        old_progress: base.old_progress.as_deref(),
+        deck,
+        progress: &progress,
+    };
+    let proof = RestoreProof {
+        base: base.root.clone(),
+        incoming: incoming.cloned(),
+        next: candidate.audio_history.clone(),
+    };
+    check_transaction_limits(transaction, limits)?;
+    let old_wire =
+        validate_restore_metadata_ref(transaction, &proof).map_err(recovery_error_message)?;
+    // Only metadata is checked here: incoming/next may not have been staged.
+    // Count the save formatter's exact output without allocating an envelope.
+    let intent_bytes = write_restore_pending_ref(&mut io::sink(), transaction, &proof, limits)?;
+    Ok(RestoreMetadataSizes {
+        old_deck: transaction
+            .old_deck
+            .map(restore_metadata_stamp)
+            .transpose()?,
+        old_progress: transaction
+            .old_progress
+            .map(restore_metadata_stamp)
+            .transpose()?,
+        deck: restore_metadata_stamp(transaction.deck)?,
+        progress: restore_metadata_stamp(transaction.progress)?,
+        intent_bytes,
+        migration_upper_bytes: transaction
+            .old_progress
+            .filter(|_| old_wire == Some(1))
+            .map_or(0, |raw| raw.len() as u64),
+    })
+}
+
+fn restore_metadata_stamp(raw: &str) -> Result<RestoreMetadataStamp, String> {
+    let hash = crate::assets::sha256(raw.as_bytes())
+        .map_err(|_| "復元する記録のハッシュを計算できません。".to_owned())?;
+    Ok(RestoreMetadataStamp {
+        sha256: Sha256::parse(&hash)
+            .map_err(|_| "復元する記録のハッシュを確認できません。".to_owned())?,
+        bytes: raw.len() as u64,
+    })
+}
+
+fn validate_restore_metadata_ref(
+    transaction: RestoreTransactionRef<'_>,
+    proof: &RestoreProof,
+) -> Result<Option<u32>, HistoryError> {
+    crate::model::parse_deck(transaction.deck)
+        .map_err(|_| history_error(HistoryErrorKind::InvalidDocument))?;
+    let (wire, next_root) = decode_progress_for_material(transaction.progress.as_bytes())
+        .map(|(wire, progress)| (wire, progress.audio_history))?;
+    if wire != 2 {
+        return Err(history_error(HistoryErrorKind::UnsupportedVersion));
+    }
+    let old = transaction
+        .old_progress
+        .map(|raw| {
+            decode_progress_for_material(raw.as_bytes())
+                .map(|(wire, progress)| (wire, progress.audio_history))
+        })
+        .transpose()?;
+    let old_root = old.as_ref().and_then(|(_, history)| history.as_ref());
+    if old_root != proof.base.as_ref() || next_root.as_ref() != proof.next.as_ref() {
+        return Err(history_error(HistoryErrorKind::RelationshipMismatch));
+    }
+    for reference in [&proof.base, &proof.incoming, &proof.next]
+        .into_iter()
+        .flatten()
+    {
+        reference.validate().map_err(contract_error)?;
+    }
+    Ok(old.map(|(wire, _)| wire))
+}
+
+fn write_restore_pending_ref<W: io::Write>(
+    writer: &mut W,
+    transaction: RestoreTransactionRef<'_>,
+    proof: &RestoreProof,
+    limits: Limits,
+) -> Result<u64, String> {
+    check_transaction_limits(transaction, limits)?;
+    for reference in [&proof.base, &proof.incoming, &proof.next]
+        .into_iter()
+        .flatten()
+    {
+        reference
+            .validate()
+            .map_err(|_| "復元する音声履歴の参照が不正です。".to_owned())?;
+    }
+    let envelope = RestoreEnvelopeRef {
+        version: 2,
+        kind: "history_restore",
+        transaction,
+        history: RestoreHistoryRef {
+            base: proof.base.as_ref(),
+            incoming: proof.incoming.as_ref(),
+            next: proof.next.as_ref(),
+        },
+    };
+    let mut counted = BoundedCounter {
+        writer,
+        written: 0,
+        limit: limits.intent,
+    };
+    serde_json::to_writer(&mut counted, &envelope)
+        .map_err(|_| "復元記録を保存上限内で出力できません。".to_owned())?;
+    Ok(counted.written)
+}
+
+struct BoundedCounter<'a, W> {
+    writer: &'a mut W,
+    written: u64,
+    limit: u64,
+}
+
+impl<W: io::Write> io::Write for BoundedCounter<'_, W> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        u64::try_from(bytes.len())
+            .ok()
+            .and_then(|length| self.written.checked_add(length))
+            .filter(|next| *next <= self.limit)
+            .ok_or_else(|| io::Error::other("History restore intent exceeds byte limit"))?;
+        // Reject an oversized chunk before forwarding it, but count only what
+        // the underlying writer accepted. write_all retries short writes.
+        let accepted = self.writer.write(bytes)?;
+        if accepted > bytes.len() {
+            return Err(io::Error::other("Writer reported an invalid byte count"));
+        }
+        self.written = self
+            .written
+            .checked_add(accepted as u64)
+            .ok_or_else(|| io::Error::other("History restore byte count overflow"))?;
+        Ok(accepted)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.writer.flush()
+    }
+}
+
 pub(crate) fn capture_restore_base_under_guard<'s, 'g>(
     storage: &'s Storage,
     guard: &'g ProgressWriteGuard,
@@ -515,28 +698,11 @@ fn encode_restore_pending_ref(
     proof: &RestoreProof,
     limits: Limits,
 ) -> Result<Vec<u8>, String> {
-    check_transaction_limits(transaction, limits)?;
-    for reference in [&proof.base, &proof.incoming, &proof.next]
-        .into_iter()
-        .flatten()
-    {
-        reference.validate().map_err(|e| format!("{e:?}"))?;
-    }
-    let envelope = RestoreEnvelopeRef {
-        version: 2,
-        kind: "history_restore",
-        transaction,
-        history: RestoreHistoryRef {
-            base: proof.base.as_ref(),
-            incoming: proof.incoming.as_ref(),
-            next: proof.next.as_ref(),
-        },
-    };
     let mut writer = LimitedWriter {
         bytes: Vec::new(),
         limit: limits.intent,
     };
-    serde_json::to_writer(&mut writer, &envelope).map_err(|e| e.to_string())?;
+    write_restore_pending_ref(&mut writer, transaction, proof, limits)?;
     Ok(writer.bytes)
 }
 
@@ -567,27 +733,7 @@ fn validate_restore_authority_ref(
     transaction: RestoreTransactionRef<'_>,
     proof: &RestoreProof,
 ) -> Result<(), HistoryError> {
-    crate::model::parse_deck(transaction.deck)
-        .map_err(|_| history_error(HistoryErrorKind::InvalidDocument))?;
-    let (wire, next_root) = decode_progress_for_material(transaction.progress.as_bytes())
-        .map(|(wire, progress)| (wire, progress.audio_history))?;
-    if wire != 2 {
-        return Err(history_error(HistoryErrorKind::UnsupportedVersion));
-    }
-    let old_root = transaction
-        .old_progress
-        .map(|raw| decode_progress_for_material(raw.as_bytes()).map(|(_, p)| p.audio_history))
-        .transpose()?
-        .flatten();
-    if old_root.as_ref() != proof.base.as_ref() || next_root.as_ref() != proof.next.as_ref() {
-        return Err(history_error(HistoryErrorKind::RelationshipMismatch));
-    }
-    for reference in [&proof.base, &proof.incoming, &proof.next]
-        .into_iter()
-        .flatten()
-    {
-        reference.validate().map_err(contract_error)?;
-    }
+    validate_restore_metadata_ref(transaction, proof)?;
     let limits = HistoryLimits {
         max_nodes: 100_000,
         max_total_bytes: u64::MAX,
@@ -5422,6 +5568,858 @@ mod i3_r2_tests {
                     }
                 },
             );
+        }
+
+        // AH-AC15/16, I3-P-M: sizes are measurements, not restore authority.
+        #[cfg(test)]
+        mod i3_pm_tests {
+            use super::*;
+            #[cfg(not(feature = "early-trial"))]
+            use std::cell::Cell;
+            use std::os::windows::fs::OpenOptionsExt;
+
+            fn pm_case(name: &str, count: usize, body: impl Fn(usize)) {
+                scenario(&format!("i3_pm_tests::{name}"), count, body);
+            }
+            fn stamp(raw: &str) -> RestoreMetadataStamp {
+                RestoreMetadataStamp {
+                    sha256: digest(raw.as_bytes()),
+                    bytes: raw.len() as u64,
+                }
+            }
+            fn expected_sizes(
+                old_deck: Option<&str>,
+                old_progress: Option<&str>,
+                deck: &str,
+                progress: &str,
+                intent_bytes: u64,
+                migration_upper_bytes: u64,
+            ) -> RestoreMetadataSizes {
+                RestoreMetadataSizes {
+                    old_deck: old_deck.map(stamp),
+                    old_progress: old_progress.map(stamp),
+                    deck: stamp(deck),
+                    progress: stamp(progress),
+                    intent_bytes,
+                    migration_upper_bytes,
+                }
+            }
+            fn raw_envelope(tx: RestoreTransactionRef<'_>, proof: &RestoreProof) -> Vec<u8> {
+                // Independent compact layout; no production encoder or counting sink.
+                format!("{{\"version\":2,\"kind\":\"history_restore\",\"transaction\":{{\"old_deck\":{},\"old_progress\":{},\"deck\":{},\"progress\":{}}},\"history\":{{\"base\":{},\"incoming\":{},\"next\":{}}}}}",
+                    serde_json::to_string(&tx.old_deck).unwrap(),serde_json::to_string(&tx.old_progress).unwrap(),q(tx.deck),q(tx.progress),
+                    serde_json::to_string(&proof.base).unwrap(),serde_json::to_string(&proof.incoming).unwrap(),serde_json::to_string(&proof.next).unwrap()).into_bytes()
+            }
+            fn ref_value(ch: char, bytes: u64) -> RootRef {
+                RootRef::new(BlobRef {
+                    sha256: Sha256::parse(&ch.to_string().repeat(64)).unwrap(),
+                    bytes,
+                })
+            }
+            fn object_path(f: &F, root: &RootRef) -> PathBuf {
+                f.file("audio-history/assets")
+                    .join(format!("{}.bin", root.as_blob().sha256.as_str()))
+            }
+
+            #[cfg(not(feature = "early-trial"))]
+            #[test]
+            fn pm01_sizes_match_real_published_pending_and_exact_metadata_stamps() {
+                pm_case(
+                    "pm01_sizes_match_real_published_pending_and_exact_metadata_stamps",
+                    6,
+                    |mode| {
+                        let mut f = clean(mode == 1 || mode == 5);
+                        if mode == 2 {
+                            f.proof.incoming = None;
+                            f.proof.next = f.proof.base.clone();
+                        }
+                        if mode == 3 {
+                            f.old = Some(progress(None, "old no history"));
+                            fs::write(f.file("progress.json"), f.old.as_ref().unwrap()).unwrap();
+                            f.proof.base = None;
+                            f.proof.incoming = None;
+                            f.proof.next = None;
+                        }
+                        if mode == 4 {
+                            fs::remove_file(f.file("custom.tsv")).unwrap();
+                            fs::remove_file(f.file("progress.json")).unwrap();
+                            f.old = None;
+                            f.proof.base = None;
+                            f.proof.next = f.proof.incoming.clone();
+                        }
+                        if mode == 5 {
+                            fs::write(f.file("custom.tsv"), b"").unwrap();
+                        }
+                        let mut candidate = proposed(&f);
+                        candidate.audio_history = f.proof.next.clone();
+                        candidate
+                            .japanese_drafts
+                            .insert("stamp".into(), "日本語\n\"\\\u{1}".into());
+                        let before = f.ledger();
+                        let guard = acquire_progress_write().unwrap();
+                        let base = capture_restore_base_under_guard(&f.storage, &guard).unwrap();
+                        let sizes = check_history_restore_sizes_under_guard(
+                            &base,
+                            &f.deck,
+                            &candidate,
+                            f.proof.incoming.as_ref(),
+                        )
+                        .unwrap();
+                        assert_eq!(
+                            sizes,
+                            check_history_restore_sizes_with_limits(
+                                &base,
+                                &f.deck,
+                                &candidate,
+                                f.proof.incoming.as_ref(),
+                                DEFAULT_LIMITS
+                            )
+                            .unwrap()
+                        );
+                        assert_eq!(
+                            f.ledger(),
+                            before,
+                            "measurement is read-only, including v1 migration"
+                        );
+                        let reached = Cell::new(0);
+                        let hook = Hook(|p| {
+                            if p == CP::AfterMaterialIntent {
+                                reached.set(reached.get() + 1);
+                                return Err(ProgressFaultError::Io);
+                            }
+                            Ok(())
+                        });
+                        assert!(save_history_restore_with_publisher(
+                            &base,
+                            &f.deck,
+                            &candidate,
+                            f.proof.incoming.as_ref(),
+                            DEFAULT_LIMITS,
+                            &hook,
+                            atomic_write
+                        )
+                        .is_err());
+                        assert_eq!(reached.get(), 1, "real atomic publication reached");
+                        let actual = fs::read(f.file(PENDING)).unwrap();
+                        let envelope: serde_json::Value = serde_json::from_slice(&actual).unwrap();
+                        let tx = &envelope["transaction"];
+                        let new_progress = serde_json::to_string_pretty(&candidate).unwrap();
+                        assert_eq!(tx["deck"].as_str(), Some(f.deck.as_str()));
+                        assert_eq!(tx["progress"].as_str(), Some(new_progress.as_str()));
+                        assert_eq!(tx["old_progress"].as_str(), f.old.as_deref());
+                        assert_eq!(
+                            tx["old_deck"].as_str(),
+                            if mode == 4 {
+                                None
+                            } else if mode == 5 {
+                                Some("")
+                            } else {
+                                Some(OLD_DECK)
+                            }
+                        );
+                        assert_eq!(
+                            sizes,
+                            expected_sizes(
+                                tx["old_deck"].as_str(),
+                                tx["old_progress"].as_str(),
+                                tx["deck"].as_str().unwrap(),
+                                tx["progress"].as_str().unwrap(),
+                                actual.len() as u64,
+                                if f.migrate {
+                                    f.old.as_ref().unwrap().len() as u64
+                                } else {
+                                    0
+                                }
+                            )
+                        );
+                        assert_eq!(actual, expected_raw(&f, &candidate));
+                        let mut expected = before;
+                        expected.insert(
+                            "host/pending-material-commit.json".into(),
+                            Entry::File(actual),
+                        );
+                        if f.migrate {
+                            f.migrated(&mut expected);
+                        }
+                        assert_eq!(f.ledger(), expected);
+                        assert!(guard.ensure_writable().is_ok());
+                        drop(hook);
+                        drop(base);
+                        drop(guard);
+                        writable();
+                    },
+                );
+            }
+
+            #[test]
+            fn pm02_unstaged_option_combinations_are_measurable_without_authority() {
+                pm_case(
+                    "pm02_unstaged_option_combinations_are_measurable_without_authority",
+                    8,
+                    |mode| {
+                        let mut f = clean(false);
+                        if mode & 1 == 0 {
+                            f.old = Some(progress(None, "base none"));
+                            f.proof.base = None;
+                            fs::write(f.file("progress.json"), f.old.as_ref().unwrap()).unwrap();
+                        }
+                        let incoming = (mode & 2 != 0).then(|| ref_value('c', 777));
+                        let next = (mode & 4 != 0).then(|| ref_value('e', 888));
+                        for reference in incoming.iter().chain(next.iter()) {
+                            reference
+                                .validate()
+                                .expect("FIXTURE_FAILURE valid unstaged ref");
+                            assert!(!object_path(&f, reference).exists());
+                        }
+                        let mut candidate = proposed(&f);
+                        candidate.audio_history = next.clone();
+                        let serialized = serde_json::to_string_pretty(&candidate).unwrap();
+                        let proof = RestoreProof {
+                            base: f.proof.base.clone(),
+                            incoming: incoming.clone(),
+                            next,
+                        };
+                        let tx = RestoreTransactionRef {
+                            old_deck: Some(OLD_DECK),
+                            old_progress: f.old.as_deref(),
+                            deck: &f.deck,
+                            progress: &serialized,
+                        };
+                        let before = f.ledger();
+                        let guard = acquire_progress_write().unwrap();
+                        let base = capture_restore_base_under_guard(&f.storage, &guard).unwrap();
+                        let sizes = check_history_restore_sizes_under_guard(
+                            &base,
+                            &f.deck,
+                            &candidate,
+                            incoming.as_ref(),
+                        )
+                        .unwrap();
+                        assert_eq!(
+                            sizes,
+                            expected_sizes(
+                                tx.old_deck,
+                                tx.old_progress,
+                                tx.deck,
+                                tx.progress,
+                                raw_envelope(tx, &proof).len() as u64,
+                                0
+                            )
+                        );
+                        assert_eq!(
+                            f.ledger(),
+                            before,
+                            "no reference read, stage or M/pending write"
+                        );
+                        #[cfg(not(feature = "early-trial"))]
+                        if mode != 0 {
+                            assert!(save_history_restore_with_publisher(
+                                &base,
+                                &f.deck,
+                                &candidate,
+                                incoming.as_ref(),
+                                DEFAULT_LIMITS,
+                                &NoProgressFaults,
+                                |_, _| panic!("size success granted publication authority")
+                            )
+                            .is_err());
+                            assert_eq!(f.ledger(), before);
+                        }
+                        drop(base);
+                        drop(guard);
+                        writable();
+                    },
+                );
+            }
+
+            #[test]
+            fn pm03_capture_verification_is_not_reused_as_size_time_authority() {
+                pm_case(
+                    "pm03_capture_verification_is_not_reused_as_size_time_authority",
+                    2,
+                    |mode| {
+                        let f = clean(false);
+                        let mut candidate = proposed(&f);
+                        candidate.audio_history = f.proof.base.clone();
+                        let guard = acquire_progress_write().unwrap();
+                        let base = capture_restore_base_under_guard(&f.storage, &guard).unwrap();
+                        let path = object_path(&f, f.proof.base.as_ref().unwrap());
+                        if mode == 0 {
+                            fs::remove_file(&path).unwrap();
+                        } else {
+                            let mut bytes = fs::read(&path).unwrap();
+                            bytes[0] ^= 1;
+                            fs::write(&path, bytes).unwrap();
+                        }
+                        let injected = f.ledger();
+                        assert!(
+                            check_history_restore_sizes_under_guard(
+                                &base, &f.deck, &candidate, None
+                            )
+                            .is_ok(),
+                            "size check does not reread any closure"
+                        );
+                        assert_eq!(f.ledger(), injected);
+                        #[cfg(not(feature = "early-trial"))]
+                        {
+                            assert!(save_history_restore_with_publisher(
+                                &base,
+                                &f.deck,
+                                &candidate,
+                                None,
+                                DEFAULT_LIMITS,
+                                &NoProgressFaults,
+                                |_, _| panic!("corrupt current root accepted after sizing")
+                            )
+                            .is_err());
+                            assert_eq!(f.ledger(), injected);
+                        }
+                        drop(base);
+                        drop(guard);
+                        writable();
+                    },
+                );
+            }
+
+            #[test]
+            fn pm04_each_utf8_and_escaped_cap_accepts_exact_and_rejects_one_over() {
+                pm_case(
+                    "pm04_each_utf8_and_escaped_cap_accepts_exact_and_rejects_one_over",
+                    10,
+                    |mode| {
+                        let field = mode / 2;
+                        let over = mode % 2 == 1;
+                        let mut f = clean(true);
+                        let mut candidate = proposed(&f);
+                        candidate
+                            .japanese_drafts
+                            .insert("limits".into(), "日本\n\"\\\u{1}".repeat(40));
+                        let serialized = serde_json::to_string_pretty(&candidate).unwrap();
+                        let old_deck = if field == 0 {
+                            "旧\"\n".repeat(f.deck.len())
+                        } else {
+                            OLD_DECK.into()
+                        };
+                        fs::write(f.file("custom.tsv"), &old_deck).unwrap();
+                        if field == 2 {
+                            let old = format!(
+                                "{}{}",
+                                f.old.as_ref().unwrap(),
+                                " ".repeat(serialized.len() + 1)
+                            );
+                            fs::write(f.file("progress.json"), &old).unwrap();
+                            f.old = Some(old);
+                        }
+                        let tx = RestoreTransactionRef {
+                            old_deck: Some(&old_deck),
+                            old_progress: f.old.as_deref(),
+                            deck: &f.deck,
+                            progress: &serialized,
+                        };
+                        let raw = raw_envelope(tx, &f.proof);
+                        let target = match field {
+                            0 => old_deck.len(),
+                            1 => f.deck.len(),
+                            2 => f.old.as_ref().unwrap().len(),
+                            3 => serialized.len(),
+                            _ => raw.len(),
+                        };
+                        let mut limits = DEFAULT_LIMITS;
+                        let cap = target as u64 - u64::from(over);
+                        match field {
+                            0 | 1 => limits.deck = cap,
+                            2 | 3 => limits.progress = cap,
+                            _ => limits.intent = cap,
+                        }
+                        if field < 4 {
+                            let other = match field {
+                                0 => f.deck.len(),
+                                1 => old_deck.len(),
+                                2 => serialized.len(),
+                                _ => f.old.as_ref().unwrap().len(),
+                            };
+                            assert!(
+                                other < target,
+                                "FIXTURE_FAILURE only target raw field can exceed cap"
+                            );
+                        }
+                        if field == 4 {
+                            assert!(
+                                raw.len()
+                                    > old_deck.len()
+                                        + f.old.as_ref().unwrap().len()
+                                        + f.deck.len()
+                                        + serialized.len()
+                            );
+                        }
+                        let before = f.ledger();
+                        let guard = acquire_progress_write().unwrap();
+                        let base = capture_restore_base_under_guard(&f.storage, &guard).unwrap();
+                        let result = check_history_restore_sizes_with_limits(
+                            &base,
+                            &f.deck,
+                            &candidate,
+                            f.proof.incoming.as_ref(),
+                            limits,
+                        );
+                        let mut output = vec![];
+                        let count = write_restore_pending_ref(&mut output, tx, &f.proof, limits);
+                        let encoded = encode_restore_pending_ref(tx, &f.proof, limits);
+                        if over {
+                            assert!(result.is_err());
+                            assert!(count.is_err());
+                            assert!(encoded.is_err());
+                            assert!(output.len() as u64 <= limits.intent);
+                            if field != 4 {
+                                assert!(output.is_empty());
+                            }
+                        } else {
+                            assert_eq!(
+                                result.unwrap(),
+                                expected_sizes(
+                                    tx.old_deck,
+                                    tx.old_progress,
+                                    tx.deck,
+                                    tx.progress,
+                                    raw.len() as u64,
+                                    f.old.as_ref().unwrap().len() as u64
+                                )
+                            );
+                            assert_eq!(count.unwrap(), raw.len() as u64);
+                            assert_eq!(output, raw);
+                            assert_eq!(encoded.unwrap(), raw);
+                        }
+                        assert_eq!(f.ledger(), before);
+                        drop(base);
+                        drop(guard);
+                        writable();
+                    },
+                );
+            }
+
+            #[test]
+            fn pm05_size_rejects_versions_structural_invalidity_and_invalid_references() {
+                pm_case(
+                    "pm05_size_rejects_versions_structural_invalidity_and_invalid_references",
+                    10,
+                    |mode| {
+                        let f = clean(false);
+                        let mut candidate = proposed(&f);
+                        let mut incoming = f.proof.incoming.clone();
+                        let mut deck = f.deck.as_str();
+                        match mode {
+                            0 => candidate.version = 1,
+                            1 => candidate.version = 3,
+                            2 => candidate.settings.speech_volume = 2.0,
+                            3 => candidate.settings.speech_volume = f64::NAN,
+                            4 => candidate.settings.input_tint.depth = 101,
+                            5 => candidate.audio_history = Some(ref_value('b', 0)),
+                            6 => {
+                                candidate.audio_history = Some(ref_value('b', 8 * 1024 * 1024 + 1))
+                            }
+                            7 => incoming = Some(ref_value('b', 0)),
+                            8 => incoming = Some(ref_value('b', 8 * 1024 * 1024 + 1)),
+                            _ => deck = "invalid deck",
+                        }
+                        let guard = acquire_progress_write().unwrap();
+                        let base = capture_restore_base_under_guard(&f.storage, &guard).unwrap();
+                        let before = f.ledger();
+                        assert!(
+                            check_history_restore_sizes_under_guard(
+                                &base,
+                                deck,
+                                &candidate,
+                                incoming.as_ref()
+                            )
+                            .is_err(),
+                            "invalid mode={mode}"
+                        );
+                        assert_eq!(f.ledger(), before);
+                        drop(base);
+                        drop(guard);
+                        writable();
+                    },
+                );
+            }
+
+            #[test]
+            fn pm06_size_rechecks_exact_cas_pending_guard_and_read_errors() {
+                pm_case(
+                    "pm06_size_rechecks_exact_cas_pending_guard_and_read_errors",
+                    11,
+                    |mode| {
+                        let f = clean(false);
+                        let candidate = proposed(&f);
+                        let guard = acquire_progress_write().unwrap();
+                        let base = capture_restore_base_under_guard(&f.storage, &guard).unwrap();
+                        match mode {
+                            0 => fs::write(
+                                f.file("progress.json"),
+                                progress(f.proof.base.as_ref(), "changed nonhistory"),
+                            )
+                            .unwrap(),
+                            1 => fs::write(
+                                f.file("progress.json"),
+                                format!("{}\n", f.old.as_ref().unwrap()),
+                            )
+                            .unwrap(),
+                            2 => fs::remove_file(f.file("progress.json")).unwrap(),
+                            3 => fs::write(f.file("custom.tsv"), b"changed deck").unwrap(),
+                            4 => fs::remove_file(f.file("custom.tsv")).unwrap(),
+                            5 => fs::write(f.file(PENDING), &f.raw).unwrap(),
+                            6 => fs::write(f.file(PENDING), b"broken pending").unwrap(),
+                            7 => fs::create_dir(f.file(PENDING)).unwrap(),
+                            8 => guard.block_writes(),
+                            _ => {}
+                        }
+                        let injected = f.ledger();
+                        let gate = guard.ensure_writable().map_err(|e| e.message());
+                        let lock = if mode >= 9 {
+                            let path = f.file(if mode == 9 {
+                                "progress.json"
+                            } else {
+                                "custom.tsv"
+                            });
+                            let held = fs::OpenOptions::new()
+                                .read(true)
+                                .share_mode(0)
+                                .open(&path)
+                                .expect("FIXTURE_FAILURE sharing denial");
+                            assert!(fs::read(path).is_err());
+                            Some(held)
+                        } else {
+                            None
+                        };
+                        assert!(check_history_restore_sizes_under_guard(
+                            &base,
+                            &f.deck,
+                            &candidate,
+                            f.proof.incoming.as_ref()
+                        )
+                        .is_err());
+                        drop(lock);
+                        assert_eq!(f.ledger(), injected);
+                        assert_eq!(
+                            guard.ensure_writable().map_err(|e| e.message()),
+                            gate,
+                            "measurement does not change write-block state"
+                        );
+                        drop(base);
+                        drop(guard);
+                        if mode != 8 {
+                            writable();
+                        }
+                    },
+                );
+            }
+
+            #[test]
+            fn pm07_shared_metadata_validation_is_strict_without_changing_pure_encoder() {
+                pm_case(
+                    "pm07_shared_metadata_validation_is_strict_without_changing_pure_encoder",
+                    10,
+                    |mode| {
+                        let f = clean(false);
+                        let candidate = proposed(&f);
+                        let mut old = f.old.clone();
+                        let mut next = serde_json::to_string_pretty(&candidate).unwrap();
+                        let mut proof = RestoreProof {
+                            base: f.proof.base.clone(),
+                            incoming: f.proof.incoming.clone(),
+                            next: f.proof.next.clone(),
+                        };
+                        match mode {
+                            1 => {
+                                old = Some(V1.into());
+                                proof.base = None;
+                            }
+                            2 => {
+                                old = None;
+                                proof.base = None;
+                            }
+                            3 => old = Some("{bad".into()),
+                            4 => next = "{bad".into(),
+                            5 => next = V1.into(),
+                            6 => proof.base = None,
+                            7 => proof.next = None,
+                            8 => proof.incoming = Some(ref_value('d', 0)),
+                            9 => {
+                                let mut value = serde_json::to_value(&candidate).unwrap();
+                                value
+                                    .as_object_mut()
+                                    .unwrap()
+                                    .insert("unknown".into(), true.into());
+                                next = serde_json::to_string(&value).unwrap();
+                            }
+                            _ => {}
+                        }
+                        let tx = RestoreTransactionRef {
+                            old_deck: Some(OLD_DECK),
+                            old_progress: old.as_deref(),
+                            deck: &f.deck,
+                            progress: &next,
+                        };
+                        let before = f.ledger();
+                        let actual = validate_restore_metadata_ref(tx, &proof);
+                        if mode <= 2 {
+                            assert_eq!(
+                                actual.unwrap(),
+                                match mode {
+                                    0 => Some(2),
+                                    1 => Some(1),
+                                    _ => None,
+                                }
+                            );
+                        } else {
+                            assert!(actual.is_err());
+                        }
+                        // Pure encoding still accepts arbitrary bounded raw metadata strings
+                        // and proof relationships; only invalid RootRef values are rejected.
+                        let encoded = encode_restore_pending_ref(tx, &proof, DEFAULT_LIMITS);
+                        if mode == 8 {
+                            assert!(encoded.is_err());
+                        } else {
+                            assert_eq!(encoded.unwrap(), raw_envelope(tx, &proof));
+                        }
+                        assert_eq!(f.ledger(), before);
+                        writable();
+                    },
+                );
+            }
+
+            #[test]
+            fn pm08_migration_upper_bound_none_empty_and_borrowed_deck_are_exact() {
+                pm_case(
+                    "pm08_migration_upper_bound_none_empty_and_borrowed_deck_are_exact",
+                    9,
+                    |mode| {
+                        let wire = mode / 3;
+                        let deck_case = mode % 3;
+                        let mut f = clean(wire == 0);
+                        if wire == 2 {
+                            fs::remove_file(f.file("progress.json")).unwrap();
+                            f.old = None;
+                            f.proof.base = None;
+                        }
+                        let old_deck = match deck_case {
+                            0 => {
+                                fs::remove_file(f.file("custom.tsv")).unwrap();
+                                None
+                            }
+                            1 => {
+                                fs::write(f.file("custom.tsv"), b"").unwrap();
+                                Some("")
+                            }
+                            _ => Some(OLD_DECK),
+                        };
+                        if wire == 0 && deck_case > 0 {
+                            fs::create_dir_all(f.file("backups")).unwrap();
+                            fs::write(
+                                f.temp.0.join(f.migration_rel()),
+                                if deck_case == 1 {
+                                    f.old.as_ref().unwrap().as_bytes()
+                                } else {
+                                    b"conflicting backup must not be inspected for sizing"
+                                },
+                            )
+                            .unwrap();
+                        }
+                        let candidate = proposed(&f);
+                        let serialized = serde_json::to_string_pretty(&candidate).unwrap();
+                        let proof = RestoreProof {
+                            base: f.proof.base.clone(),
+                            incoming: f.proof.incoming.clone(),
+                            next: candidate.audio_history.clone(),
+                        };
+                        let tx = RestoreTransactionRef {
+                            old_deck,
+                            old_progress: f.old.as_deref(),
+                            deck: &f.deck,
+                            progress: &serialized,
+                        };
+                        let before = f.ledger();
+                        let guard = acquire_progress_write().unwrap();
+                        let base = capture_restore_base_under_guard(&f.storage, &guard).unwrap();
+                        assert_eq!(base.deck_text(), old_deck);
+                        if let Some(text) = base.deck_text() {
+                            assert!(
+                                std::ptr::eq(text, base.old_deck.as_deref().unwrap()),
+                                "getter borrows the captured String"
+                            );
+                        }
+                        let size = check_history_restore_sizes_under_guard(
+                            &base,
+                            &f.deck,
+                            &candidate,
+                            f.proof.incoming.as_ref(),
+                        )
+                        .unwrap();
+                        assert_eq!(
+                            size,
+                            expected_sizes(
+                                tx.old_deck,
+                                tx.old_progress,
+                                tx.deck,
+                                tx.progress,
+                                raw_envelope(tx, &proof).len() as u64,
+                                if wire == 0 {
+                                    f.old.as_ref().unwrap().len() as u64
+                                } else {
+                                    0
+                                }
+                            )
+                        );
+                        if deck_case == 0 {
+                            assert!(size.old_deck.is_none());
+                        } else if deck_case == 1 {
+                            assert_eq!(size.old_deck, Some(stamp("")));
+                        }
+                        assert_eq!(f.ledger(), before);
+                        drop(base);
+                        drop(guard);
+                        writable();
+                    },
+                );
+            }
+
+            struct ShortSink {
+                bytes: Vec<u8>,
+                chunk: usize,
+                fail_at: Option<usize>,
+                zero_at: Option<usize>,
+                cap: u64,
+                calls: usize,
+            }
+            impl io::Write for ShortSink {
+                fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                    self.calls += 1;
+                    assert!(
+                        self.bytes.len() as u64 + bytes.len() as u64 <= self.cap,
+                        "over-limit chunk reached downstream writer"
+                    );
+                    if self.fail_at.is_some_and(|at| self.bytes.len() >= at) {
+                        return Err(io::Error::other("PM synthetic sink failure"));
+                    }
+                    if self.zero_at.is_some_and(|at| self.bytes.len() >= at) {
+                        return Ok(0);
+                    }
+                    let end = self.fail_at.or(self.zero_at).unwrap_or(usize::MAX);
+                    let n = bytes.len().min(self.chunk).min(end - self.bytes.len());
+                    self.bytes.extend_from_slice(&bytes[..n]);
+                    Ok(n)
+                }
+                fn flush(&mut self) -> io::Result<()> {
+                    Ok(())
+                }
+            }
+            #[test]
+            fn pm09_shared_formatter_counts_short_writes_and_rejects_partial_io() {
+                pm_case(
+                    "pm09_shared_formatter_counts_short_writes_and_rejects_partial_io",
+                    7,
+                    |mode| {
+                        let tx = RestoreTransactionRef {
+                            old_deck: None,
+                            old_progress: Some("旧\"\n"),
+                            deck: "新\\\u{1}",
+                            progress: "raw is not a Progress document",
+                        };
+                        let proof = RestoreProof {
+                            base: None,
+                            incoming: Some(ref_value('f', 17)),
+                            next: None,
+                        };
+                        let raw = raw_envelope(tx, &proof);
+                        let mut limits = DEFAULT_LIMITS;
+                        limits.intent = raw.len() as u64 - u64::from(mode == 6);
+                        let mut sink = ShortSink {
+                            bytes: vec![],
+                            chunk: if mode == 0 { 1 } else { 3 },
+                            fail_at: match mode {
+                                2 => Some(0),
+                                3 => Some(17),
+                                4 => Some(raw.len() - 1),
+                                _ => None,
+                            },
+                            zero_at: (mode == 5).then_some(13),
+                            cap: limits.intent,
+                            calls: 0,
+                        };
+                        let result = write_restore_pending_ref(&mut sink, tx, &proof, limits);
+                        if mode != 6 {
+                            assert!(sink.calls > 0, "in-limit formatting reached the sink");
+                        }
+                        assert_eq!(sink.bytes, raw[..sink.bytes.len()]);
+                        if mode <= 1 {
+                            assert_eq!(result.unwrap(), raw.len() as u64);
+                            assert_eq!(sink.bytes, raw);
+                            assert_eq!(
+                                encode_restore_pending_ref(tx, &proof, limits).unwrap(),
+                                raw
+                            );
+                        } else {
+                            assert!(result.is_err());
+                            if let Some(at) = sink.fail_at.or(sink.zero_at) {
+                                assert_eq!(sink.bytes.len(), at);
+                            }
+                            assert!(sink.bytes.len() as u64 <= limits.intent);
+                        }
+                        writable();
+                    },
+                );
+            }
+
+            #[test]
+            fn pm10_successful_measurement_does_not_bypass_later_cas_or_pending() {
+                pm_case(
+                    "pm10_successful_measurement_does_not_bypass_later_cas_or_pending",
+                    2,
+                    |mode| {
+                        let f = clean(false);
+                        let candidate = proposed(&f);
+                        let guard = acquire_progress_write().unwrap();
+                        let base = capture_restore_base_under_guard(&f.storage, &guard).unwrap();
+                        let before = f.ledger();
+                        assert!(check_history_restore_sizes_under_guard(
+                            &base,
+                            &f.deck,
+                            &candidate,
+                            f.proof.incoming.as_ref()
+                        )
+                        .is_ok());
+                        assert_eq!(f.ledger(), before);
+                        if mode == 0 {
+                            fs::write(f.file("custom.tsv"), b"author changed after measurement")
+                                .unwrap();
+                        } else {
+                            fs::write(f.file(PENDING), &f.raw).unwrap();
+                        }
+                        let injected = f.ledger();
+                        assert!(check_history_restore_sizes_under_guard(
+                            &base,
+                            &f.deck,
+                            &candidate,
+                            f.proof.incoming.as_ref()
+                        )
+                        .is_err());
+                        #[cfg(not(feature = "early-trial"))]
+                        assert!(save_history_restore_with_publisher(
+                            &base,
+                            &f.deck,
+                            &candidate,
+                            f.proof.incoming.as_ref(),
+                            DEFAULT_LIMITS,
+                            &NoProgressFaults,
+                            |_, _| panic!("stale size measurement authorized save")
+                        )
+                        .is_err());
+                        assert_eq!(f.ledger(), injected);
+                        drop(base);
+                        drop(guard);
+                        writable();
+                    },
+                );
+            }
         }
     }
 }

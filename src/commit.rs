@@ -1,7 +1,8 @@
 //! Recoverable two-file commit. A pending intent blocks unrelated progress saves.
 mod history_restore;
 pub(crate) use history_restore::{
-    capture_restore_base_under_guard, save_history_restore_under_guard, RestoreBase,
+    capture_restore_base_under_guard, check_history_restore_sizes_under_guard,
+    save_history_restore_under_guard, RestoreBase, RestoreMetadataSizes, RestoreMetadataStamp,
 };
 #[cfg(all(test, windows, feature = "early-trial"))]
 mod early_trial_paths_tests {
