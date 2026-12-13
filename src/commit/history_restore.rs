@@ -2035,3 +2035,1695 @@ mod i3_r1_tests {
         }
     }
 }
+
+// AH-AC15/16, I3-R2: independent shared-replay tests. No R3 publisher calls.
+#[cfg(all(test, windows))]
+mod i3_r2_tests {
+    use super::*;
+    #[cfg(not(feature = "early-trial"))]
+    use crate::store::{NoProgressFaults, Progress, ProgressGateError, ProgressHistoryHead};
+    use crate::{
+        assets,
+        audio_history::*,
+        commit::{self, recover_with_io_under_guard, DEFAULT_LIMITS},
+        model,
+        store::{
+            acquire_progress_write, atomic_write, ProgressCheckpoint as CP, ProgressFaultError,
+            ProgressFaults, Storage,
+        },
+    };
+    #[cfg(not(feature = "early-trial"))]
+    use std::{cell::Cell, os::windows::fs::OpenOptionsExt};
+    use std::{
+        cell::RefCell,
+        collections::BTreeMap,
+        fs,
+        io::{self, Read},
+        os::windows::fs::MetadataExt,
+        path::{Path, PathBuf},
+        process::{Command, Stdio},
+        sync::atomic::{AtomicU64, Ordering},
+        thread,
+        time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    };
+    const PENDING: &str = "pending-material-commit.json";
+    const OLD_DECK: &str = "exact old deck need not parse\r\n";
+    const V1: &str = r#"{ "version":1,"settings":{"topic":"合成 old"},"memories":{},"reviews":[],"suspended":[],"ai_calls":{},"study_seconds":{},"japanese_drafts":{"fixture":"保持する"} }"#;
+    const PREFIX: &str = "commit::history_restore::i3_r2_tests::";
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    struct Temp(PathBuf);
+    impl Temp {
+        fn new() -> Self {
+            let nonce = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            let path = std::env::temp_dir().join(format!(
+                "ww5-r2-{}-{nonce}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            fs::create_dir(&path).expect("FIXTURE_FAILURE unique isolated root");
+            Self(path)
+        }
+    }
+    impl Drop for Temp {
+        fn drop(&mut self) {
+            fn safe(path: &Path) -> bool {
+                let Ok(meta) = fs::symlink_metadata(path) else {
+                    return false;
+                };
+                if meta.file_attributes() & 0x400 != 0 {
+                    return false;
+                }
+                !meta.is_dir()
+                    || fs::read_dir(path)
+                        .map(|entries| {
+                            entries
+                                .into_iter()
+                                .all(|e| e.map(|e| safe(&e.path())).unwrap_or(false))
+                        })
+                        .unwrap_or(false)
+            }
+            if safe(&self.0) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+    }
+    // Each scenario gets its own process, because the production write-block
+    // cannot and must not be reset by tests. Both pipes are drained concurrently.
+    fn isolated(name: &str, count: usize, body: impl Fn(usize)) {
+        let case = format!("{PREFIX}{name}");
+        if std::env::var("WW5_R2_CHILD").as_deref() == Ok(case.as_str()) {
+            let index: usize = std::env::var("WW5_R2_INDEX").unwrap().parse().unwrap();
+            assert!(index < count);
+            body(index);
+            println!("R2_CHILD_OK:{case}:{index}");
+            return;
+        }
+        for index in 0..count {
+            let temp = Temp::new();
+            let local = temp.0.join("local");
+            let scratch = temp.0.join("temp");
+            fs::create_dir(&local).unwrap();
+            fs::create_dir(&scratch).unwrap();
+            let mut child = Command::new(std::env::current_exe().unwrap())
+                .args([&case, "--exact", "--nocapture", "--test-threads=1"])
+                .env("WW5_R2_CHILD", &case)
+                .env("WW5_R2_INDEX", index.to_string())
+                .env("TEMP", &scratch)
+                .env("TMP", &scratch)
+                .env("LOCALAPPDATA", &local)
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .expect("FIXTURE_FAILURE spawn");
+            let mut stdout = child.stdout.take().unwrap();
+            let mut stderr = child.stderr.take().unwrap();
+            let out = thread::spawn(move || {
+                let mut v = Vec::new();
+                stdout.read_to_end(&mut v).unwrap();
+                v
+            });
+            let err = thread::spawn(move || {
+                let mut v = Vec::new();
+                stderr.read_to_end(&mut v).unwrap();
+                v
+            });
+            let deadline = Instant::now() + Duration::from_secs(30);
+            let mut timed_out = false;
+            let status = loop {
+                if let Some(status) = child.try_wait().unwrap() {
+                    break status;
+                }
+                if Instant::now() >= deadline {
+                    timed_out = true;
+                    child.kill().unwrap();
+                    break child.wait().unwrap();
+                }
+                thread::sleep(Duration::from_millis(10));
+            };
+            let out = String::from_utf8(out.join().unwrap()).unwrap();
+            let err = String::from_utf8(err.join().unwrap()).unwrap();
+            assert!(
+                !timed_out,
+                "child killed/reaped: {case}/{index}\n{out}\n{err}"
+            );
+            assert!(
+                status.success(),
+                "child {case}/{index}: {status}\n{out}\n{err}"
+            );
+            assert!(
+                out.contains("running 1 test")
+                    && out.contains("1 passed; 0 failed")
+                    && out.contains(&format!("R2_CHILD_OK:{case}:{index}")),
+                "missing exact successful child: {out}"
+            );
+            for line in err.lines().filter(|line| line.starts_with("R2 ")) {
+                eprintln!("{line}");
+            }
+            eprintln!("R2 scenario {name}/{index} complete");
+        }
+    }
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    enum Entry {
+        Directory,
+        File(Vec<u8>),
+        Lock(u64),
+    }
+    type Ledger = BTreeMap<PathBuf, Entry>;
+    fn ledger(base: &Path) -> Ledger {
+        fn walk(base: &Path, dir: &Path, out: &mut Ledger) {
+            for e in fs::read_dir(dir).unwrap() {
+                let path = e.unwrap().path();
+                let meta = fs::symlink_metadata(&path).unwrap();
+                assert_eq!(
+                    meta.file_attributes() & 0x400,
+                    0,
+                    "FIXTURE_FAILURE unexpected reparse"
+                );
+                let rel = path.strip_prefix(base).unwrap().to_owned();
+                if meta.is_dir() {
+                    out.insert(rel, Entry::Directory);
+                    walk(base, &path, out);
+                } else if path.file_name().unwrap() == "app.lock" {
+                    out.insert(rel, Entry::Lock(meta.len()));
+                } else {
+                    out.insert(rel, Entry::File(fs::read(path).unwrap()));
+                }
+            }
+        }
+        let mut out = BTreeMap::new();
+        walk(base, base, &mut out);
+        out
+    }
+    fn digest(bytes: &[u8]) -> Sha256 {
+        Sha256::parse(&assets::sha256(bytes).unwrap()).unwrap()
+    }
+    fn id(n: u64) -> TrialId {
+        TrialId::parse(&format!("00000000-0000-4000-8000-{n:012x}")).unwrap()
+    }
+    fn q(value: &str) -> String {
+        serde_json::to_string(value).unwrap()
+    }
+    fn progress(root: Option<&RootRef>, topic: &str) -> String {
+        format!(
+            r#"{{ "version":2,"audio_history":{},"settings":{{"topic":{}}},"memories":{{}},"reviews":[],"suspended":[],"ai_calls":{{}},"study_seconds":{{}} }}"#,
+            serde_json::to_string(&root).unwrap(),
+            q(topic)
+        )
+    }
+    fn trial(n: u64, original: BlobRef) -> TrialRevision {
+        TrialRevision {
+            schema_version: 1,
+            id: id(n),
+            revision: 1,
+            previous: None,
+            created_at: RecordedAt {
+                utc_millis: 1_700_000_000_000,
+                offset_minutes: 540,
+            },
+            input: FrozenInput {
+                audio: AudioSnapshot {
+                    original,
+                    format: AudioFormat::Wav,
+                    rate: 8000,
+                    channels: 1,
+                    frames: 1,
+                    origin: Origin::Imported,
+                    warnings: vec![],
+                },
+                reference: ReferenceSnapshot {
+                    text: "Read.".into(),
+                    sha256: digest(b"Read."),
+                    source: None,
+                },
+                goal: None,
+                capture: CaptureProfile {
+                    device: None,
+                    distance: None,
+                    gain: None,
+                    environment: None,
+                    confirmed_at: None,
+                    version: digest(
+                        br#"{"device":null,"distance":null,"gain":null,"environment":null}"#,
+                    ),
+                },
+            },
+            claim: PracticeClaim::Reference,
+            match_evidence: vec![],
+            analysis: BTreeMap::new(),
+            advice: BTreeMap::new(),
+            reflections: vec![],
+            trashed_at: None,
+        }
+    }
+    fn root(revision: u64, next: u64, heads: &[(u64, u64, BlobRef)]) -> HistoryRoot {
+        HistoryRoot {
+            schema_version: 1,
+            revision,
+            next_save_sequence: next,
+            trials: heads
+                .iter()
+                .map(|(n, s, b)| {
+                    (
+                        id(*n),
+                        TrialHead {
+                            document: b.clone(),
+                            admitted_sequence: *s,
+                        },
+                    )
+                })
+                .collect(),
+            receipts: BTreeMap::new(),
+        }
+    }
+    struct F {
+        storage: Storage,
+        #[cfg(not(feature = "early-trial"))]
+        other: Storage,
+        // Keep the second host lock alive through the fixture in both builds;
+        // only the normal build probes its writers after an unknown outcome.
+        #[cfg(feature = "early-trial")]
+        _other: Storage,
+        temp: Temp,
+        old: Option<String>,
+        next: String,
+        deck: String,
+        raw: Vec<u8>,
+        proof: RestoreProof,
+        #[cfg(not(feature = "early-trial"))]
+        original: BlobRef,
+        // Retain the same reference values and field drop order in early trial.
+        #[cfg(feature = "early-trial")]
+        _original: BlobRef,
+        #[cfg(not(feature = "early-trial"))]
+        trial: BlobRef,
+        #[cfg(feature = "early-trial")]
+        _trial: BlobRef,
+        migrate: bool,
+    }
+    impl F {
+        fn new(migrate: bool, state: u8) -> Self {
+            let temp = Temp::new();
+            let storage = Storage::at(temp.0.join("host")).unwrap();
+            let other = Storage::at(temp.0.join("other")).unwrap();
+            fs::create_dir_all(storage.dir.join("audio-history/assets")).unwrap();
+            fs::create_dir_all(storage.dir.join("audio-history/work/empty")).unwrap();
+            fs::write(temp.0.join("ink"), b"synthetic neighboring ink").unwrap();
+            let put = |bytes: &[u8]| {
+                let b = BlobRef {
+                    sha256: digest(bytes),
+                    bytes: bytes.len() as u64,
+                };
+                fs::write(
+                    storage
+                        .dir
+                        .join("audio-history/assets")
+                        .join(format!("{}.bin", b.sha256.as_str())),
+                    bytes,
+                )
+                .unwrap();
+                b
+            };
+            let original = put(b"r2 synthetic shared original");
+            let t1 = trial(1, original.clone());
+            let t2 = trial(2, original.clone());
+            t1.validate().unwrap();
+            t2.validate().unwrap();
+            let t1 = put(&serde_json::to_vec(&t1).unwrap());
+            let t2 = put(&serde_json::to_vec(&t2).unwrap());
+            let a = root(2, 4, &[(1, 3, t1.clone())]);
+            let b = root(5, 10, &[(2, 9, t2.clone())]);
+            let merged = root(6, 5, &[(1, 3, t1.clone()), (2, 4, t2)]);
+            for doc in [&a, &b, &merged] {
+                doc.validate().unwrap();
+            }
+            let a = RootRef::new(put(format!(
+                " {}\n",
+                serde_json::to_string_pretty(&a).unwrap()
+            )
+            .as_bytes()));
+            let b = RootRef::new(put(format!(
+                "\n{} ",
+                serde_json::to_string_pretty(&b).unwrap()
+            )
+            .as_bytes()));
+            let next = if migrate {
+                b.clone()
+            } else {
+                RootRef::new(put(&serde_json::to_vec(&merged).unwrap()))
+            };
+            let base = (!migrate).then_some(a);
+            for r in base
+                .iter()
+                .chain(std::iter::once(&b))
+                .chain(std::iter::once(&next))
+            {
+                HistoryReader::new(&storage)
+                    .verify_closure(r)
+                    .expect("FIXTURE_FAILURE real closure");
+            }
+            let old = Some(if migrate {
+                V1.into()
+            } else {
+                progress(base.as_ref(), "old")
+            });
+            let next_progress = progress(Some(&next), "next");
+            let proof = RestoreProof {
+                base,
+                incoming: Some(b),
+                next: Some(next),
+            };
+            let mut f = Self {
+                storage,
+                #[cfg(not(feature = "early-trial"))]
+                other,
+                #[cfg(feature = "early-trial")]
+                _other: other,
+                temp,
+                old,
+                next: next_progress,
+                deck: model::BUILTIN_DECK.into(),
+                raw: vec![],
+                proof,
+                #[cfg(not(feature = "early-trial"))]
+                original,
+                #[cfg(feature = "early-trial")]
+                _original: original,
+                #[cfg(not(feature = "early-trial"))]
+                trial: t1,
+                #[cfg(feature = "early-trial")]
+                _trial: t1,
+                migrate,
+            };
+            f.seed(state, true, false);
+            let decoded = decode_pending(&f.raw).unwrap();
+            validate_restore_authority(
+                f.path(),
+                decoded.transaction(),
+                decoded.restore_proof().unwrap(),
+            )
+            .expect("FIXTURE_FAILURE R1 authority");
+            f
+        }
+        fn path(&self) -> &Path {
+            &self.storage.dir
+        }
+        fn file(&self, name: &str) -> PathBuf {
+            self.path().join(name)
+        }
+        #[cfg(not(feature = "early-trial"))]
+        fn object(&self, b: &BlobRef) -> PathBuf {
+            self.file("audio-history/assets")
+                .join(format!("{}.bin", b.sha256.as_str()))
+        }
+        fn ledger(&self) -> Ledger {
+            ledger(&self.temp.0)
+        }
+        fn transaction_raw(&self, array: bool) -> String {
+            let old = self.old.as_deref().map(q).unwrap_or_else(|| "null".into());
+            if array {
+                format!(
+                    "[{}, {}, {}, {}]",
+                    q(OLD_DECK),
+                    old,
+                    q(&self.deck),
+                    q(&self.next)
+                )
+            } else {
+                format!(
+                    "{{\n\"old_deck\":{},\"old_progress\":{},\"deck\":{},\"progress\":{}\n}}",
+                    q(OLD_DECK),
+                    old,
+                    q(&self.deck),
+                    q(&self.next)
+                )
+            }
+        }
+        fn seed(&mut self, state: u8, special: bool, array: bool) {
+            let tx = self.transaction_raw(array);
+            self.raw = if special {
+                format!(" {{\"version\":2,\"kind\":\"history_restore\",\"transaction\":{tx},\"history\":{{\"base\":{},\"incoming\":{},\"next\":{}}}}}\r\n",serde_json::to_string(&self.proof.base).unwrap(),serde_json::to_string(&self.proof.incoming).unwrap(),serde_json::to_string(&self.proof.next).unwrap()).into_bytes()
+            } else {
+                format!(" {tx}\r\n").into_bytes()
+            };
+            fs::write(
+                self.file("custom.tsv"),
+                if state & 1 == 0 { OLD_DECK } else { &self.deck },
+            )
+            .unwrap();
+            let chosen = if state & 2 == 0 {
+                self.old.as_deref()
+            } else {
+                Some(self.next.as_str())
+            };
+            if let Some(raw) = chosen {
+                fs::write(self.file("progress.json"), raw).unwrap();
+            } else if self.file("progress.json").exists() {
+                fs::remove_file(self.file("progress.json")).unwrap();
+            }
+            fs::write(self.file(PENDING), &self.raw).unwrap();
+        }
+        fn migration_rel(&self) -> PathBuf {
+            PathBuf::from(format!(
+                "host/backups/progress-v1-{}.json",
+                assets::sha256(self.old.as_ref().unwrap().as_bytes()).unwrap()
+            ))
+        }
+        fn migrated(&self, expected: &mut Ledger) {
+            expected.insert("host/backups".into(), Entry::Directory);
+            expected.insert(
+                self.migration_rel(),
+                Entry::File(self.old.as_ref().unwrap().as_bytes().to_vec()),
+            );
+        }
+        fn state(&self, expected: &mut Ledger, state: u8) {
+            expected.insert(
+                "host/custom.tsv".into(),
+                Entry::File(
+                    if state & 1 == 0 {
+                        OLD_DECK.as_bytes()
+                    } else {
+                        self.deck.as_bytes()
+                    }
+                    .to_vec(),
+                ),
+            );
+            if let Some(raw) = if state & 2 == 0 {
+                self.old.as_deref()
+            } else {
+                Some(self.next.as_str())
+            } {
+                expected.insert(
+                    "host/progress.json".into(),
+                    Entry::File(raw.as_bytes().to_vec()),
+                );
+            } else {
+                expected.remove(Path::new("host/progress.json"));
+            }
+        }
+        fn archives(&self) -> Vec<PathBuf> {
+            if !self.file("backups").is_dir() {
+                return vec![];
+            }
+            fs::read_dir(self.file("backups"))
+                .unwrap()
+                .map(|e| e.unwrap().path())
+                .filter(|p| {
+                    p.file_name()
+                        .unwrap()
+                        .to_string_lossy()
+                        .starts_with("material-commit-")
+                })
+                .collect()
+        }
+        fn done(&self, mut before: Ledger) {
+            self.state(&mut before, 3);
+            before.remove(Path::new("host/pending-material-commit.json"));
+            before.insert("host/backups".into(), Entry::Directory);
+            if self.migrate {
+                self.migrated(&mut before);
+            }
+            let archives = self.archives();
+            assert_eq!(archives.len(), 1);
+            assert_eq!(fs::read(&archives[0]).unwrap(), self.raw);
+            before.insert(
+                archives[0].strip_prefix(&self.temp.0).unwrap().into(),
+                Entry::File(self.raw.clone()),
+            );
+            assert_eq!(
+                self.ledger(),
+                before,
+                "only intended metadata/M/archive changes"
+            );
+            commit::recover(self.path()).unwrap();
+            assert_eq!(self.ledger(), before, "missing-pending retry is no-op");
+        }
+        fn io<W, A>(
+            &self,
+            limits: Limits,
+            faults: &dyn ProgressFaults,
+            write: W,
+            archive: A,
+        ) -> Result<(), String>
+        where
+            W: FnMut(&Path, &[u8]) -> Result<(), String>,
+            A: FnOnce(&Path, &Path) -> io::Result<()>,
+        {
+            let guard = acquire_progress_write().unwrap();
+            let result =
+                recover_with_io_under_guard(self.path(), limits, &guard, faults, write, archive);
+            drop(guard);
+            result
+        }
+        #[cfg(not(feature = "early-trial"))]
+        fn recover(&self) -> Result<(), String> {
+            self.io(DEFAULT_LIMITS, &NoProgressFaults, atomic_write, |a, b| {
+                fs::rename(a, b)
+            })
+        }
+        #[cfg(not(feature = "early-trial"))]
+        fn corrupt(&self, target: usize) -> PathBuf {
+            let b = match target {
+                0 => self
+                    .proof
+                    .base
+                    .as_ref()
+                    .unwrap_or(self.proof.incoming.as_ref().unwrap())
+                    .as_blob(),
+                1 => self.proof.incoming.as_ref().unwrap().as_blob(),
+                2 => self.proof.next.as_ref().unwrap().as_blob(),
+                _ => &self.original,
+            };
+            let path = self.object(b);
+            let mut raw = fs::read(&path).unwrap();
+            assert_eq!(raw.len() as u64, b.bytes);
+            raw[0] ^= 1;
+            fs::write(&path, &raw).unwrap();
+            assert_ne!(digest(&raw), b.sha256);
+            eprintln!(
+                "R2 corruption target={target} bytes={} original_sha={} injected_sha={}",
+                raw.len(),
+                b.sha256.as_str(),
+                digest(&raw).as_str()
+            );
+            path
+        }
+    }
+    fn writable() {
+        assert!(
+            acquire_progress_write().is_ok(),
+            "known state must not set process write-block"
+        );
+    }
+    #[cfg(not(feature = "early-trial"))]
+    fn blocked(f: &mut F) {
+        assert_eq!(
+            acquire_progress_write().map(drop),
+            Err(ProgressGateError::WriteBlocked)
+        );
+        let before = f.ledger();
+        let p = Progress::default();
+        assert!(f.storage.save(&p).is_err());
+        assert!(commit::save(f.path(), model::BUILTIN_DECK, &p).is_err());
+        assert!(commit::recover(f.path()).is_err());
+        assert!(f.other.save(&p).is_err());
+        assert!(commit::save(&f.other.dir, model::BUILTIN_DECK, &p).is_err());
+        let request = FrozenHistoryRequest::new(
+            HistoryMutation::SetTrash {
+                target: TrialTarget {
+                    id: id(1),
+                    expected: f.trial.clone(),
+                },
+                trashed_at: None,
+            },
+            vec![],
+        )
+        .unwrap();
+        let mut writer =
+            HistoryWriter::new(&mut f.storage, &ProgressHistoryHead, HistoryQuota::v1()).unwrap();
+        assert_eq!(
+            writer
+                .prepare(
+                    OperationId::parse("22222222-2222-4222-8222-000000000001").unwrap(),
+                    None,
+                    &request
+                )
+                .unwrap_err()
+                .kind,
+            HistoryErrorKind::Io
+        );
+        drop(writer);
+        assert_eq!(
+            f.ledger(),
+            before,
+            "blocked writers cannot repair or mutate any root"
+        );
+    }
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    enum Event {
+        Fault(CP),
+        Write(String),
+        Archive,
+    }
+    fn full_trace(migrate: bool) -> Vec<Event> {
+        let mut v = vec![];
+        if migrate {
+            v.extend([
+                Event::Fault(CP::BeforeMigrationBackup),
+                Event::Fault(CP::AfterMigrationBackup),
+            ]);
+        }
+        v.extend([
+            Event::Fault(CP::BeforeDeck),
+            Event::Write("custom.tsv".into()),
+            Event::Fault(CP::AfterDeck),
+            Event::Fault(CP::BeforeMaterialProgress),
+            Event::Write("progress.json".into()),
+            Event::Fault(CP::AfterMaterialProgress),
+            Event::Fault(CP::BeforeMaterialFinish),
+            Event::Archive,
+            Event::Fault(CP::AfterMaterialFinish),
+        ]);
+        v
+    }
+    struct Hook<H: Fn(CP) -> Result<(), ProgressFaultError>>(H);
+    impl<H: Fn(CP) -> Result<(), ProgressFaultError>> ProgressFaults for Hook<H> {
+        fn check(&self, p: CP) -> Result<(), ProgressFaultError> {
+            (self.0)(p)
+        }
+    }
+    fn traced(
+        f: &F,
+        hook: &dyn ProgressFaults,
+        events: &RefCell<Vec<Event>>,
+    ) -> Result<(), String> {
+        f.io(
+            DEFAULT_LIMITS,
+            hook,
+            |p, b| {
+                events.borrow_mut().push(Event::Write(
+                    p.file_name().unwrap().to_string_lossy().into(),
+                ));
+                atomic_write(p, b)
+            },
+            |a, b| {
+                events.borrow_mut().push(Event::Archive);
+                fs::rename(a, b)
+            },
+        )
+    }
+
+    #[cfg(not(feature = "early-trial"))]
+    #[test]
+    fn r201_special_replay_four_states_migration_order_and_exact_archive() {
+        isolated(
+            "r201_special_replay_four_states_migration_order_and_exact_archive",
+            8,
+            |mode| {
+                let f = F::new(mode >= 4, (mode % 4) as u8);
+                let before = f.ledger();
+                let events = RefCell::new(vec![]);
+                let hook = Hook(|p| {
+                    events.borrow_mut().push(Event::Fault(p));
+                    Ok(())
+                });
+                traced(&f, &hook, &events).expect("dedicated valid union must replay");
+                assert_eq!(*events.borrow(), full_trace(f.migrate));
+                f.done(before);
+                writable();
+            },
+        );
+    }
+    #[cfg(not(feature = "early-trial"))]
+    #[test]
+    fn r202_missing_progress_all_none_and_existing_history_retention() {
+        isolated(
+            "r202_missing_progress_all_none_and_existing_history_retention",
+            3,
+            |mode| {
+                let mut f = F::new(false, 0);
+                match mode {
+                    0 => {
+                        f.old = None;
+                        f.proof.base = None;
+                        f.proof.next = f.proof.incoming.clone();
+                        f.next = progress(f.proof.next.as_ref(), "next");
+                    }
+                    1 => {
+                        f.old = Some(progress(None, "old"));
+                        f.next = progress(None, "next");
+                        f.proof = RestoreProof {
+                            base: None,
+                            incoming: None,
+                            next: None,
+                        };
+                    }
+                    _ => {
+                        f.proof.incoming = None;
+                        f.proof.next = f.proof.base.clone();
+                        f.next = progress(f.proof.next.as_ref(), "next");
+                    }
+                }
+                f.seed(0, true, false);
+                let before = f.ledger();
+                f.recover().unwrap();
+                f.done(before);
+            },
+        );
+    }
+    #[test]
+    fn r203_legacy_object_and_array_wire1_preserve_exact_replay_and_checkpoint_order() {
+        isolated(
+            "r203_legacy_object_and_array_wire1_preserve_exact_replay_and_checkpoint_order",
+            8,
+            |mode| {
+                let mut f = F::new(false, 0);
+                f.old = Some(V1.into());
+                f.next = V1.replace("合成 old", "合成 next");
+                f.seed((mode % 4) as u8, false, mode >= 4);
+                let before = f.ledger();
+                let events = RefCell::new(vec![]);
+                let hook = Hook(|p| {
+                    events.borrow_mut().push(Event::Fault(p));
+                    Ok(())
+                });
+                traced(&f, &hook, &events).unwrap();
+                assert_eq!(*events.borrow(), full_trace(false));
+                f.done(before);
+                writable();
+            },
+        );
+    }
+    #[test]
+    fn r204_legacy_objects_arrays_cannot_change_or_erase_history() {
+        isolated(
+            "r204_legacy_objects_arrays_cannot_change_or_erase_history",
+            8,
+            |mode| {
+                let mut f = F::new(false, 0);
+                match mode % 4 {
+                    0 => f.old = None,
+                    1 => f.next = progress(None, "next"),
+                    2 => {}
+                    _ => f.old = Some(V1.into()),
+                }
+                f.seed(3, false, mode >= 4);
+                let before = f.ledger();
+                let events = RefCell::new(vec![]);
+                let hook = Hook(|p| {
+                    events.borrow_mut().push(Event::Fault(p));
+                    Ok(())
+                });
+                assert!(traced(&f, &hook, &events).is_err());
+                assert!(events.borrow().is_empty());
+                assert_eq!(f.ledger(), before);
+                writable();
+            },
+        );
+    }
+    #[cfg(not(feature = "early-trial"))]
+    #[test]
+    fn r205_preflight_limits_documents_cas_archive_and_closure_refuse_before_effect() {
+        isolated(
+            "r205_preflight_limits_documents_cas_archive_and_closure_refuse_before_effect",
+            14,
+            |mode| {
+                let mut f = F::new(true, 0);
+                let mut limits = DEFAULT_LIMITS;
+                match mode {
+                    0 => {
+                        f.deck = "invalid deck".into();
+                        f.seed(0, true, false);
+                    }
+                    1 => {
+                        f.old = Some("{broken".into());
+                        f.seed(0, true, false);
+                    }
+                    2 => {
+                        f.next = "{broken".into();
+                        f.seed(0, true, false);
+                    }
+                    3 => {
+                        f.next = V1.into();
+                        f.seed(0, true, false);
+                    }
+                    4 => fs::write(f.file("custom.tsv"), b"third").unwrap(),
+                    5 => fs::write(f.file("progress.json"), b"third").unwrap(),
+                    6 => fs::write(f.file("backups"), b"not directory").unwrap(),
+                    7 => {
+                        fs::remove_file(f.object(&f.original)).unwrap();
+                    }
+                    8 => limits.intent = f.raw.len() as u64 - 1,
+                    9 => limits.deck = f.deck.len() as u64 - 1,
+                    10 => limits.progress = f.next.len() as u64 - 1,
+                    11 => {
+                        f.proof.next = None;
+                        f.seed(0, true, false);
+                    }
+                    12 => {
+                        f.raw.extend_from_slice(b"{}");
+                        fs::write(f.file(PENDING), &f.raw).unwrap();
+                    }
+                    _ => {
+                        f.old = Some(format!("{V1}{}", " ".repeat(f.next.len())));
+                        f.seed(0, true, false);
+                        limits.progress = f.old.as_ref().unwrap().len() as u64 - 1;
+                    }
+                }
+                let before = f.ledger();
+                let events = RefCell::new(vec![]);
+                let hook = Hook(|p| {
+                    events.borrow_mut().push(Event::Fault(p));
+                    Ok(())
+                });
+                for _ in 0..2 {
+                    let result = f.io(
+                        limits,
+                        &hook,
+                        |_, _| {
+                            events.borrow_mut().push(Event::Write("unexpected".into()));
+                            Ok(())
+                        },
+                        |_, _| {
+                            events.borrow_mut().push(Event::Archive);
+                            Ok(())
+                        },
+                    );
+                    assert!(result.is_err());
+                    assert!(events.borrow().is_empty());
+                    assert_eq!(f.ledger(), before);
+                    writable();
+                }
+            },
+        );
+    }
+    #[cfg(not(feature = "early-trial"))]
+    #[test]
+    fn r206_exact_limits_and_preexisting_exact_migration_backup_are_allowed() {
+        isolated(
+            "r206_exact_limits_and_preexisting_exact_migration_backup_are_allowed",
+            2,
+            |mode| {
+                let f = F::new(true, 3);
+                if mode == 1 {
+                    fs::create_dir(f.file("backups")).unwrap();
+                    fs::write(f.temp.0.join(f.migration_rel()), f.old.as_ref().unwrap()).unwrap();
+                }
+                let before = f.ledger();
+                let limits = Limits {
+                    deck: f.deck.len().max(OLD_DECK.len()) as u64,
+                    progress: f.old.as_ref().unwrap().len().max(f.next.len()) as u64,
+                    intent: f.raw.len() as u64,
+                };
+                f.io(limits, &NoProgressFaults, atomic_write, |a, b| {
+                    fs::rename(a, b)
+                })
+                .unwrap();
+                f.done(before);
+            },
+        );
+    }
+    #[cfg(not(feature = "early-trial"))]
+    #[test]
+    fn r207_fault_matrix_separates_corrupt_ok_err_from_known_interruption() {
+        // Eight existing replay checkpoints x (clean Ok, clean Err, corrupt Ok,
+        // corrupt Err). A single local original is corrupted; pointer/finish
+        // checkpoints additionally get all proof-root targets in r208.
+        isolated(
+            "r207_fault_matrix_separates_corrupt_ok_err_from_known_interruption",
+            32,
+            |mode| {
+                let points = [
+                    CP::BeforeMigrationBackup,
+                    CP::AfterMigrationBackup,
+                    CP::BeforeDeck,
+                    CP::AfterDeck,
+                    CP::BeforeMaterialProgress,
+                    CP::AfterMaterialProgress,
+                    CP::BeforeMaterialFinish,
+                    CP::AfterMaterialFinish,
+                ];
+                let point = points[mode / 4];
+                let corrupt = mode % 4 >= 2;
+                let fail = mode % 2 == 1;
+                let migrate = mode / 4 < 2;
+                let mut f = F::new(migrate, 0);
+                let before = f.ledger();
+                let events = RefCell::new(vec![]);
+                let injected = RefCell::new(None);
+                let reached = Cell::new(0);
+                let hook = Hook(|p| {
+                    events.borrow_mut().push(Event::Fault(p));
+                    if p == point {
+                        reached.set(reached.get() + 1);
+                        if corrupt {
+                            f.corrupt(3);
+                        }
+                        *injected.borrow_mut() = Some(f.ledger());
+                        if fail {
+                            return Err(ProgressFaultError::Io);
+                        }
+                    }
+                    Ok(())
+                });
+                let result = traced(&f, &hook, &events);
+                assert_eq!(
+                    reached.get(),
+                    1,
+                    "injection point must be reached exactly once"
+                );
+                eprintln!(
+                    "R2 injected {point:?} corrupt={corrupt} fail={fail} events={:?}",
+                    events.borrow()
+                );
+                let full = full_trace(migrate);
+                if !corrupt && (!fail || point == CP::AfterMaterialFinish) {
+                    assert!(result.is_ok());
+                    assert_eq!(*events.borrow(), full);
+                    f.done(before);
+                    writable();
+                    return;
+                }
+                assert!(result.is_err());
+                let stop = if corrupt && !fail {
+                    match point {
+                        CP::BeforeMigrationBackup => CP::AfterMigrationBackup,
+                        CP::BeforeDeck | CP::AfterDeck => CP::BeforeMaterialProgress,
+                        CP::AfterMaterialProgress => CP::BeforeMaterialFinish,
+                        _ => point,
+                    }
+                } else {
+                    point
+                };
+                let end = full.iter().position(|e| *e == Event::Fault(stop)).unwrap() + 1;
+                assert_eq!(*events.borrow(), full[..end]);
+                let mut expected = injected.borrow().clone().unwrap();
+                if corrupt && !fail && point == CP::BeforeMigrationBackup {
+                    f.migrated(&mut expected);
+                }
+                if corrupt && !fail && point == CP::BeforeDeck {
+                    f.state(&mut expected, 1);
+                }
+                assert_eq!(
+                    f.ledger(),
+                    expected,
+                    "after detection no repair/rollback or additional write"
+                );
+                drop(hook);
+                if corrupt {
+                    blocked(&mut f);
+                } else {
+                    writable();
+                    f.recover().unwrap();
+                    f.done(before);
+                }
+            },
+        );
+    }
+    #[cfg(not(feature = "early-trial"))]
+    #[test]
+    fn r208_pointer_finish_faults_revalidate_each_base_incoming_next_reference() {
+        isolated(
+            "r208_pointer_finish_faults_revalidate_each_base_incoming_next_reference",
+            18,
+            |mode| {
+                let point = [
+                    CP::BeforeMaterialProgress,
+                    CP::BeforeMaterialFinish,
+                    CP::AfterMaterialFinish,
+                ][mode / 6];
+                let target = (mode % 6) / 2;
+                let fail = mode % 2 == 1;
+                let mut f = F::new(false, 0);
+                let events = RefCell::new(vec![]);
+                let after = RefCell::new(None);
+                let reached = Cell::new(0);
+                let hook = Hook(|p| {
+                    events.borrow_mut().push(Event::Fault(p));
+                    if p == point {
+                        reached.set(reached.get() + 1);
+                        f.corrupt(target);
+                        *after.borrow_mut() = Some(f.ledger());
+                        if fail {
+                            return Err(ProgressFaultError::Io);
+                        }
+                    }
+                    Ok(())
+                });
+                let result = traced(&f, &hook, &events);
+                assert_eq!(reached.get(), 1);
+                assert!(result.is_err());
+                let full = full_trace(false);
+                let end = full.iter().position(|e| *e == Event::Fault(point)).unwrap() + 1;
+                assert_eq!(*events.borrow(), full[..end]);
+                assert_eq!(f.ledger(), after.borrow().clone().unwrap());
+                drop(hook);
+                blocked(&mut f);
+            },
+        );
+    }
+    #[cfg(not(feature = "early-trial"))]
+    #[test]
+    fn r209_write_outcome_uses_actual_bytes_and_checks_closure_before_error_return() {
+        // 2 metadata writes x no-write Ok / no-write Err / wrote Err x clean/corrupt.
+        isolated(
+            "r209_write_outcome_uses_actual_bytes_and_checks_closure_before_error_return",
+            12,
+            |mode| {
+                let stage = mode / 6;
+                let action = (mode % 6) / 2;
+                let corrupt = mode % 2 == 1;
+                let mut f = F::new(false, 0);
+                let before = f.ledger();
+                let after = RefCell::new(None);
+                let writes = Cell::new(0);
+                let archives = Cell::new(0);
+                let points = RefCell::new(vec![]);
+                let hook = Hook(|p| {
+                    points.borrow_mut().push(p);
+                    Ok(())
+                });
+                let result = f.io(
+                    DEFAULT_LIMITS,
+                    &hook,
+                    |path, bytes| {
+                        let index = writes.get();
+                        writes.set(index + 1);
+                        if index == stage {
+                            if action == 2 {
+                                atomic_write(path, bytes)?;
+                            }
+                            if corrupt {
+                                f.corrupt(3);
+                            }
+                            *after.borrow_mut() = Some(f.ledger());
+                            if action == 0 {
+                                Ok(())
+                            } else {
+                                Err("synthetic callback result".into())
+                            }
+                        } else {
+                            atomic_write(path, bytes)
+                        }
+                    },
+                    |a, b| {
+                        archives.set(archives.get() + 1);
+                        fs::rename(a, b)
+                    },
+                );
+                assert!(after.borrow().is_some(), "target write callback reached");
+                if !corrupt && action == 2 {
+                    assert!(result.is_ok());
+                    assert_eq!(writes.get(), 2);
+                    assert_eq!(archives.get(), 1);
+                    f.done(before);
+                    writable();
+                    return;
+                }
+                assert!(result.is_err());
+                assert_eq!(writes.get(), stage + 1);
+                assert_eq!(archives.get(), 0);
+                assert_eq!(f.ledger(), after.borrow().clone().unwrap());
+                drop(hook);
+                if corrupt {
+                    blocked(&mut f);
+                } else {
+                    writable();
+                    f.recover().unwrap();
+                    f.done(before);
+                }
+            },
+        );
+    }
+    #[cfg(not(feature = "early-trial"))]
+    #[test]
+    fn r210_archive_outcome_matrix_retains_exact_pending_or_confirms_actual_rename() {
+        // no archive / copy pending / rename, each Ok/Err and clean/corrupt.
+        isolated(
+            "r210_archive_outcome_matrix_retains_exact_pending_or_confirms_actual_rename",
+            12,
+            |mode| {
+                let action = mode / 4;
+                let corrupt = mode % 4 >= 2;
+                let fail = mode % 2 == 1;
+                let mut f = F::new(false, 0);
+                let before = f.ledger();
+                let after = RefCell::new(None);
+                let archive_path = RefCell::new(None);
+                let calls = Cell::new(0);
+                let events = RefCell::new(vec![]);
+                let hook = Hook(|p| {
+                    events.borrow_mut().push(Event::Fault(p));
+                    Ok(())
+                });
+                let result = f.io(
+                    DEFAULT_LIMITS,
+                    &hook,
+                    |p, b| {
+                        events.borrow_mut().push(Event::Write(
+                            p.file_name().unwrap().to_string_lossy().into(),
+                        ));
+                        atomic_write(p, b)
+                    },
+                    |a, b| {
+                        calls.set(calls.get() + 1);
+                        events.borrow_mut().push(Event::Archive);
+                        *archive_path.borrow_mut() = Some(b.to_owned());
+                        if action == 1 {
+                            fs::copy(a, b)?;
+                        }
+                        if action == 2 {
+                            fs::rename(a, b)?;
+                        }
+                        if corrupt {
+                            f.corrupt(3);
+                        }
+                        *after.borrow_mut() = Some(f.ledger());
+                        if fail {
+                            Err(io::Error::other("synthetic archive result"))
+                        } else {
+                            Ok(())
+                        }
+                    },
+                );
+                assert_eq!(calls.get(), 1);
+                assert_eq!(*events.borrow(), full_trace(false));
+                assert_eq!(f.ledger(), after.borrow().clone().unwrap());
+                if !corrupt && action == 2 {
+                    assert!(result.is_ok());
+                    f.done(before);
+                    writable();
+                    return;
+                }
+                assert!(result.is_err());
+                drop(hook);
+                if corrupt {
+                    blocked(&mut f);
+                } else {
+                    writable();
+                    let pending = fs::read(f.file(PENDING)).unwrap();
+                    assert_eq!(pending, f.raw);
+                    if action == 1 {
+                        assert_eq!(
+                            fs::read(archive_path.borrow().as_ref().unwrap()).unwrap(),
+                            f.raw
+                        );
+                    }
+                    let retry_before = f.ledger();
+                    f.recover().unwrap();
+                    assert!(!f.file(PENDING).exists());
+                    assert_eq!(f.archives().len(), if action == 1 { 2 } else { 1 });
+                    for p in f.archives() {
+                        assert_eq!(fs::read(p).unwrap(), f.raw);
+                    }
+                    let after_retry = f.ledger();
+                    let mut expected_retry = retry_before.clone();
+                    expected_retry.remove(Path::new("host/pending-material-commit.json"));
+                    let mut added = 0;
+                    for archive in f.archives() {
+                        let relative = archive.strip_prefix(&f.temp.0).unwrap().to_owned();
+                        if !expected_retry.contains_key(&relative) {
+                            added += 1;
+                            expected_retry.insert(relative, Entry::File(f.raw.clone()));
+                        }
+                    }
+                    assert_eq!(added, 1);
+                    assert_eq!(
+                        after_retry, expected_retry,
+                        "retry permits exactly one additional archive"
+                    );
+                    commit::recover(f.path()).unwrap();
+                    assert_eq!(f.ledger(), after_retry);
+                    for (path, bytes) in retry_before {
+                        if path != Path::new("host/pending-material-commit.json") {
+                            assert_eq!(after_retry.get(&path), Some(&bytes));
+                        }
+                    }
+                }
+            },
+        );
+    }
+    #[cfg(not(feature = "early-trial"))]
+    #[test]
+    fn r211_unknown_metadata_pending_and_archive_are_never_repaired() {
+        isolated(
+            "r211_unknown_metadata_pending_and_archive_are_never_repaired",
+            12,
+            |mode| {
+                let mut f = F::new(false, 0);
+                let after = RefCell::new(None);
+                let writes = Cell::new(0);
+                let archives = Cell::new(0);
+                let held = RefCell::new(None);
+                let denied = Cell::new(None);
+                let result = f.io(
+                    DEFAULT_LIMITS,
+                    &NoProgressFaults,
+                    |path, bytes| {
+                        let n = writes.get();
+                        writes.set(n + 1);
+                        atomic_write(path, bytes)?;
+                        if mode < 6 && n == 0 {
+                            match mode {
+                                0 => fs::write(path, b"third metadata").unwrap(),
+                                1 => fs::remove_file(path).unwrap(),
+                                2 => fs::write(f.file(PENDING), b"third pending").unwrap(),
+                                3 => fs::remove_file(f.file(PENDING)).unwrap(),
+                                4 => {
+                                    *after.borrow_mut() = Some(f.ledger());
+                                    let file = fs::OpenOptions::new()
+                                        .read(true)
+                                        .share_mode(0)
+                                        .open(path)
+                                        .unwrap();
+                                    denied.set(fs::read(path).unwrap_err().raw_os_error());
+                                    *held.borrow_mut() = Some(file);
+                                }
+                                _ => {
+                                    *after.borrow_mut() = Some(f.ledger());
+                                    let p = f.file(PENDING);
+                                    let file = fs::OpenOptions::new()
+                                        .read(true)
+                                        .share_mode(0)
+                                        .open(&p)
+                                        .unwrap();
+                                    denied.set(fs::read(p).unwrap_err().raw_os_error());
+                                    *held.borrow_mut() = Some(file);
+                                }
+                            }
+                            if mode < 4 {
+                                *after.borrow_mut() = Some(f.ledger());
+                            }
+                            return Err("synthetic unknown write".into());
+                        }
+                        Ok(())
+                    },
+                    |a, b| {
+                        archives.set(archives.get() + 1);
+                        match mode {
+                            6 => {
+                                fs::rename(a, b)?;
+                                fs::write(b, b"third archive")?;
+                            }
+                            7 => {
+                                fs::remove_file(a)?;
+                            }
+                            8 => {
+                                fs::rename(a, b)?;
+                                fs::write(f.file("progress.json"), b"third progress")?;
+                            }
+                            9 => {
+                                fs::write(b, b"third archive with pending")?;
+                            }
+                            10 => {
+                                fs::rename(a, b)?;
+                                *after.borrow_mut() = Some(f.ledger());
+                                let file =
+                                    fs::OpenOptions::new().read(true).share_mode(0).open(b)?;
+                                denied.set(fs::read(b).unwrap_err().raw_os_error());
+                                *held.borrow_mut() = Some(file);
+                            }
+                            _ => {
+                                fs::rename(a, b)?;
+                                fs::write(a, b"third pending recreated")?;
+                            }
+                        }
+                        if mode != 10 {
+                            *after.borrow_mut() = Some(f.ledger());
+                        }
+                        Err(io::Error::other("synthetic unknown archive"))
+                    },
+                );
+                drop(held.borrow_mut().take());
+                assert_eq!(writes.get(), if mode < 6 { 1 } else { 2 });
+                assert_eq!(archives.get(), usize::from(mode >= 6));
+                assert!(result.is_err());
+                if [4, 5, 10].contains(&mode) {
+                    assert_eq!(denied.get(), Some(32), "real sharing violation reached");
+                }
+                assert_eq!(f.ledger(), after.borrow().clone().unwrap());
+                blocked(&mut f);
+            },
+        );
+    }
+    #[cfg(not(feature = "early-trial"))]
+    #[test]
+    fn r212_migration_conflict_and_real_read_denial_do_not_publish_metadata() {
+        isolated(
+            "r212_migration_conflict_and_real_read_denial_do_not_publish_metadata",
+            3,
+            |mode| {
+                let f = F::new(true, 0);
+                fs::create_dir(f.file("backups")).unwrap();
+                let path = f.temp.0.join(f.migration_rel());
+                fs::write(
+                    &path,
+                    if mode == 0 {
+                        b"different migration".as_slice()
+                    } else {
+                        V1.as_bytes()
+                    },
+                )
+                .unwrap();
+                let before = f.ledger();
+                let held = if mode == 1 {
+                    let file = fs::OpenOptions::new()
+                        .read(true)
+                        .share_mode(0)
+                        .open(&path)
+                        .unwrap();
+                    assert_eq!(fs::read(&path).unwrap_err().raw_os_error(), Some(32));
+                    Some(file)
+                } else {
+                    None
+                };
+                let events = RefCell::new(vec![]);
+                let hook = Hook(|p| {
+                    events.borrow_mut().push(Event::Fault(p));
+                    if mode == 2 && p == CP::BeforeMigrationBackup {
+                        fs::remove_file(&path).unwrap();
+                    }
+                    Ok(())
+                });
+                let result = traced(&f, &hook, &events);
+                drop(held);
+                assert!(result.is_err());
+                assert!(events
+                    .borrow()
+                    .iter()
+                    .all(|e| matches!(e, Event::Fault(CP::BeforeMigrationBackup))));
+                let mut expected = before;
+                if mode == 2 {
+                    expected.remove(&f.migration_rel());
+                    assert_eq!(*events.borrow(), [Event::Fault(CP::BeforeMigrationBackup)]);
+                }
+                assert_eq!(f.ledger(), expected);
+                writable();
+            },
+        );
+    }
+    #[cfg(not(feature = "early-trial"))]
+    #[test]
+    fn r213_migration_error_rechecks_corruption_before_return_and_preserves_backup_delta() {
+        isolated(
+            "r213_migration_error_rechecks_corruption_before_return_and_preserves_backup_delta",
+            2,
+            |mode| {
+                let mut f = F::new(true, 0);
+                let events = RefCell::new(vec![]);
+                let after = RefCell::new(None);
+                let path = f.temp.0.join(f.migration_rel());
+                let hook = Hook(|p| {
+                    events.borrow_mut().push(Event::Fault(p));
+                    if p == CP::BeforeMigrationBackup {
+                        fs::create_dir(f.file("backups")).unwrap();
+                        fs::write(&path, b"injected conflicting migration backup").unwrap();
+                        f.corrupt(3);
+                        *after.borrow_mut() = Some(f.ledger());
+                        if mode == 1 {
+                            return Err(ProgressFaultError::Io);
+                        }
+                    }
+                    Ok(())
+                });
+                assert!(traced(&f, &hook, &events).is_err());
+                assert_eq!(*events.borrow(), [Event::Fault(CP::BeforeMigrationBackup)]);
+                assert_eq!(f.ledger(), after.borrow().clone().unwrap());
+                drop(hook);
+                blocked(&mut f);
+            },
+        );
+    }
+    #[cfg(not(feature = "early-trial"))]
+    #[test]
+    fn r214_after_deck_pending_change_blocks_even_when_fault_returns_err() {
+        isolated(
+            "r214_after_deck_pending_change_blocks_even_when_fault_returns_err",
+            2,
+            |mode| {
+                let mut f = F::new(true, 0);
+                let events = RefCell::new(vec![]);
+                let after = RefCell::new(None);
+                let hook = Hook(|p| {
+                    events.borrow_mut().push(Event::Fault(p));
+                    if p == CP::AfterDeck {
+                        fs::write(f.file(PENDING), b"injected third pending").unwrap();
+                        *after.borrow_mut() = Some(f.ledger());
+                        if mode == 1 {
+                            return Err(ProgressFaultError::Io);
+                        }
+                    }
+                    Ok(())
+                });
+                assert!(traced(&f, &hook, &events).is_err());
+                let full = full_trace(true);
+                let end = full
+                    .iter()
+                    .position(|e| *e == Event::Fault(CP::AfterDeck))
+                    .unwrap()
+                    + 1;
+                assert_eq!(*events.borrow(), full[..end]);
+                assert_eq!(f.ledger(), after.borrow().clone().unwrap());
+                assert_eq!(
+                    fs::read(f.temp.0.join(f.migration_rel())).unwrap(),
+                    V1.as_bytes()
+                );
+                drop(hook);
+                blocked(&mut f);
+            },
+        );
+    }
+    #[cfg(feature = "early-trial")]
+    #[test]
+    fn r215_early_trial_preflight_and_direct_recover_refuse_special_even_all_none() {
+        isolated(
+            "r215_early_trial_preflight_and_direct_recover_refuse_special_even_all_none",
+            4,
+            |mode| {
+                let mut f = F::new(false, 0);
+                if mode < 2 {
+                    f.old = Some(progress(None, "old"));
+                    f.next = progress(None, "next");
+                    f.proof = RestoreProof {
+                        base: None,
+                        incoming: None,
+                        next: None,
+                    };
+                    f.seed(0, true, false);
+                }
+                let before = f.ledger();
+                if mode % 2 == 0 {
+                    assert!(commit::check_early_trial_recovery(f.path()).is_err());
+                } else {
+                    assert!(commit::recover(f.path()).is_err());
+                }
+                assert_eq!(f.ledger(), before);
+                writable();
+            },
+        );
+    }
+    #[cfg(feature = "early-trial")]
+    #[test]
+    fn r216_early_trial_preflight_keeps_old_array_object_compatibility_and_rejects_mixed() {
+        isolated(
+            "r216_early_trial_preflight_keeps_old_array_object_compatibility_and_rejects_mixed",
+            4,
+            |mode| {
+                let mut f = F::new(false, 0);
+                f.old = Some(V1.into());
+                f.next = V1.replace("old", "next");
+                f.seed(0, false, mode % 2 == 1);
+                if mode >= 2 {
+                    f.raw = if mode == 2 {
+                        let tx = f.transaction_raw(false);
+                        format!("{{\"kind\":null,{}", &tx[1..]).into_bytes()
+                    } else {
+                        br#"[null,null,"deck"]"#.to_vec()
+                    };
+                    fs::write(f.file(PENDING), &f.raw).unwrap();
+                }
+                let before = f.ledger();
+                assert_eq!(
+                    commit::check_early_trial_recovery(f.path()).is_ok(),
+                    mode < 2
+                );
+                assert_eq!(f.ledger(), before);
+                writable();
+            },
+        );
+    }
+
+    #[test]
+    fn r217_legacy_v1_to_v2_object_array_keep_migration_and_replay_order() {
+        isolated(
+            "r217_legacy_v1_to_v2_object_array_keep_migration_and_replay_order",
+            2,
+            |mode| {
+                let mut f = F::new(true, 0);
+                f.next = progress(None, "next");
+                f.seed(3, false, mode == 1);
+                let before = f.ledger();
+                let events = RefCell::new(vec![]);
+                let hook = Hook(|p| {
+                    events.borrow_mut().push(Event::Fault(p));
+                    Ok(())
+                });
+                traced(&f, &hook, &events).unwrap();
+                assert_eq!(*events.borrow(), full_trace(true));
+                f.done(before);
+                writable();
+            },
+        );
+    }
+
+    #[cfg(not(feature = "early-trial"))]
+    #[test]
+    fn r218_archive_prepare_failure_rechecks_authority_without_additional_effects() {
+        isolated(
+            "r218_archive_prepare_failure_rechecks_authority_without_additional_effects",
+            4,
+            |mode| {
+                let mut f = F::new(false, 0);
+                let before = f.ledger();
+                let corrupt = mode >= 2;
+                let fail = mode % 2 == 1;
+                let after = RefCell::new(None);
+                let events = RefCell::new(vec![]);
+                let hook = Hook(|p| {
+                    events.borrow_mut().push(Event::Fault(p));
+                    if p == CP::BeforeMaterialFinish {
+                        fs::write(
+                            f.file("backups"),
+                            b"injected file prevents archive directory",
+                        )
+                        .unwrap();
+                        if corrupt {
+                            f.corrupt(3);
+                        }
+                        *after.borrow_mut() = Some(f.ledger());
+                        if fail {
+                            return Err(ProgressFaultError::Io);
+                        }
+                    }
+                    Ok(())
+                });
+                let result = traced(&f, &hook, &events);
+                assert!(
+                    after.borrow().is_some(),
+                    "prepare failure injection reached"
+                );
+                assert!(result.is_err());
+                let full = full_trace(false);
+                let end = full
+                    .iter()
+                    .position(|e| *e == Event::Fault(CP::BeforeMaterialFinish))
+                    .unwrap()
+                    + 1;
+                assert_eq!(*events.borrow(), full[..end]);
+                assert_eq!(f.ledger(), after.borrow().clone().unwrap());
+                drop(hook);
+                if corrupt {
+                    blocked(&mut f);
+                } else {
+                    writable();
+                    fs::remove_file(f.file("backups")).unwrap();
+                    f.recover().unwrap();
+                    f.done(before);
+                }
+            },
+        );
+    }
+
+    #[cfg(not(feature = "early-trial"))]
+    #[test]
+    fn r219_replay_enforces_each_old_new_field_limit_before_migration() {
+        isolated(
+            "r219_replay_enforces_each_old_new_field_limit_before_migration",
+            4,
+            |field| {
+                let mut f = F::new(true, 0);
+                if field == 2 {
+                    f.old = Some(format!("{V1}{}", " ".repeat(f.next.len())));
+                    f.seed(0, true, false);
+                }
+                if field == 0 {
+                    let old = "x".repeat(f.deck.len() + 1);
+                    f.raw = String::from_utf8(f.raw.clone())
+                        .unwrap()
+                        .replacen(&q(OLD_DECK), &q(&old), 1)
+                        .into_bytes();
+                    fs::write(f.file("custom.tsv"), old).unwrap();
+                    fs::write(f.file(PENDING), &f.raw).unwrap();
+                }
+                let old_deck = fs::read(f.file("custom.tsv")).unwrap();
+                let exact = Limits {
+                    deck: old_deck.len().max(f.deck.len()) as u64,
+                    progress: f.old.as_ref().unwrap().len().max(f.next.len()) as u64,
+                    intent: f.raw.len() as u64,
+                };
+                let mut small = exact;
+                if field < 2 {
+                    small.deck -= 1;
+                } else {
+                    small.progress -= 1;
+                }
+                let before = f.ledger();
+                let events = RefCell::new(vec![]);
+                let hook = Hook(|p| {
+                    events.borrow_mut().push(Event::Fault(p));
+                    Ok(())
+                });
+                assert!(f
+                    .io(
+                        small,
+                        &hook,
+                        |_, _| {
+                            events.borrow_mut().push(Event::Write("unexpected".into()));
+                            Ok(())
+                        },
+                        |_, _| {
+                            events.borrow_mut().push(Event::Archive);
+                            Ok(())
+                        }
+                    )
+                    .is_err());
+                assert!(events.borrow().is_empty());
+                assert_eq!(f.ledger(), before);
+                writable();
+                f.io(exact, &NoProgressFaults, atomic_write, |a, b| {
+                    fs::rename(a, b)
+                })
+                .unwrap();
+                f.done(before);
+            },
+        );
+    }
+
+    #[cfg(not(feature = "early-trial"))]
+    #[test]
+    fn r220_equal_old_new_metadata_prefers_new_even_with_no_write_ok() {
+        isolated(
+            "r220_equal_old_new_metadata_prefers_new_even_with_no_write_ok",
+            1,
+            |_| {
+                let mut f = F::new(false, 0);
+                f.old = Some(f.next.clone());
+                f.proof.base = f.proof.next.clone();
+                f.proof.incoming = None;
+                f.seed(0, true, false);
+                f.raw = String::from_utf8(f.raw.clone())
+                    .unwrap()
+                    .replacen(&q(OLD_DECK), &q(&f.deck), 1)
+                    .into_bytes();
+                fs::write(f.file("custom.tsv"), &f.deck).unwrap();
+                fs::write(f.file(PENDING), &f.raw).unwrap();
+                let before = f.ledger();
+                let events = RefCell::new(vec![]);
+                let hook = Hook(|p| {
+                    events.borrow_mut().push(Event::Fault(p));
+                    Ok(())
+                });
+                f.io(
+                    DEFAULT_LIMITS,
+                    &hook,
+                    |p, _| {
+                        events.borrow_mut().push(Event::Write(
+                            p.file_name().unwrap().to_string_lossy().into(),
+                        ));
+                        Ok(())
+                    },
+                    |a, b| {
+                        events.borrow_mut().push(Event::Archive);
+                        fs::rename(a, b)
+                    },
+                )
+                .unwrap();
+                assert_eq!(*events.borrow(), full_trace(false));
+                f.done(before);
+                writable();
+            },
+        );
+    }
+}

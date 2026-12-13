@@ -164,8 +164,12 @@ pub(crate) fn check_early_trial_recovery(root: &Path) -> Result<(), String> {
     let bytes = read_recovery_bytes(&root.join(PENDING), DEFAULT_LIMITS.intent)
         .map_err(recovery_error_message)?
         .ok_or_else(|| recovery_error_message(recovery_error(HistoryErrorKind::Io)))?;
-    let intent: Intent =
-        serde_json::from_slice(&bytes).map_err(|_| "保存途中の記録が不正です。".to_owned())?;
+    let decoded = history_restore::decode_pending(&bytes)
+        .map_err(|_| "保存途中の記録が不正です。".to_owned())?;
+    if decoded.restore_proof().is_some() {
+        return Err("音声履歴の復元を含むため、早期試用では開けません。".into());
+    }
+    let intent = decoded.transaction();
     if intent.deck.len() as u64 > DEFAULT_LIMITS.deck
         || intent.progress.len() as u64 > DEFAULT_LIMITS.progress
         || intent
@@ -501,8 +505,13 @@ where
     let pending_bytes = read_recovery_bytes(&pending_path, limits.intent)
         .map_err(recovery_error_message)?
         .ok_or_else(|| recovery_error_message(recovery_error(HistoryErrorKind::Io)))?;
-    let intent: Intent = serde_json::from_slice(&pending_bytes)
+    let decoded = history_restore::decode_pending(&pending_bytes)
         .map_err(|_| "保存途中の記録が不正です。元ファイルは保持しました。".to_owned())?;
+    #[cfg(feature = "early-trial")]
+    if decoded.restore_proof().is_some() {
+        return Err("音声履歴の復元を含むため、早期試用では開けません。".into());
+    }
+    let intent = decoded.transaction();
     if intent.deck.len() as u64 > limits.deck
         || intent.progress.len() as u64 > limits.progress
         || intent
@@ -519,30 +528,41 @@ where
         );
     }
     model::parse_deck(&intent.deck)?;
-    let (new_wire, next) = crate::store::decode_progress_for_material(intent.progress.as_bytes())
-        .map_err(recovery_error_message)?;
+    // Retain only the wire and history reference; drop each decoded Progress
+    // before authority validation decodes it again and before replay begins.
+    let (new_wire, next_root) =
+        crate::store::decode_progress_for_material(intent.progress.as_bytes())
+            .map(|(wire, progress)| (wire, progress.audio_history))
+            .map_err(recovery_error_message)?;
     let old = intent
         .old_progress
         .as_deref()
-        .map(|raw| crate::store::decode_progress_for_material(raw.as_bytes()))
+        .map(|raw| {
+            crate::store::decode_progress_for_material(raw.as_bytes())
+                .map(|(wire, progress)| (wire, progress.audio_history))
+        })
         .transpose()
         .map_err(recovery_error_message)?;
-    let old_root = old
-        .as_ref()
-        .and_then(|(_, progress)| progress.audio_history.as_ref());
-    if old_root != next.audio_history.as_ref() {
-        return Err("教材復旧の旧新音声履歴が一致しません。元ファイルは保持しました。".into());
-    }
-    if let Some(history) = &next.audio_history {
-        HistoryReader::for_root(root, HistoryLimits::v1())
-            .and_then(|reader| reader.verify_closure(history))
+    let old_root = old.as_ref().and_then(|(_, history)| history.as_ref());
+    if let Some(proof) = decoded.restore_proof() {
+        history_restore::validate_restore_authority(root, intent, proof)
             .map_err(recovery_error_message)?;
+    } else {
+        if old_root != next_root.as_ref() {
+            return Err("教材復旧の旧新音声履歴が一致しません。元ファイルは保持しました。".into());
+        }
+        if let Some(history) = &next_root {
+            HistoryReader::for_root(root, HistoryLimits::v1())
+                .and_then(|reader| reader.verify_closure(history))
+                .map_err(recovery_error_message)?;
+        }
     }
     let snapshot = RecoverySnapshot {
         root,
         limits,
-        intent: &intent,
+        intent,
         pending: &pending_bytes,
+        restore_proof: decoded.restore_proof(),
     };
     snapshot.known_state().map_err(recovery_error_message)?;
     let stamp = chrono::Utc::now()
@@ -554,96 +574,115 @@ where
     ));
     recovery_archive_destination(root, &archive_path).map_err(recovery_error_message)?;
 
-    // Migration uses intent old bytes even when current progress is already new.
-    let migration = if new_wire == 2 && old.as_ref().is_some_and(|(wire, _)| *wire == 1) {
-        crate::store::preserve_v1_before_v2_under_guard(
-            root,
-            intent.old_progress.as_deref().map(str::as_bytes),
-            new_wire,
-            limits.progress,
-            guard,
-            faults,
-        )
-        .map_err(crate::store::MigrationError::message)
-    } else {
-        Ok(())
-    };
-    snapshot.recheck(guard)?;
-    migration?;
+    // Every abnormal exit after preflight must check dedicated authority before
+    // reporting a known interruption. The same replay loop serves both kinds.
+    let replay = (|| {
+        // Migration uses intent old bytes even when current progress is already new.
+        let migration = if new_wire == 2 && old.as_ref().is_some_and(|(wire, _)| *wire == 1) {
+            crate::store::preserve_v1_before_v2_under_guard(
+                root,
+                intent.old_progress.as_deref().map(str::as_bytes),
+                new_wire,
+                limits.progress,
+                guard,
+                faults,
+            )
+            .map_err(crate::store::MigrationError::message)
+        } else {
+            Ok(())
+        };
+        snapshot.recheck(guard)?;
+        snapshot.recheck_restore(guard)?;
+        migration?;
 
-    for (index, name, bytes, before, after) in [
-        (
-            0,
-            "custom.tsv",
-            intent.deck.as_bytes(),
-            CP::BeforeDeck,
-            CP::AfterDeck,
-        ),
-        (
-            1,
-            "progress.json",
-            intent.progress.as_bytes(),
-            CP::BeforeMaterialProgress,
-            CP::AfterMaterialProgress,
-        ),
-    ] {
-        let state = snapshot.checkpoint(before, guard, faults)?;
-        if index == 1 && !state[0] {
+        for (index, name, bytes, before, after) in [
+            (
+                0,
+                "custom.tsv",
+                intent.deck.as_bytes(),
+                CP::BeforeDeck,
+                CP::AfterDeck,
+            ),
+            (
+                1,
+                "progress.json",
+                intent.progress.as_bytes(),
+                CP::BeforeMaterialProgress,
+                CP::AfterMaterialProgress,
+            ),
+        ] {
+            let state = snapshot.checkpoint(before, guard, faults)?;
+            if index == 1 && !state[0] {
+                return Err(recovery_incomplete());
+            }
+            guard
+                .ensure_writable()
+                .map_err(ProgressGateError::message)?;
+            let write_result = write(&root.join(name), bytes);
+            let state = snapshot.recheck(guard)?;
+            if write_result.is_err() {
+                // A callback may write the expected bytes and still fail after
+                // damaging history. Do not continue solely on metadata equality.
+                snapshot.recheck_restore(guard)?;
+            }
+            if !state[index] {
+                return Err(recovery_incomplete());
+            }
+            let state = snapshot.checkpoint(after, guard, faults)?;
+            if !state[index] || (index == 1 && !state[0]) {
+                return Err(recovery_incomplete());
+            }
+        }
+        if snapshot.checkpoint(CP::BeforeMaterialFinish, guard, faults)? != [true, true] {
             return Err(recovery_incomplete());
         }
+        // A failure before rename is retryable when metadata and pending remain known.
+        let prepare_archive = (|| {
+            let exists = recovery_archive_destination(root, &archive_path)?;
+            if !exists {
+                fs::create_dir(root.join("backups"))
+                    .map_err(|_| recovery_error(HistoryErrorKind::Io))?;
+            }
+            recovery_archive_destination(root, &archive_path)?;
+            Ok::<_, HistoryError>(())
+        })();
+        if snapshot.recheck(guard)? != [true, true] {
+            return Err(recovery_incomplete());
+        }
+        prepare_archive.map_err(recovery_error_message)?;
         guard
             .ensure_writable()
             .map_err(ProgressGateError::message)?;
-        let _write_result = write(&root.join(name), bytes);
-        let state = snapshot.recheck(guard)?;
-        if !state[index] {
-            return Err(recovery_incomplete());
+        let _archive_result = archive(&pending_path, &archive_path);
+        let _finish_fault = faults.check(CP::AfterMaterialFinish);
+        let finish = (|| {
+            let state = snapshot.metadata_state()?;
+            let pending = read_recovery_bytes(&pending_path, limits.intent)?;
+            let archived = read_recovery_bytes(&archive_path, limits.intent)?;
+            Ok::<_, HistoryError>((state, pending, archived))
+        })();
+        // AfterMaterialFinish and archive return values do not establish success;
+        // even their error paths require a fresh closure check after the rereads.
+        snapshot.recheck_restore(guard)?;
+        match finish {
+            Ok(([true, true], None, Some(bytes))) if bytes == pending_bytes => Ok(()),
+            Ok(([true, true], Some(pending), archived))
+                if pending == pending_bytes
+                    && archived
+                        .as_deref()
+                        .is_none_or(|bytes| bytes == pending_bytes) =>
+            {
+                Err(recovery_incomplete())
+            }
+            _ => Err(recovery_unknown(guard)),
         }
-        let state = snapshot.checkpoint(after, guard, faults)?;
-        if !state[index] || (index == 1 && !state[0]) {
-            return Err(recovery_incomplete());
-        }
-    }
-    if snapshot.checkpoint(CP::BeforeMaterialFinish, guard, faults)? != [true, true] {
-        return Err(recovery_incomplete());
-    }
-    // A failure before rename is retryable when metadata and pending remain known.
-    let prepare_archive = (|| {
-        let exists = recovery_archive_destination(root, &archive_path)?;
-        if !exists {
-            fs::create_dir(root.join("backups"))
-                .map_err(|_| recovery_error(HistoryErrorKind::Io))?;
-        }
-        recovery_archive_destination(root, &archive_path)?;
-        Ok::<_, HistoryError>(())
     })();
-    if snapshot.recheck(guard)? != [true, true] {
-        return Err(recovery_incomplete());
+    if replay.is_err() {
+        // Covers no-write Ok, migration/prepare errors and all other early
+        // returns. For a legacy material intent this is deliberately a no-op.
+        snapshot.recheck_restore(guard)?;
     }
-    prepare_archive.map_err(recovery_error_message)?;
-    guard
-        .ensure_writable()
-        .map_err(ProgressGateError::message)?;
-    let _archive_result = archive(&pending_path, &archive_path);
-    let _finish_fault = faults.check(CP::AfterMaterialFinish);
-    let finish = (|| {
-        let state = snapshot.metadata_state()?;
-        let pending = read_recovery_bytes(&pending_path, limits.intent)?;
-        let archived = read_recovery_bytes(&archive_path, limits.intent)?;
-        Ok::<_, HistoryError>((state, pending, archived))
-    })();
-    match finish {
-        Ok(([true, true], None, Some(bytes))) if bytes == pending_bytes => Ok(()),
-        Ok(([true, true], Some(pending), archived))
-            if pending == pending_bytes
-                && archived
-                    .as_deref()
-                    .is_none_or(|bytes| bytes == pending_bytes) =>
-        {
-            Err(recovery_incomplete())
-        }
-        _ => Err(recovery_unknown(guard)),
-    }
+    replay
 }
 
 fn read_recovery_bytes(path: &Path, limit: u64) -> Result<Option<Vec<u8>>, HistoryError> {
@@ -734,6 +773,7 @@ struct RecoverySnapshot<'a> {
     limits: Limits,
     intent: &'a Intent,
     pending: &'a [u8],
+    restore_proof: Option<&'a history_restore::RestoreProof>,
 }
 
 impl RecoverySnapshot<'_> {
@@ -780,6 +820,14 @@ impl RecoverySnapshot<'_> {
         self.known_state().map_err(|_| recovery_unknown(guard))
     }
 
+    fn recheck_restore(&self, guard: &ProgressWriteGuard) -> Result<(), String> {
+        if let Some(proof) = self.restore_proof {
+            history_restore::validate_restore_authority(self.root, self.intent, proof)
+                .map_err(|_| recovery_unknown(guard))?;
+        }
+        Ok(())
+    }
+
     fn checkpoint(
         &self,
         point: crate::store::ProgressCheckpoint,
@@ -788,6 +836,15 @@ impl RecoverySnapshot<'_> {
     ) -> Result<[bool; 2], String> {
         let fault = faults.check(point);
         let state = self.recheck(guard)?;
+        if fault.is_err()
+            || matches!(
+                point,
+                crate::store::ProgressCheckpoint::BeforeMaterialProgress
+                    | crate::store::ProgressCheckpoint::BeforeMaterialFinish
+            )
+        {
+            self.recheck_restore(guard)?;
+        }
         fault.map_err(|_| recovery_incomplete())?;
         Ok(state)
     }
