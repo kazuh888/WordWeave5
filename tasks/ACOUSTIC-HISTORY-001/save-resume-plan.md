@@ -181,6 +181,30 @@ R1、R2、R3各単位の指定は designer/implementer/test author/reviewer=`gpt
 
 残る未決はP/Cのpreview承認・容量・memory退避・controller停止/世代失効であり、Rのtoken/完了結果はこれらの証明にならない。専用UI接続・自動取消し/再試行/送信は追加しない。既定helperで実装できずR所有外の変更が必要になった場合だけ、根拠付きでdesigner/planner・必要な独立Preへ戻す。次のR handoffは開始条件成立とE優先の親調整後に **R1独立作者 / `gpt-6-astra/high`** へ設計§3/4/7・限定Pre・U/V2固定APIを渡すことである。進捗チェックは親が行い、本追補ではruntime・コード・試験を変更/実行していない。
 
+### I3-P限定計画（2026-12-14）
+
+親からHEAD `9715274`、V3/E-R/D/S・R1の実装/独立Post完了、R2試験準備中を受領した。[design-i3-restore-prepare.md](design-i3-restore-prepare.md) SHA-256 `29BB57F96578C8CF85F3172A2B3BC9CFE9E636AD8F2AC55008FB5BFC4F9460E7` を照合し、observer後事後検査P2是正・v1 manifest位置配列を含む限定再Pre合格を入力とする。既存AH-AC14–16を再利用し、新仕様執筆は非該当。**Pのコード/試験開始はR3独立Post・所有返却・完成した署名/formatter/bytes/guard契約の実体照合後**である。R2/R3の成果を推定せず、進捗チェックは親が行う。
+
+| 単位・順序 | 確定する限定所有 | 受入と焦点検証 |
+| --- | --- | --- |
+| P-M（最初） | 本体 `src/commit/history_restore.rs`、`src/commit.rs` のcrate限定再公開。作者は前者の専用cfg(test)。2fileを逐次所有 | R3実発行とサイズ/stamp/escaped bytes同値、未stage参照でサイズ確認可、authority別、CAS/上限ちょうど・1超/None・empty・副作用0。新専用lib case＋既存R1/R2/R3影響回帰 |
+| P-I（P-M Post後、下記詳細Pre必須） | 本体 `src/store.rs` のhost限定RestoreTargetと既存Windows adapter共有、`src/assets.rs` の既存検証を使うvalidate_asset_bytesのみ。作者は同2本専用cfg(test)を逐次所有 | 許可先/同guard/実容量、既存同bytes再利用・破損拒否、native no-replace、directory失効、memory exact、各Err後検査・cleanup0、旧外部/AssetStore契約不変。新専用lib case＋assets/外部宛先関連回帰 |
+| P-H（P-I Post後） | 本体 `src/audio_history/backup.rs` の履歴計画、`src/audio_history.rs` のcrate限定再公開。作者 `tests/audio_history_restore_plan.rs`、private入口の直接試験が必要なら前者専用cfg(test)を逐次所有。計3file | U採用/merge/no-op/receipt衝突、全版/trash、retained残存物/共有原音/追加refs、quota境界・計画ledger不変。新targetと必要な専用lib case、U/V2影響回帰 |
+| P-V（P-M/I/H Post後） | 本体 `src/backup/restore_prepare.rs`、`src/backup.rs` のPrepared/dispatch、`src/backup/v2.rs` のRestoreSourcePartsへのmove、`src/backup/export_v2.rs` の既存bounded serializer必要wrapper。作者 `tests/audio_history_restore_prepare.rs` と必要なrestore_prepare.rs専用cfg(test)。計5file | v1 object/位置配列の互換と既存不正拒否、v2位置配列拒否、公開fields/source/current/disk変化拒否、preview読取のみ・summary/容量上限。新target/専用lib case＋V3/旧v1/E bytes回帰 |
+| P-A（P-V Post後） | 本体 `src/backup/restore_prepare.rs`、`src/backup.rs` の適用接合。作者 `tests/audio_history_restore.rs` とrestore_prepare.rs専用cfg(test)。計3file | stage全体検証→memory exact保全→R呼出し順、v1現root保持、ai_calls最大/日本語draft保全、fault/ledger・pending再起動、R実保存値だけ返却。新target/専用lib case＋R/backup影響回帰 |
+
+P-M、P-I、P-H、P-V、P-Aの**各単位**に designer/implementer/test author/reviewer=`gpt-6-astra/high`、test runner=`gpt-6.1-sol/medium` を明示指定する。planner/specも `gpt-6-astra/high`。難易度/危険はP-M/I/V/Aが高/最高（bytes互換・内部書込・seal/CAS・既存復元）、P-Hが高/高（retained容量と衝突/順序）である。契約/本体/独立oracle/レビューはAstra、固定差分の検証はSolという既定選定を維持する。通常補助1役、fresh context、同fileの作者→実装者を逐次移譲し、build/runner/reviewer中の入力・artifactを変更しない。
+
+P-MはR3完成後の**同一formatter/metadata生成body**をVec出力とcounting sinkで共有する限定抽出である。R1 encode_restore_pending署名・R3実bytesと旧新64/100MB・escaped intent350MBを維持し、escape式を再実装しない。未stageのincoming/nextをtargetで読まず、サイズ成功をunion/closure権限成功へ昇格させない。R3 saveの最終authority検査は残す。追加旧deck getterはborrowだけ、migrationはexact旧wire1長の安全側上限であり、正確な追加量や保存権限と表示しない。
+
+未決gateは、(1) R3完成差分との署名/formatter接合確認、(2) **P-I host詳細の独立Pre**（当該Storageのassets/audio-history/assets/backups memory名だけ、観測/新規dir/既存leaf再利用/実容量/退避seal/Err後検査と実行可能なprivate seam）、(3) P-Hのcrate-private入口と外部targetの到達分担・P-V/A observerの正確な署名/挿入位置、である。担当designerが各作者着手前に固定し、新しいseam/body抽出が限定Pre未確認なら独立確認へ戻す。外部integrationのためのpub拡大・任意path writer・新依存・第6fileは追加せず、必要ならplannerへ再分割を返す。E-D外部用helperでhost保護を迂回せず内部の検証/handle処理だけを共有し、既存AssetStore::putの契約を広げない。
+
+P-Vはv1の `[1, deck_hash, progress_hash, assets]` を従来decoderへ渡す互換を維持し、v2だけstrictにする。確認後のpublic fields/source/current/旧exact metadata変化は適用前拒否し、UI待機へguard/tokenを保持しない。P-Aは各observerのOk/Errを保持→取得済みRestoreTarget再検査→当該sealの事後検査→保持Result反映とする。memory後/最終observerの同内容別backups差替えOk・差替えErr・無変更Err・無変更Okを独立化し、前3件はR呼出し/追加write/cleanup0、正常はRへ1回とする。注入後の両ledgerを保全し、不成立fixtureを拒否成功へ数えない。最後の検査からRまでP observerを挟まず、intent後はRだけが復旧を所有する。metadata/root不変のintent前失敗でも先行object/temp/memoryを保全・次inventoryへ算入し、全ledger不変を誤って要求しない。
+
+各単位は独立作者→最小未実装API→行動RED→本体→独立runner/Postで進む。新targetは作成後に `cargo test --locked --test audio_history_restore_plan` / `audio_history_restore_prepare` / `audio_history_restore` の実在case/非0件を固定し、private lib caseも作者が実名を確定する。Rは既存 `audio_history_restore_intent` とcommit lib、P-Iはassets/外部宛先、P-HはU/V2、P-V/Aは旧backup/V3/Eの変更影響分を確認する。source/EXE hash・新旧oracle差分・RED→GREEN・後段到達・失敗/未実行を記録する。合成容量Errを実disk-fullへ、末端差替え/後段比較をopen子孫あり物理移動へ読み替えない。fmt/diff・既定I10/Windows全体test/releaseと旧期待値は維持し、成功suiteを無関係に反復しない。
+
+C/I6のpreview承認画面・停止確認・揮発原音/report・世代/遅延結果失効は未決のままである。Pのseal/tokenを利用者承認やworker停止の証明にせず、Runtime NotObservedを0件/停止済みへ変換しない。自動取消し/破棄/送信/再開の追加はなく、P/I6双方の確定前にCのUIへ新applyを接続しない。次のP handoffはR3 Post・実体照合後の **P-M独立作者 / `gpt-6-astra/high`** であり、現在のR2/R3作業へ先行変更を入れない。本節のみの計画追記であり本体/試験実行・git書込を行わない。
+
 ### I7: I2/3と独立した純粋比較の接合準備
 
 2026-12-13、親からの限定訂正を受領し、[design-i0.md](design-i0.md) §2/7の共有crate責任を再照合した。前記のhost限定3file案を、**I7-core→I7-host** の2単位に訂正する。純比較の正本はpractice-historyであり二hostへ複製しない。親からdesigner/spec担当の確認として、選択済みTrial/Runを入力にpure比較を先行できるとの引継ぎを受領した。I3の保存/復元とI6の選択UIを待たず進められるが、未確定条件を既知の同条件へ混ぜず、出所・理由とともに個別保持する。
