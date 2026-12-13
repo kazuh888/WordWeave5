@@ -8,6 +8,8 @@ ACOUSTIC-HISTORY-001：原音・固定例文・音響解析・Qwen助言を保�
 
 次版Collectorと固定Assertionsの2入力に限定した[採用記録とテストの保存版](PSSA-PRESERVE-001/README.md)を維持する。[反復検査の候補](PSSA-REPEAT-001/results.md)は独立回帰22件成功、実検証AがCollectorのBaseで9秒に達し不成立、Bは未実行である。[明示読込み版](PSSA-EXPLICIT-001/results.md)は既存22件・新8件とPowerShellの合成試験に成功した。正式AはCollectorCopyのBaseで入力9秒に達し、完了通知0、結果2ファイル欠測。独立事後確認済み。Bは未実行、反復受入は未達である。元の33件は6群の合成動作ケースであり、旧実行手順の参照が未接合である。33件・実OS ENV01・製品試用・Rust保存OS5は再開していない。
 
+[正式検証の途中時刻保存](PSSA-PHASE-001/results.md)を導入した。合成57件とWindows実読成功。正式1枠はCollectorCopyのBaseで9秒、終了2。19地点の最後はBase.invoke（1,775.2401 ms）、以降未観測。回収後の読取専用timingで確認した。反復受入は未達である。
+
 ## 保全前の経緯と未解決事項
 
 - Save closure内のGet-CapHash解決失敗を診断し、同義BCL SHA式への一行修正後、新C01は固定11期待PASSとなった。

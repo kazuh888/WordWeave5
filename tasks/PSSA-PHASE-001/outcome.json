@@ -1,0 +1,183 @@
+{
+  "runId": "PV2-phase-001-a",
+  "manifest": "6ED3F26B3801B12A49DA226EB47C9CA421BED4B44AB99BAA5D3D562D73F576CA",
+  "attempts": 1,
+  "runExit": 2,
+  "timingExit": 0,
+  "accepted": false,
+  "complete": false,
+  "reason": "deadline",
+  "auditPerformed": false,
+  "receipts": 0,
+  "permitsSent": 0,
+  "missing": [
+    "CollectorCopy-Base/raw.json",
+    "CollectorCopy-Base/result.json"
+  ],
+  "notRun": [
+    "CollectorCopy-Help",
+    "CollectorCopy-Reserved",
+    "AssertionsCopy-Base",
+    "AssertionsCopy-Help",
+    "AssertionsCopy-Reserved"
+  ],
+  "reaped": {
+    "jobs": 6,
+    "active": 0,
+    "allStreamsEof": true,
+    "inputElapsedMs": 9020.9918
+  },
+  "collectorBytes": 171,
+  "collectorSha256": "53937A871BD07F71CEB5D3DE573532EEEF544C562F2C02AE94DDFC683F707226",
+  "timingReadback": {
+    "fileCount": 32,
+    "beforeSha256": "6D30D48AA6AE6F31746AE85070FD01C825BDB489F31169977040BA54632EE6C8",
+    "afterSha256": "6D30D48AA6AE6F31746AE85070FD01C825BDB489F31169977040BA54632EE6C8"
+  },
+  "timing": {
+    "formalVerdict": null,
+    "inputs": [
+      {
+        "caseId": "CollectorCopy",
+        "count": 19,
+        "last": "Base.invoke",
+        "note": null,
+        "points": [
+          {
+            "deltaMs": null,
+            "elapsedMs": 588.4141,
+            "id": 1,
+            "label": "Base.entry"
+          },
+          {
+            "deltaMs": 89.3288,
+            "elapsedMs": 677.7429,
+            "id": 2,
+            "label": "Base.entryWritten"
+          },
+          {
+            "deltaMs": 14.3761,
+            "elapsedMs": 692.119,
+            "id": 3,
+            "label": "Base.manifestOk"
+          },
+          {
+            "deltaMs": 66.6911,
+            "elapsedMs": 758.8101,
+            "id": 4,
+            "label": "Base.utilityStart"
+          },
+          {
+            "deltaMs": 191.1606,
+            "elapsedMs": 949.9707,
+            "id": 5,
+            "label": "Base.utilityEnd"
+          },
+          {
+            "deltaMs": 31.1745,
+            "elapsedMs": 981.1452,
+            "id": 6,
+            "label": "Base.jsonStart"
+          },
+          {
+            "deltaMs": 24.0875,
+            "elapsedMs": 1005.2327,
+            "id": 7,
+            "label": "Base.jsonEnd"
+          },
+          {
+            "deltaMs": 13.7555,
+            "elapsedMs": 1018.9882,
+            "id": 8,
+            "label": "Base.mgmtStart"
+          },
+          {
+            "deltaMs": 91.7852,
+            "elapsedMs": 1110.7734,
+            "id": 9,
+            "label": "Base.importStart"
+          },
+          {
+            "deltaMs": 5.3569,
+            "elapsedMs": 1116.1303,
+            "id": 10,
+            "label": "Base.importEnd"
+          },
+          {
+            "deltaMs": 23.7384,
+            "elapsedMs": 1139.8687,
+            "id": 11,
+            "label": "Base.mgmtDone"
+          },
+          {
+            "deltaMs": 28.1026,
+            "elapsedMs": 1167.9713,
+            "id": 12,
+            "label": "Base.pre"
+          },
+          {
+            "deltaMs": 138.1496,
+            "elapsedMs": 1306.1209,
+            "id": 13,
+            "label": "Base.preDone"
+          },
+          {
+            "deltaMs": 68.1679,
+            "elapsedMs": 1374.2888,
+            "id": 14,
+            "label": "Base.parser"
+          },
+          {
+            "deltaMs": 9.4341,
+            "elapsedMs": 1383.7229,
+            "id": 15,
+            "label": "Base.module"
+          },
+          {
+            "deltaMs": 1.7071,
+            "elapsedMs": 1385.43,
+            "id": 16,
+            "label": "Base.pssaStart"
+          },
+          {
+            "deltaMs": 273.2968,
+            "elapsedMs": 1658.7268,
+            "id": 17,
+            "label": "Base.pssaEnd"
+          },
+          {
+            "deltaMs": 29.0817,
+            "elapsedMs": 1687.8085,
+            "id": 18,
+            "label": "Base.loaded"
+          },
+          {
+            "deltaMs": 87.4316,
+            "elapsedMs": 1775.2401,
+            "id": 19,
+            "label": "Base.invoke"
+          }
+        ],
+        "status": "partial",
+        "unobserved": {
+          "fromId": 20,
+          "toId": 48
+        }
+      },
+      {
+        "caseId": "AssertionsCopy",
+        "count": 0,
+        "last": null,
+        "note": null,
+        "points": [],
+        "status": "notRun",
+        "unobserved": {
+          "fromId": 1,
+          "toId": 48
+        }
+      }
+    ],
+    "note": "計測・保存費用を含む。最後の記録点から停止命令位置や原因は確定できない。正式判定は別途audit・独立Post。",
+    "reason": null
+  }
+}
