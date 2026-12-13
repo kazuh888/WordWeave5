@@ -2,6 +2,7 @@
 //!
 //! Deserializing these DTOs does not establish validity or saved state.
 
+pub mod compare;
 pub mod ids;
 pub mod model;
 mod validate;
