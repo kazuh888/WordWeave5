@@ -289,20 +289,30 @@ pub(super) fn check_trial(trial: &TrialRevision) -> Result<(), HistoryError> {
     related(hash_capture(&trial.input.capture)? == trial.input.capture.version)
 }
 
-pub(super) fn verify(
+pub(super) fn verify_snapshot(
     reader: &HistoryReader<'_>,
     root: &RootRef,
-) -> Result<VerifiedClosure, HistoryError> {
+) -> Result<(HistoryRoot, VerifiedClosure), HistoryError> {
     let mut session = ReadSession::new(reader);
     let document: HistoryRoot = session.document(root.as_blob(), ROOT_CAP)?;
     for (id, head) in &document.trials {
         let trial = session.trial(&head.document, id)?;
         session.trial_closure(trial)?;
     }
-    Ok(VerifiedClosure {
-        objects: session.objects.into_values().collect(),
-        total_bytes: session.total_bytes,
-    })
+    Ok((
+        document,
+        VerifiedClosure {
+            objects: session.objects.into_values().collect(),
+            total_bytes: session.total_bytes,
+        },
+    ))
+}
+
+pub(super) fn verify(
+    reader: &HistoryReader<'_>,
+    root: &RootRef,
+) -> Result<VerifiedClosure, HistoryError> {
+    verify_snapshot(reader, root).map(|(_, closure)| closure)
 }
 
 pub(super) fn read_page(
