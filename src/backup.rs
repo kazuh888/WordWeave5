@@ -1,4 +1,6 @@
 //! Explicit learning-data backup: deck, progress, source snapshots and all media originals.
+mod v2;
+
 use crate::{
     assets::{sha256, AssetRef, AssetStore},
     model::{self, Entry},
