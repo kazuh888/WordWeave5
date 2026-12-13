@@ -1,4 +1,5 @@
 //! Recoverable two-file commit. A pending intent blocks unrelated progress saves.
+mod history_restore;
 #[cfg(all(test, windows, feature = "early-trial"))]
 mod early_trial_paths_tests {
     use super::*;

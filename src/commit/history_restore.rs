@@ -1,0 +1,2037 @@
+use super::{Intent, Limits};
+use crate::audio_history::{
+    plan_history_union, verify_backup_history, BlobRef, ContractError, ContractErrorCode,
+    HistoryError, HistoryErrorKind, HistoryLimits, RootRef, Sha256, UnionRoot,
+};
+use serde::{
+    de::{value::MapAccessDeserializer, IgnoredAny, MapAccess, Visitor},
+    Deserialize, Deserializer, Serialize,
+};
+use std::{fmt, io, marker::PhantomData, path::Path};
+
+pub(super) enum DecodedPending {
+    Material(Intent),
+    HistoryRestore {
+        transaction: Intent,
+        proof: RestoreProof,
+    },
+}
+
+pub(super) struct RestoreProof {
+    base: Option<RootRef>,
+    incoming: Option<RootRef>,
+    next: Option<RootRef>,
+}
+
+impl DecodedPending {
+    pub(super) fn transaction(&self) -> &Intent {
+        match self {
+            Self::Material(transaction) | Self::HistoryRestore { transaction, .. } => transaction,
+        }
+    }
+
+    pub(super) fn restore_proof(&self) -> Option<&RestoreProof> {
+        match self {
+            Self::Material(_) => None,
+            Self::HistoryRestore { proof, .. } => Some(proof),
+        }
+    }
+}
+
+// A derived struct also accepts a positional sequence. This wrapper restricts
+// only the dedicated wire to named objects, leaving the legacy reader intact.
+struct Named<T>(T);
+
+impl<'de, T: Deserialize<'de>> Deserialize<'de> for Named<T> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct NamedVisitor<T>(PhantomData<T>);
+        impl<'de, T: Deserialize<'de>> Visitor<'de> for NamedVisitor<T> {
+            type Value = Named<T>;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a named object")
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
+                T::deserialize(MapAccessDeserializer::new(map)).map(Named)
+            }
+        }
+        deserializer.deserialize_map(NamedVisitor(PhantomData))
+    }
+}
+
+// deserialize_with deliberately makes a nullable field mandatory: serde's
+// implicit default for a missing Option is not part of the dedicated wire.
+fn required_nullable<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    Option::<T>::deserialize(deserializer)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RestoreEnvelope {
+    version: u32,
+    kind: String,
+    transaction: Named<RestoreTransaction>,
+    history: Named<RestoreHistory>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RestoreTransaction {
+    #[serde(deserialize_with = "required_nullable")]
+    old_deck: Option<String>,
+    #[serde(deserialize_with = "required_nullable")]
+    old_progress: Option<String>,
+    deck: String,
+    progress: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RestoreHistory {
+    #[serde(deserialize_with = "required_nullable")]
+    base: Option<Named<RestoreReference>>,
+    #[serde(deserialize_with = "required_nullable")]
+    incoming: Option<Named<RestoreReference>>,
+    #[serde(deserialize_with = "required_nullable")]
+    next: Option<Named<RestoreReference>>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RestoreReference {
+    sha256: String,
+    bytes: u64,
+}
+
+fn decode_reference(value: Option<Named<RestoreReference>>) -> Result<Option<RootRef>, String> {
+    value
+        .map(|Named(value)| {
+            let reference = RootRef::new(BlobRef {
+                sha256: Sha256::parse(&value.sha256).map_err(|e| format!("{e:?}"))?,
+                bytes: value.bytes,
+            });
+            reference.validate().map_err(|e| format!("{e:?}"))?;
+            Ok(reference)
+        })
+        .transpose()
+}
+
+struct ReservedKeys(bool);
+
+impl<'de> Deserialize<'de> for ReservedKeys {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct KeysVisitor;
+        impl<'de> Visitor<'de> for KeysVisitor {
+            type Value = ReservedKeys;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a pending intent object")
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut reserved = false;
+                while let Some(key) = map.next_key::<String>()? {
+                    reserved |=
+                        matches!(key.as_str(), "version" | "kind" | "transaction" | "history");
+                    // Scan the original raw stream without duplicating large
+                    // transaction values or erasing duplicate keys via Value.
+                    map.next_value::<IgnoredAny>()?;
+                }
+                Ok(ReservedKeys(reserved))
+            }
+        }
+        deserializer.deserialize_map(KeysVisitor)
+    }
+}
+
+pub(super) fn decode_pending(bytes: &[u8]) -> Result<DecodedPending, String> {
+    let first = bytes.iter().copied().find(|b| !b.is_ascii_whitespace());
+    let dedicated = if first == Some(b'{') {
+        serde_json::from_slice::<ReservedKeys>(bytes)
+            .map_err(|e| e.to_string())?
+            .0
+    } else {
+        false
+    };
+    if !dedicated {
+        return serde_json::from_slice(bytes)
+            .map(DecodedPending::Material)
+            .map_err(|e| e.to_string());
+    }
+    let Named(envelope) =
+        serde_json::from_slice::<Named<RestoreEnvelope>>(bytes).map_err(|e| e.to_string())?;
+    if envelope.version != 2 || envelope.kind != "history_restore" {
+        return Err("Unsupported history restore intent version or kind".into());
+    }
+    let transaction = envelope.transaction.0;
+    let history = envelope.history.0;
+    Ok(DecodedPending::HistoryRestore {
+        transaction: Intent {
+            old_deck: transaction.old_deck,
+            old_progress: transaction.old_progress,
+            deck: transaction.deck,
+            progress: transaction.progress,
+        },
+        proof: RestoreProof {
+            base: decode_reference(history.base)?,
+            incoming: decode_reference(history.incoming)?,
+            next: decode_reference(history.next)?,
+        },
+    })
+}
+
+#[derive(Serialize)]
+struct RestoreEnvelopeRef<'a> {
+    version: u32,
+    kind: &'static str,
+    transaction: &'a Intent,
+    history: RestoreHistoryRef<'a>,
+}
+
+#[derive(Serialize)]
+struct RestoreHistoryRef<'a> {
+    base: Option<&'a RootRef>,
+    incoming: Option<&'a RootRef>,
+    next: Option<&'a RootRef>,
+}
+
+struct LimitedWriter {
+    bytes: Vec<u8>,
+    limit: u64,
+}
+
+impl io::Write for LimitedWriter {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        let next = self
+            .bytes
+            .len()
+            .checked_add(bytes.len())
+            .and_then(|length| u64::try_from(length).ok())
+            .filter(|length| *length <= self.limit)
+            .ok_or_else(|| io::Error::other("History restore intent exceeds byte limit"))?;
+        // Reject the entire chunk before reserving or extending the Vec.
+        self.bytes
+            .try_reserve(bytes.len())
+            .map_err(io::Error::other)?;
+        self.bytes.extend_from_slice(bytes);
+        debug_assert_eq!(self.bytes.len() as u64, next);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+fn encode_restore_pending(
+    transaction: &Intent,
+    proof: &RestoreProof,
+    limits: Limits,
+) -> Result<Vec<u8>, String> {
+    for (value, cap) in [
+        (Some(transaction.deck.as_str()), limits.deck),
+        (transaction.old_deck.as_deref(), limits.deck),
+        (Some(transaction.progress.as_str()), limits.progress),
+        (transaction.old_progress.as_deref(), limits.progress),
+    ] {
+        if value.is_some_and(|value| value.len() as u64 > cap) {
+            return Err("History restore transaction exceeds field byte limit".into());
+        }
+    }
+    for reference in [&proof.base, &proof.incoming, &proof.next]
+        .into_iter()
+        .flatten()
+    {
+        reference.validate().map_err(|e| format!("{e:?}"))?;
+    }
+    let envelope = RestoreEnvelopeRef {
+        version: 2,
+        kind: "history_restore",
+        transaction,
+        history: RestoreHistoryRef {
+            base: proof.base.as_ref(),
+            incoming: proof.incoming.as_ref(),
+            next: proof.next.as_ref(),
+        },
+    };
+    let mut writer = LimitedWriter {
+        bytes: Vec::new(),
+        limit: limits.intent,
+    };
+    serde_json::to_writer(&mut writer, &envelope).map_err(|e| e.to_string())?;
+    Ok(writer.bytes)
+}
+
+fn history_error(kind: HistoryErrorKind) -> HistoryError {
+    HistoryError { kind }
+}
+
+fn contract_error(error: ContractError) -> HistoryError {
+    history_error(match error.code {
+        ContractErrorCode::UnknownVersion => HistoryErrorKind::UnsupportedVersion,
+        ContractErrorCode::LimitExceeded => HistoryErrorKind::LimitExceeded,
+        ContractErrorCode::ReferenceMismatch => HistoryErrorKind::RelationshipMismatch,
+        ContractErrorCode::Conflict => HistoryErrorKind::Conflict,
+        _ => HistoryErrorKind::InvalidDocument,
+    })
+}
+
+pub(super) fn validate_restore_authority(
+    root: &Path,
+    transaction: &Intent,
+    proof: &RestoreProof,
+) -> Result<(), HistoryError> {
+    crate::model::parse_deck(&transaction.deck)
+        .map_err(|_| history_error(HistoryErrorKind::InvalidDocument))?;
+    let (wire, next) = crate::store::decode_progress_for_material(transaction.progress.as_bytes())?;
+    if wire != 2 {
+        return Err(history_error(HistoryErrorKind::UnsupportedVersion));
+    }
+    let old = transaction
+        .old_progress
+        .as_deref()
+        .map(|raw| crate::store::decode_progress_for_material(raw.as_bytes()))
+        .transpose()?;
+    let old_root = old
+        .as_ref()
+        .and_then(|(_, progress)| progress.audio_history.as_ref());
+    if old_root != proof.base.as_ref() || next.audio_history.as_ref() != proof.next.as_ref() {
+        return Err(history_error(HistoryErrorKind::RelationshipMismatch));
+    }
+    for reference in [&proof.base, &proof.incoming, &proof.next]
+        .into_iter()
+        .flatten()
+    {
+        reference.validate().map_err(contract_error)?;
+    }
+    let limits = HistoryLimits {
+        max_nodes: 100_000,
+        max_total_bytes: u64::MAX,
+    };
+    let base = verify_backup_history(root, proof.base.as_ref(), limits)?;
+    // Reuse only a snapshot verified in this invocation, with an identical
+    // reference. Every distinct root is checked in the same local store.
+    let incoming = if proof.incoming == proof.base {
+        None
+    } else {
+        Some(verify_backup_history(
+            root,
+            proof.incoming.as_ref(),
+            limits,
+        )?)
+    };
+    let incoming = incoming.as_ref().unwrap_or(&base);
+    if proof.next != proof.base && proof.next != proof.incoming {
+        verify_backup_history(root, proof.next.as_ref(), limits)?;
+    }
+    let plan = plan_history_union(base.document(), incoming.document())?;
+    let matches = match plan.root {
+        UnionRoot::KeepCurrent => proof.next == proof.base,
+        UnionRoot::UseIncoming => proof.next == proof.incoming,
+        UnionRoot::Merged(document) => {
+            let bytes = serde_json::to_vec(&document)
+                .map_err(|_| history_error(HistoryErrorKind::InvalidDocument))?;
+            let hash =
+                crate::assets::sha256(&bytes).map_err(|_| history_error(HistoryErrorKind::Io))?;
+            let reference = RootRef::new(BlobRef {
+                sha256: Sha256::parse(&hash).map_err(contract_error)?,
+                bytes: bytes.len() as u64,
+            });
+            reference.validate().map_err(contract_error)?;
+            proof.next.as_ref() == Some(&reference)
+        }
+    };
+    if !matches {
+        return Err(history_error(HistoryErrorKind::RelationshipMismatch));
+    }
+    Ok(())
+}
+
+// ACOUSTIC-HISTORY-001 / AH-AC15, AH-AC16 / I3-R1.
+// Independently authored wire, encoder, and restore-authority regression tests.
+// Test author owns this cfg(test) module; R2 replay and R3 publication are separate.
+#[cfg(all(test, windows))]
+mod i3_r1_tests {
+    use super::*;
+    use crate::audio_history::*;
+    use crate::commit::{Intent, Limits, DEFAULT_LIMITS};
+    use crate::{assets, model};
+    use acoustic_analysis::{
+        AnalysisProfile, AnalysisReport, AnalysisStatus, Measures, MissingReason, PitchMeasure,
+        SampleValue, TimedValue,
+    };
+    use serde::Serialize;
+    use std::{
+        collections::BTreeMap,
+        fs,
+        os::windows::fs::MetadataExt,
+        path::{Path, PathBuf},
+        sync::atomic::{AtomicU64, Ordering},
+        time::{SystemTime, UNIX_EPOCH},
+    };
+
+    const TRANSACTION: &str = r#"{"old_deck":null,"old_progress":null,"deck":"d","progress":"p"}"#;
+    const HISTORY: &str = r#"{"base":null,"incoming":null,"next":null}"#;
+    const HASH: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+
+    fn envelope(transaction: &str, history: &str) -> String {
+        format!(
+            r#"{{"version":2,"kind":"history_restore","transaction":{transaction},"history":{history}}}"#
+        )
+    }
+    fn minimal() -> String {
+        envelope(TRANSACTION, HISTORY)
+    }
+    fn root_raw(hash: &str, bytes: &str) -> String {
+        format!(r#"{{"sha256":"{hash}","bytes":{bytes}}}"#)
+    }
+    fn history_with(field: &str, value: &str) -> String {
+        HISTORY.replace(
+            &format!(r#""{field}":null"#),
+            &format!(r#""{field}":{value}"#),
+        )
+    }
+    fn reject_raw(raw: &str, label: &str) {
+        if label != "trailing JSON" {
+            assert!(
+                serde_json::from_str::<serde_json::Value>(raw).is_ok(),
+                "malformed fixture JSON, not a behavior failure: {label}: {raw}"
+            );
+        }
+        for attempt in 0..2 {
+            assert!(
+                decode_pending(raw.as_bytes()).is_err(),
+                "{label}, attempt {attempt}: {raw}"
+            );
+        }
+    }
+    fn proof(
+        base: Option<RootRef>,
+        incoming: Option<RootRef>,
+        next: Option<RootRef>,
+    ) -> RestoreProof {
+        RestoreProof {
+            base,
+            incoming,
+            next,
+        }
+    }
+    fn assert_transaction(actual: &Intent, expected: &Intent) {
+        assert_eq!(actual.old_deck, expected.old_deck);
+        assert_eq!(actual.old_progress, expected.old_progress);
+        assert_eq!(actual.deck, expected.deck);
+        assert_eq!(actual.progress, expected.progress);
+    }
+
+    // R1-W01: raw positive controls, strict new shape, old reader rejection.
+    #[test]
+    fn w01_new_raw_all_none_and_valid_ref_boundaries_decode_as_restore() {
+        for raw in [minimal(), format!(" \r\n{}\t", minimal())] {
+            let decoded = decode_pending(raw.as_bytes()).unwrap();
+            assert!(matches!(decoded, DecodedPending::HistoryRestore { .. }));
+            let p = decoded.restore_proof().unwrap();
+            assert!(p.base.is_none() && p.incoming.is_none() && p.next.is_none());
+            assert_transaction(
+                decoded.transaction(),
+                &Intent {
+                    old_deck: None,
+                    old_progress: None,
+                    deck: "d".into(),
+                    progress: "p".into(),
+                },
+            );
+            assert!(
+                serde_json::from_slice::<Intent>(raw.as_bytes()).is_err(),
+                "old reader must refuse new wire"
+            );
+        }
+        for field in ["base", "incoming", "next"] {
+            for bytes in [1, 8 * 1024 * 1024] {
+                let raw = envelope(
+                    TRANSACTION,
+                    &history_with(field, &root_raw(HASH, &bytes.to_string())),
+                );
+                let decoded = decode_pending(raw.as_bytes()).unwrap();
+                let p = decoded.restore_proof().unwrap();
+                let actual = match field {
+                    "base" => &p.base,
+                    "incoming" => &p.incoming,
+                    _ => &p.next,
+                };
+                assert_eq!(actual.as_ref().unwrap().as_blob().bytes, bytes);
+                assert_eq!(actual.as_ref().unwrap().as_blob().sha256.as_str(), HASH);
+            }
+        }
+    }
+
+    #[test]
+    fn w02_new_named_objects_reject_positional_arrays_at_every_level() {
+        for raw in [
+            format!(r#"[2,"history_restore",{TRANSACTION},{HISTORY}]"#),
+            envelope(r#"[null,null,"d","p"]"#, HISTORY),
+            envelope(TRANSACTION, "[null,null,null]"),
+            envelope(
+                TRANSACTION,
+                &history_with("base", &format!(r#"["{HASH}",1]"#)),
+            ),
+            envelope(
+                TRANSACTION,
+                &history_with("incoming", &format!(r#"["{HASH}",1]"#)),
+            ),
+            envelope(
+                TRANSACTION,
+                &history_with("next", &format!(r#"["{HASH}",1]"#)),
+            ),
+        ] {
+            reject_raw(&raw, "new positional shape");
+        }
+    }
+
+    #[test]
+    fn w03_every_new_field_is_required_including_null_options() {
+        for (object, fields) in [
+            (
+                minimal(),
+                vec![
+                    r#""version":2,"#.to_owned(),
+                    r#""kind":"history_restore","#.to_owned(),
+                    format!(r#""transaction":{TRANSACTION},"#),
+                    format!(",\"history\":{HISTORY}"),
+                ],
+            ),
+            (
+                TRANSACTION.to_owned(),
+                vec![
+                    r#""old_deck":null,"#.to_owned(),
+                    r#""old_progress":null,"#.to_owned(),
+                    r#""deck":"d","#.to_owned(),
+                    ",\"progress\":\"p\"".to_owned(),
+                ],
+            ),
+            (
+                HISTORY.to_owned(),
+                vec![
+                    r#""base":null,"#.to_owned(),
+                    r#""incoming":null,"#.to_owned(),
+                    ",\"next\":null".to_owned(),
+                ],
+            ),
+        ] {
+            for fragment in fields {
+                assert!(object.contains(&fragment), "fixture fragment: {fragment}");
+                let malformed = object.replacen(&fragment, "", 1);
+                let raw = if object == TRANSACTION {
+                    envelope(&malformed, HISTORY)
+                } else if object == HISTORY {
+                    envelope(TRANSACTION, &malformed)
+                } else {
+                    malformed
+                };
+                reject_raw(&raw, "required field");
+            }
+        }
+        for field in ["base", "incoming", "next"] {
+            for malformed in [format!(r#"{{"sha256":"{HASH}"}}"#), r#"{"bytes":1}"#.into()] {
+                reject_raw(
+                    &envelope(TRANSACTION, &history_with(field, &malformed)),
+                    "required reference field",
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn w04_duplicates_unknowns_and_reserved_mixtures_never_fall_back() {
+        for member in [
+            r#""version":2"#,
+            r#""kind":"history_restore""#,
+            &format!(r#""transaction":{TRANSACTION}"#),
+            &format!(r#""history":{HISTORY}"#),
+            r#""extra":null"#,
+        ] {
+            let raw = minimal();
+            reject_raw(
+                &format!("{{{member},{}", &raw[1..]),
+                "duplicate or unknown top field",
+            );
+        }
+        for member in [
+            r#""old_deck":null"#,
+            r#""old_progress":null"#,
+            r#""deck":"d""#,
+            r#""progress":"p""#,
+            r#""extra":null"#,
+        ] {
+            reject_raw(
+                &envelope(&format!("{{{member},{}", &TRANSACTION[1..]), HISTORY),
+                "transaction duplicate/unknown",
+            );
+        }
+        for member in [
+            r#""base":null"#,
+            r#""incoming":null"#,
+            r#""next":null"#,
+            r#""extra":null"#,
+        ] {
+            reject_raw(
+                &envelope(TRANSACTION, &format!("{{{member},{}", &HISTORY[1..])),
+                "history duplicate/unknown",
+            );
+        }
+        for field in ["base", "incoming", "next"] {
+            for member in [
+                format!(r#""sha256":"{HASH}""#),
+                r#""bytes":1"#.into(),
+                r#""extra":null"#.into(),
+            ] {
+                let valid = root_raw(HASH, "1");
+                let malformed = format!("{{{member},{}", &valid[1..]);
+                reject_raw(
+                    &envelope(TRANSACTION, &history_with(field, &malformed)),
+                    "reference duplicate/unknown",
+                );
+            }
+        }
+        for reserved in ["version", "kind", "transaction", "history"] {
+            for raw in [
+                format!("{{\"{reserved}\":null,{}", &TRANSACTION[1..]),
+                format!(
+                    "{},\"{reserved}\":null}}",
+                    &TRANSACTION[..TRANSACTION.len() - 1]
+                ),
+            ] {
+                assert!(
+                    serde_json::from_str::<Intent>(&raw).is_ok(),
+                    "legacy permissive positive control"
+                );
+                reject_raw(&raw, "reserved field prevents fallback");
+            }
+        }
+        for member in [
+            r#""old_deck":null"#,
+            r#""old_progress":null"#,
+            r#""deck":"d""#,
+            r#""progress":"p""#,
+        ] {
+            reject_raw(&format!("{{{member},{}", &minimal()[1..]), "mixed new/old");
+        }
+        reject_raw(
+            &minimal().replace(r#""version":2"#, r#""version":2,"ver\u0073ion":2"#),
+            "escaped duplicate key",
+        );
+        reject_raw(
+            &format!("{{\"ver\\u0073ion\":null,{}", &TRANSACTION[1..]),
+            "escaped reserved key",
+        );
+    }
+
+    #[test]
+    fn w05_new_version_kind_types_and_trailing_json_are_strict() {
+        for value in ["1", "3", "2.0", "2e0", "-2", "null", "true", r#""2""#] {
+            reject_raw(
+                &minimal().replace(r#""version":2"#, &format!(r#""version":{value}"#)),
+                "version",
+            );
+        }
+        for value in [
+            r#""material""#,
+            r#""HistoryRestore""#,
+            "null",
+            "2",
+            r#"{"history_restore":null}"#,
+        ] {
+            reject_raw(
+                &minimal().replace(r#""kind":"history_restore""#, &format!(r#""kind":{value}"#)),
+                "kind",
+            );
+        }
+        for value in ["null", "true", "1", r#""object""#] {
+            reject_raw(&envelope(value, HISTORY), "transaction type");
+            reject_raw(&envelope(TRANSACTION, value), "history type");
+        }
+        for field in ["old_deck", "old_progress", "deck", "progress"] {
+            let from = if field.starts_with("old_") {
+                format!(r#""{field}":null"#)
+            } else {
+                format!(r#""{field}":"{}""#, if field == "deck" { "d" } else { "p" })
+            };
+            reject_raw(
+                &envelope(
+                    &TRANSACTION.replace(&from, &format!(r#""{field}":42"#)),
+                    HISTORY,
+                ),
+                "transaction field type",
+            );
+        }
+        for (field, value) in [("deck", "d"), ("progress", "p")] {
+            reject_raw(
+                &envelope(
+                    &TRANSACTION.replace(
+                        &format!(r#""{field}":"{value}""#),
+                        &format!(r#""{field}":null"#),
+                    ),
+                    HISTORY,
+                ),
+                "required string cannot be null",
+            );
+        }
+        for suffix in ["{}", "null", " []", " garbage"] {
+            reject_raw(&(minimal() + suffix), "trailing JSON");
+        }
+    }
+
+    #[test]
+    fn w06_each_reference_requires_valid_hash_and_integer_length() {
+        for field in ["base", "incoming", "next"] {
+            for malformed in [
+                "true",
+                "1",
+                r#""reference""#,
+                r#"{"sha256":1,"bytes":1}"#,
+                r#"{"sha256":null,"bytes":1}"#,
+            ] {
+                reject_raw(
+                    &envelope(TRANSACTION, &history_with(field, malformed)),
+                    "invalid reference type",
+                );
+            }
+            for hash in [
+                "".to_owned(),
+                "a".repeat(63),
+                "a".repeat(65),
+                "A".repeat(64),
+                "g".repeat(64),
+                "日".repeat(64),
+            ] {
+                reject_raw(
+                    &envelope(TRANSACTION, &history_with(field, &root_raw(&hash, "1"))),
+                    "invalid root hash",
+                );
+            }
+            for length in [
+                "0",
+                "8388609",
+                "-1",
+                "1.0",
+                "1e0",
+                "18446744073709551616",
+                r#""1""#,
+                "null",
+                "true",
+            ] {
+                reject_raw(
+                    &envelope(TRANSACTION, &history_with(field, &root_raw(HASH, length))),
+                    "invalid root length",
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn w07_legacy_object_array_options_unknown_fields_and_exact_strings_survive() {
+        for raw in [
+            r#"{"old_deck":" old\r\n","old_progress":" {\"version\":1} ","deck":"new\n","progress":" p "}"#,
+            r#"[" old\r\n"," {\"version\":1} ","new\n"," p "]"#,
+            TRANSACTION,
+            r#"[null,null,"d","p"]"#,
+            r#"{"deck":"d","progress":"p"}"#,
+            r#"{"deck":"d","progress":"p","unreserved":{"anything":true}}"#,
+        ] {
+            let expected: Intent = serde_json::from_str(raw).unwrap();
+            let decoded = decode_pending(raw.as_bytes()).unwrap();
+            assert!(matches!(decoded, DecodedPending::Material(_)));
+            assert!(decoded.restore_proof().is_none());
+            assert_transaction(decoded.transaction(), &expected);
+        }
+        for raw in [
+            r#"[null,null,"d"]"#,
+            r#"[null,null,"d","p",null]"#,
+            r#"[null,null,5,"p"]"#,
+            r#"[{},null,"d","p"]"#,
+            r#"{"deck":"d"}"#,
+            r#"{"deck":"d","deck":"x","progress":"p"}"#,
+        ] {
+            assert!(
+                serde_json::from_str::<Intent>(raw).is_err(),
+                "legacy invalid fixture"
+            );
+            reject_raw(raw, "legacy invalid shape");
+        }
+    }
+
+    fn encoder_input() -> Intent {
+        Intent {
+            old_deck: Some("日\"\n".into()),
+            old_progress: Some("\\\t\u{1}".into()),
+            deck: "字".into(),
+            progress: " p\r ".into(),
+        }
+    }
+    const ENCODED: &str = r#"{"version":2,"kind":"history_restore","transaction":{"old_deck":"日\"\n","old_progress":"\\\t\u0001","deck":"字","progress":" p\r "},"history":{"base":null,"incoming":null,"next":null}}"#;
+
+    #[test]
+    fn e01_encoder_matches_independent_compact_escaped_bytes_and_preserves_sources() {
+        let f = Fixture::new();
+        let before = ledger(&f.root);
+        let tx = encoder_input();
+        let original = serde_json::to_vec(&tx).unwrap();
+        let p = proof(None, None, None);
+        let actual = encode_restore_pending(&tx, &p, DEFAULT_LIMITS).unwrap();
+        assert_eq!(actual, ENCODED.as_bytes());
+        let decoded = decode_pending(&actual).unwrap();
+        assert_transaction(decoded.transaction(), &tx);
+        assert!(decoded.restore_proof().is_some());
+        assert_eq!(serde_json::to_vec(&tx).unwrap(), original);
+        assert!(p.base.is_none() && p.incoming.is_none() && p.next.is_none());
+        assert_eq!(ledger(&f.root), before);
+    }
+
+    #[test]
+    fn e02_final_escaped_envelope_cap_accepts_exact_and_refuses_one_less_and_zero() {
+        let f = Fixture::new();
+        let before = ledger(&f.root);
+        let tx = encoder_input();
+        let p = proof(None, None, None);
+        let cap = ENCODED.len() as u64;
+        assert_eq!(
+            encode_restore_pending(
+                &tx,
+                &p,
+                Limits {
+                    intent: cap,
+                    ..DEFAULT_LIMITS
+                }
+            )
+            .unwrap(),
+            ENCODED.as_bytes()
+        );
+        for intent in [0, cap - 1] {
+            assert!(encode_restore_pending(
+                &tx,
+                &p,
+                Limits {
+                    intent,
+                    ..DEFAULT_LIMITS
+                }
+            )
+            .is_err());
+            assert_eq!(ledger(&f.root), before);
+        }
+        assert_eq!(
+            encode_restore_pending(
+                &tx,
+                &p,
+                Limits {
+                    intent: cap,
+                    ..DEFAULT_LIMITS
+                }
+            )
+            .unwrap(),
+            ENCODED.as_bytes()
+        );
+    }
+
+    #[test]
+    fn e03_each_old_new_field_cap_counts_utf8_bytes_before_escaping() {
+        for slot in 0..4 {
+            let mut tx = Intent {
+                old_deck: None,
+                old_progress: None,
+                deck: String::new(),
+                progress: String::new(),
+            };
+            match slot {
+                0 => tx.old_deck = Some("日\"\n".into()),
+                1 => tx.deck = "日\"\n".into(),
+                2 => tx.old_progress = Some("日\"\n".into()),
+                _ => tx.progress = "日\"\n".into(),
+            }
+            let p = proof(None, None, None);
+            for cap in [5, 4] {
+                let limits = if slot < 2 {
+                    Limits {
+                        deck: cap,
+                        ..DEFAULT_LIMITS
+                    }
+                } else {
+                    Limits {
+                        progress: cap,
+                        ..DEFAULT_LIMITS
+                    }
+                };
+                assert_eq!(
+                    encode_restore_pending(&tx, &p, limits).is_ok(),
+                    cap == 5,
+                    "slot {slot}, UTF8 cap {cap}"
+                );
+            }
+        }
+        let tx = Intent {
+            old_deck: Some(String::new()),
+            old_progress: Some(String::new()),
+            deck: String::new(),
+            progress: String::new(),
+        };
+        assert!(encode_restore_pending(
+            &tx,
+            &proof(None, None, None),
+            Limits {
+                deck: 0,
+                progress: 0,
+                ..DEFAULT_LIMITS
+            }
+        )
+        .is_ok());
+    }
+
+    #[test]
+    fn e04_encoder_validates_all_reference_values_without_claiming_authority() {
+        for slot in 0..3 {
+            for bytes in [0, 8 * 1024 * 1024 + 1] {
+                let reference = RootRef::new(BlobRef {
+                    sha256: Sha256::parse(HASH).unwrap(),
+                    bytes,
+                });
+                let mut p = proof(None, None, None);
+                match slot {
+                    0 => p.base = Some(reference),
+                    1 => p.incoming = Some(reference),
+                    _ => p.next = Some(reference),
+                }
+                assert!(
+                    encode_restore_pending(&encoder_input(), &p, DEFAULT_LIMITS).is_err(),
+                    "slot {slot}"
+                );
+            }
+            let invalid_sha: Sha256 =
+                serde_json::from_str(&format!("\"{}\"", "A".repeat(64))).unwrap();
+            let mut p = proof(None, None, None);
+            let reference = RootRef::new(BlobRef {
+                sha256: invalid_sha,
+                bytes: 1,
+            });
+            assert!(reference.validate().is_err());
+            match slot {
+                0 => p.base = Some(reference),
+                1 => p.incoming = Some(reference),
+                _ => p.next = Some(reference),
+            }
+            assert!(encode_restore_pending(&encoder_input(), &p, DEFAULT_LIMITS).is_err());
+        }
+        let absent = RootRef::new(BlobRef {
+            sha256: Sha256::parse(HASH).unwrap(),
+            bytes: 1,
+        });
+        let p = proof(None, Some(absent), None);
+        let encoded = encode_restore_pending(&encoder_input(), &p, DEFAULT_LIMITS).unwrap();
+        let decoded = decode_pending(&encoded).unwrap();
+        assert_eq!(decoded.restore_proof().unwrap().incoming, p.incoming);
+        let f = Fixture::new();
+        let tx = transaction(None, None);
+        check_authority(&f, &tx, &p, false);
+    }
+
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    struct Fixture {
+        root: PathBuf,
+    }
+    impl Fixture {
+        fn new() -> Self {
+            let nonce = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            let root = std::env::temp_dir().join(format!(
+                "ww5-r1-author-{}-{nonce}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            fs::create_dir(&root).expect("unique isolated fixture");
+            for dir in [
+                "audio-history/assets",
+                "audio-history/work/empty",
+                "audio-history/recovery",
+                "migration/empty",
+                "archive/empty",
+                "neighbor",
+            ] {
+                fs::create_dir_all(root.join(dir)).unwrap();
+            }
+            for (name, data) in [
+                ("custom.tsv", b"synthetic old deck".as_slice()),
+                ("progress.json", b"synthetic old progress"),
+                (
+                    "pending-material-commit.json",
+                    b"synthetic pending sentinel",
+                ),
+                ("migration/original-v1.json", b"synthetic v1 exact bytes"),
+                ("archive/previous.json", b"synthetic archive"),
+                ("neighbor/ink", b"synthetic preserved ink"),
+            ] {
+                fs::write(root.join(name), data).unwrap();
+            }
+            Self { root }
+        }
+        fn put_bytes(&self, data: &[u8]) -> BlobRef {
+            let reference = BlobRef {
+                sha256: digest(data),
+                bytes: data.len() as u64,
+            };
+            let path = self.path(&reference);
+            if path.exists() {
+                assert_eq!(fs::read(path).unwrap(), data);
+            } else {
+                fs::write(path, data).unwrap();
+            }
+            reference
+        }
+        fn put(&self, value: &impl Serialize) -> BlobRef {
+            self.put_bytes(&serde_json::to_vec(value).unwrap())
+        }
+        fn path(&self, reference: &BlobRef) -> PathBuf {
+            self.root
+                .join("audio-history/assets")
+                .join(format!("{}.bin", reference.sha256.as_str()))
+        }
+        fn root_ref(&self, value: &HistoryRoot) -> RootRef {
+            value.validate().expect("valid handwritten root");
+            RootRef::new(self.put(value))
+        }
+        fn pretty_root(&self, value: &HistoryRoot) -> RootRef {
+            value.validate().unwrap();
+            let raw = format!(" \r\n{}\n", serde_json::to_string_pretty(value).unwrap());
+            RootRef::new(self.put_bytes(raw.as_bytes()))
+        }
+    }
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            fn safe(dir: &Path) -> bool {
+                let Ok(meta) = fs::symlink_metadata(dir) else {
+                    return false;
+                };
+                if meta.file_attributes() & 0x400 != 0 {
+                    return false;
+                }
+                if !meta.is_dir() {
+                    return true;
+                }
+                let Ok(entries) = fs::read_dir(dir) else {
+                    return false;
+                };
+                entries
+                    .into_iter()
+                    .all(|item| item.map(|item| safe(&item.path())).unwrap_or(false))
+            }
+            if safe(&self.root) {
+                let _ = fs::remove_dir_all(&self.root);
+            }
+        }
+    }
+    #[derive(Debug, PartialEq, Eq)]
+    enum Entry {
+        Directory,
+        File(Vec<u8>),
+    }
+    fn ledger(root: &Path) -> BTreeMap<PathBuf, Entry> {
+        fn walk(root: &Path, dir: &Path, out: &mut BTreeMap<PathBuf, Entry>) {
+            for entry in fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                let meta = fs::symlink_metadata(&path).unwrap();
+                assert_eq!(
+                    meta.file_attributes() & 0x400,
+                    0,
+                    "fixture must not contain reparse points"
+                );
+                let rel = path.strip_prefix(root).unwrap().to_owned();
+                if meta.is_dir() {
+                    out.insert(rel, Entry::Directory);
+                    walk(root, &path, out);
+                } else {
+                    out.insert(rel, Entry::File(fs::read(path).unwrap()));
+                }
+            }
+        }
+        let mut result = BTreeMap::new();
+        walk(root, root, &mut result);
+        result
+    }
+    fn digest(data: &[u8]) -> Sha256 {
+        Sha256::parse(&assets::sha256(data).unwrap()).unwrap()
+    }
+    fn id(n: u64) -> TrialId {
+        TrialId::parse(&format!("00000000-0000-4000-8000-{n:012x}")).unwrap()
+    }
+    fn run_id(n: u64) -> RunId {
+        RunId::parse(&format!("11111111-1111-4111-8111-{n:012x}")).unwrap()
+    }
+    fn operation(n: u64) -> OperationId {
+        OperationId::parse(&format!("22222222-2222-4222-8222-{n:012x}")).unwrap()
+    }
+    fn at() -> RecordedAt {
+        RecordedAt {
+            utc_millis: 1_700_000_000_000,
+            offset_minutes: 540,
+        }
+    }
+    fn root(revision: u64, next: u64, heads: &[(u64, u64, BlobRef)]) -> HistoryRoot {
+        HistoryRoot {
+            schema_version: 1,
+            revision,
+            next_save_sequence: next,
+            trials: heads
+                .iter()
+                .map(|(n, sequence, document)| {
+                    (
+                        id(*n),
+                        TrialHead {
+                            document: document.clone(),
+                            admitted_sequence: *sequence,
+                        },
+                    )
+                })
+                .collect(),
+            receipts: BTreeMap::new(),
+        }
+    }
+    fn receipt(n: u64, revision: u64, affected: &[u64]) -> OperationReceipt {
+        OperationReceipt {
+            request: digest(format!("synthetic request {n}").as_bytes()),
+            committed_revision: revision,
+            affected: affected.iter().map(|n| id(*n)).collect(),
+        }
+    }
+    fn progress(reference: Option<&RootRef>, version: u32) -> String {
+        let history = if version == 1 {
+            String::new()
+        } else {
+            format!(
+                ",\"audio_history\":{}",
+                serde_json::to_string(&reference).unwrap()
+            )
+        };
+        format!(
+            r#"{{"version":{version},"settings":{{}},"memories":{{}},"reviews":[],"suspended":[],"ai_calls":{{}},"study_seconds":{{}}{history}}}"#
+        )
+    }
+    fn transaction(base: Option<&RootRef>, next: Option<&RootRef>) -> Intent {
+        Intent {
+            old_deck: Some("old bytes are intentionally not a valid deck".into()),
+            old_progress: Some(progress(base, 2)),
+            deck: model::BUILTIN_DECK.into(),
+            progress: progress(next, 2),
+        }
+    }
+    fn check_authority(f: &Fixture, tx: &Intent, p: &RestoreProof, success: bool) {
+        let before = ledger(&f.root);
+        let input = serde_json::to_vec(tx).unwrap();
+        let refs = (p.base.clone(), p.incoming.clone(), p.next.clone());
+        for attempt in 0..2 {
+            let result = validate_restore_authority(&f.root, tx, p);
+            assert_eq!(
+                ledger(&f.root),
+                before,
+                "validation/retry must preserve every file and empty dir"
+            );
+            assert_eq!(serde_json::to_vec(tx).unwrap(), input);
+            assert_eq!((p.base.clone(), p.incoming.clone(), p.next.clone()), refs);
+            assert_eq!(
+                result.is_ok(),
+                success,
+                "attempt {attempt}, actual {result:?}"
+            );
+        }
+    }
+    fn verify_fixture(f: &Fixture, reference: &RootRef) -> VerifiedClosure {
+        let before = ledger(&f.root);
+        let value = verify_backup_history(
+            &f.root,
+            Some(reference),
+            HistoryLimits {
+                max_nodes: 100_000,
+                max_total_bytes: u64::MAX,
+            },
+        )
+        .expect("fixture must independently pass actual V2 closure validation");
+        assert_eq!(ledger(&f.root), before);
+        value.closure().clone()
+    }
+    fn trial(n: u64, original: BlobRef) -> TrialRevision {
+        TrialRevision {
+            schema_version: 1,
+            id: id(n),
+            revision: 1,
+            previous: None,
+            created_at: at(),
+            input: FrozenInput {
+                audio: AudioSnapshot {
+                    original,
+                    format: AudioFormat::Wav,
+                    rate: 8_000,
+                    channels: 1,
+                    frames: 1,
+                    origin: Origin::Imported,
+                    warnings: vec![CaptureWarning::PartialRecording],
+                },
+                reference: ReferenceSnapshot {
+                    text: "Read this.".into(),
+                    sha256: digest(b"Read this."),
+                    source: None,
+                },
+                goal: Some(GoalSnapshot {
+                    text: "Synthetic goal".into(),
+                    version: digest(b"Synthetic goal"),
+                }),
+                capture: CaptureProfile {
+                    device: None,
+                    distance: None,
+                    gain: None,
+                    environment: None,
+                    confirmed_at: None,
+                    version: digest(
+                        br#"{"device":null,"distance":null,"gain":null,"environment":null}"#,
+                    ),
+                },
+            },
+            claim: PracticeClaim::Reference,
+            match_evidence: vec![],
+            analysis: BTreeMap::new(),
+            advice: BTreeMap::new(),
+            reflections: vec![],
+            trashed_at: None,
+        }
+    }
+    fn report(version: &str) -> AnalysisReport {
+        AnalysisReport {
+            schema_version: 1,
+            metrics_version: "acoustic-metrics-v1".into(),
+            library_version: version.into(),
+            profile: AnalysisProfile::v1(),
+            sample_rate: 8_000,
+            channels: 1,
+            input_frames: 1,
+            pitch_engine: None,
+            status: AnalysisStatus::Partial,
+            measures: Measures {
+                duration_seconds: 1.0 / 8_000.0,
+                rms_dbfs: SampleValue::Finite(-6.0),
+                rms_frames: vec![TimedValue {
+                    time_seconds: 1.0 / 16_000.0,
+                    value: SampleValue::Finite(-6.0),
+                }],
+                low_intervals: vec![],
+                low_total_seconds: 0.0,
+                low_fraction: 0.0,
+                pitch: PitchMeasure {
+                    frames: vec![],
+                    median_hz: SampleValue::Missing(MissingReason::TooShort),
+                    p10_hz: SampleValue::Missing(MissingReason::TooShort),
+                    p90_hz: SampleValue::Missing(MissingReason::TooShort),
+                    valid_frame_fraction: SampleValue::Missing(MissingReason::TooShort),
+                },
+            },
+            quality: vec![],
+        }
+    }
+    fn analysis(
+        t: &TrialRevision,
+        n: u64,
+        state: AnalysisRunState,
+        result: Option<BlobRef>,
+    ) -> AnalysisRun {
+        let run = AnalysisRun {
+            schema_version: 1,
+            id: run_id(n),
+            trial: t.id.clone(),
+            audio: t.input.audio.original.sha256.clone(),
+            pcm: digest(b"synthetic pcm"),
+            decoder: DecoderIdentity {
+                name: "synthetic".into(),
+                version: "1".into(),
+                binary_sha256: None,
+            },
+            profile: AnalysisProfile::v1(),
+            state,
+            started_at: at(),
+            ended_at: (state != AnalysisRunState::Running).then(at),
+            result,
+            failure: matches!(
+                state,
+                AnalysisRunState::Failed
+                    | AnalysisRunState::Cancelled
+                    | AnalysisRunState::TimedOut
+                    | AnalysisRunState::Interrupted
+            )
+            .then(|| FailureCode {
+                domain: FailureDomain::Analysis,
+                code: "synthetic_failure".into(),
+            }),
+        };
+        run.validate().unwrap();
+        run
+    }
+    fn rich_trial(f: &Fixture, original: BlobRef) -> BlobRef {
+        let mut previous = trial(1, original);
+        let result = report("0.1.0");
+        result.validate().unwrap();
+        let old_run = analysis(
+            &previous,
+            1,
+            AnalysisRunState::Partial,
+            Some(f.put(&result)),
+        );
+        previous
+            .analysis
+            .insert(old_run.id.clone(), f.put(&old_run));
+        previous.validate().unwrap();
+        let previous_ref = f.put(&previous);
+        let mut current = previous;
+        current.revision = 2;
+        current.previous = Some(previous_ref);
+        current.trashed_at = Some(at());
+        current.analysis.clear();
+        let result = report("0.1.1");
+        result.validate().unwrap();
+        for (n, state, result) in [
+            (2, AnalysisRunState::Partial, Some(f.put(&result))),
+            (3, AnalysisRunState::Running, None),
+            (4, AnalysisRunState::Failed, None),
+            (5, AnalysisRunState::Cancelled, None),
+            (6, AnalysisRunState::TimedOut, None),
+            (7, AnalysisRunState::Interrupted, None),
+        ] {
+            let run = analysis(&current, n, state, result);
+            current.analysis.insert(run.id.clone(), f.put(&run));
+        }
+        for (n, state, send) in [
+            (8, AdviceRunState::Sending, SendCertainty::MayHaveBeenSent),
+            (
+                9,
+                AdviceRunState::Interrupted,
+                SendCertainty::MayHaveBeenSent,
+            ),
+            (10, AdviceRunState::Failed, SendCertainty::NotSent),
+        ] {
+            let run = AdviceRun {
+                schema_version: 1,
+                id: run_id(n),
+                trial: current.id.clone(),
+                audio: current.input.audio.original.sha256.clone(),
+                reference: current.input.reference.sha256.clone(),
+                confirmed_at: at(),
+                confirmation: digest(b"synthetic confirmation"),
+                destination: "https://fixture.invalid".into(),
+                versions: AdviceVersions {
+                    provider: "synthetic".into(),
+                    prompt: "1".into(),
+                    parser: "1".into(),
+                },
+                state,
+                send,
+                started_at: at(),
+                ended_at: (state != AdviceRunState::Sending).then(at),
+                result: None,
+                failure: matches!(state, AdviceRunState::Failed | AdviceRunState::Interrupted)
+                    .then(|| FailureCode {
+                        domain: FailureDomain::Advice,
+                        code: "synthetic_failure".into(),
+                    }),
+            };
+            run.validate().unwrap();
+            current.advice.insert(run.id.clone(), f.put(&run));
+        }
+        let feedback = AdviceResult {
+            schema_version: 1,
+            assessment: AdviceAssessment::Assessed,
+            heard_text: Some("Read this.".into()),
+            summary: "Synthetic feedback".into(),
+            strengths: vec![],
+            improvements: vec![],
+            unassessable_reason: None,
+            requested_model: "synthetic".into(),
+            requested_effort: "synthetic".into(),
+            actual_model: None,
+            actual_effort: None,
+            usage: None,
+        };
+        feedback.validate().unwrap();
+        let assessed = AdviceRun {
+            schema_version: 1,
+            id: run_id(11),
+            trial: current.id.clone(),
+            audio: current.input.audio.original.sha256.clone(),
+            reference: current.input.reference.sha256.clone(),
+            confirmed_at: at(),
+            confirmation: digest(b"synthetic confirmation"),
+            destination: "https://fixture.invalid".into(),
+            versions: AdviceVersions {
+                provider: "synthetic".into(),
+                prompt: "1".into(),
+                parser: "1".into(),
+            },
+            state: AdviceRunState::Assessed,
+            send: SendCertainty::ResponseReceived,
+            started_at: at(),
+            ended_at: Some(at()),
+            result: Some(f.put(&feedback)),
+            failure: None,
+        };
+        assessed.validate().unwrap();
+        current.advice.insert(assessed.id.clone(), f.put(&assessed));
+        current.reflections.push(f.put(&Reflection {
+            schema_version: 1,
+            trial: current.id.clone(),
+            at: at(),
+            text: "Synthetic reflection".into(),
+        }));
+        current.validate().unwrap();
+        f.put(&current)
+    }
+    struct Merge {
+        base: RootRef,
+        incoming: RootRef,
+        next: RootRef,
+        expected: HistoryRoot,
+    }
+    fn merge_fixture(f: &Fixture) -> Merge {
+        let original = f.put_bytes(b"synthetic shared audio, never played");
+        let first = rich_trial(f, original.clone());
+        let second = trial(2, original);
+        second.validate().unwrap();
+        let second = f.put(&second);
+        let mut base = root(10, 20, &[(1, 7, first.clone())]);
+        base.receipts.insert(operation(1), receipt(1, 10, &[1]));
+        let mut incoming = root(30, 8, &[(1, 4, first), (2, 2, second.clone())]);
+        incoming.receipts.insert(operation(1), receipt(1, 10, &[1]));
+        incoming
+            .receipts
+            .insert(operation(2), receipt(2, 30, &[2, 1]));
+        // Handwritten expected union; never call plan_history_union to create it.
+        let mut expected = base.clone();
+        expected.revision = 31;
+        expected.next_save_sequence = 21;
+        expected.trials.insert(
+            id(2),
+            TrialHead {
+                document: second,
+                admitted_sequence: 20,
+            },
+        );
+        expected
+            .receipts
+            .insert(operation(2), receipt(2, 30, &[2, 1]));
+        let base = f.pretty_root(&base);
+        let incoming = f.pretty_root(&incoming);
+        let next = f.root_ref(&expected);
+        for r in [&base, &incoming, &next] {
+            verify_fixture(f, r);
+        }
+        Merge {
+            base,
+            incoming,
+            next,
+            expected,
+        }
+    }
+
+    #[test]
+    fn a01_all_none_missing_and_legacy_old_progress_are_valid_without_side_effects() {
+        let f = Fixture::new();
+        for old in [None, Some(progress(None, 1)), Some(progress(None, 2))] {
+            let mut tx = transaction(None, None);
+            tx.old_progress = old;
+            check_authority(&f, &tx, &proof(None, None, None), true);
+        }
+    }
+
+    #[test]
+    fn a02_missing_or_legacy_old_progress_adopts_exact_noncanonical_incoming() {
+        let f = Fixture::new();
+        let value = root(0, 1, &[]);
+        let incoming = f.pretty_root(&value);
+        verify_fixture(&f, &incoming);
+        for old in [None, Some(progress(None, 1)), Some(progress(None, 2))] {
+            let mut tx = transaction(None, Some(&incoming));
+            tx.old_progress = old;
+            check_authority(
+                &f,
+                &tx,
+                &proof(None, Some(incoming.clone()), Some(incoming.clone())),
+                true,
+            );
+        }
+        let canonical = f.root_ref(&value);
+        assert_ne!(canonical, incoming);
+        check_authority(
+            &f,
+            &transaction(None, Some(&canonical)),
+            &proof(None, Some(incoming), Some(canonical)),
+            false,
+        );
+    }
+
+    #[test]
+    fn a03_absent_or_duplicate_incoming_keeps_exact_noncanonical_base() {
+        let f = Fixture::new();
+        let m = merge_fixture(&f);
+        for incoming in [None, Some(m.base.clone())] {
+            check_authority(
+                &f,
+                &transaction(Some(&m.base), Some(&m.base)),
+                &proof(Some(m.base.clone()), incoming, Some(m.base.clone())),
+                true,
+            );
+        }
+        let base_doc: HistoryRoot =
+            serde_json::from_slice(&fs::read(f.path(m.base.as_blob())).unwrap()).unwrap();
+        let canonical = f.root_ref(&base_doc);
+        assert_ne!(canonical, m.base);
+        let mut duplicate = base_doc.clone();
+        duplicate.revision = 50;
+        duplicate.next_save_sequence = 100;
+        duplicate.trials.get_mut(&id(1)).unwrap().admitted_sequence = 90;
+        let duplicate = f.root_ref(&duplicate);
+        verify_fixture(&f, &duplicate);
+        check_authority(
+            &f,
+            &transaction(Some(&m.base), Some(&m.base)),
+            &proof(Some(m.base.clone()), Some(duplicate), Some(m.base.clone())),
+            true,
+        );
+        check_authority(
+            &f,
+            &transaction(Some(&m.base), Some(&canonical)),
+            &proof(Some(m.base), None, Some(canonical)),
+            false,
+        );
+    }
+
+    #[test]
+    fn a04_merged_exact_bytes_preserve_shared_audio_all_versions_trash_and_inert_states() {
+        let f = Fixture::new();
+        let m = merge_fixture(&f);
+        assert_eq!(
+            fs::read(f.path(m.next.as_blob())).unwrap(),
+            serde_json::to_vec(&m.expected).unwrap()
+        );
+        let base_closure = verify_fixture(&f, &m.base);
+        let incoming_closure = verify_fixture(&f, &m.incoming);
+        let next_closure = verify_fixture(&f, &m.next);
+        for r in base_closure.objects.iter().chain(&incoming_closure.objects) {
+            if r != m.base.as_blob() && r != m.incoming.as_blob() {
+                assert!(
+                    next_closure.objects.contains(r),
+                    "preserve reachable object {r:?}"
+                );
+            }
+        }
+        let tx = transaction(Some(&m.base), Some(&m.next));
+        check_authority(
+            &f,
+            &tx,
+            &proof(Some(m.base), Some(m.incoming), Some(m.next)),
+            true,
+        );
+    }
+
+    #[test]
+    fn a05_valid_but_forged_or_noncanonical_merged_next_is_refused() {
+        let f = Fixture::new();
+        let m = merge_fixture(&f);
+        let mut forged = m.expected.clone();
+        forged.revision += 1;
+        for next in [
+            f.root_ref(&forged),
+            f.pretty_root(&m.expected),
+            m.base.clone(),
+            m.incoming.clone(),
+        ] {
+            verify_fixture(&f, &next);
+            check_authority(
+                &f,
+                &transaction(Some(&m.base), Some(&next)),
+                &proof(Some(m.base.clone()), Some(m.incoming.clone()), Some(next)),
+                false,
+            );
+        }
+        check_authority(
+            &f,
+            &transaction(Some(&m.base), Some(&m.next)),
+            &proof(Some(m.base), Some(m.incoming), Some(m.next)),
+            true,
+        );
+    }
+
+    #[test]
+    fn a06_proof_base_incoming_next_substitution_and_none_are_not_authorized() {
+        let f = Fixture::new();
+        let m = merge_fixture(&f);
+        let unrelated = f.root_ref(&root(0, 1, &[]));
+        verify_fixture(&f, &unrelated);
+        let tx = transaction(Some(&m.base), Some(&m.next));
+        for slot in 0..3 {
+            for replacement in [None, Some(unrelated.clone())] {
+                let mut p = proof(
+                    Some(m.base.clone()),
+                    Some(m.incoming.clone()),
+                    Some(m.next.clone()),
+                );
+                match slot {
+                    0 => p.base = replacement,
+                    1 => p.incoming = replacement,
+                    _ => p.next = replacement,
+                }
+                check_authority(&f, &tx, &p, false);
+            }
+        }
+        check_authority(
+            &f,
+            &transaction(None, Some(&m.next)),
+            &proof(
+                Some(m.base.clone()),
+                Some(m.incoming.clone()),
+                Some(m.next.clone()),
+            ),
+            false,
+        );
+        check_authority(
+            &f,
+            &transaction(Some(&m.base), None),
+            &proof(
+                Some(m.base.clone()),
+                Some(m.incoming.clone()),
+                Some(m.next.clone()),
+            ),
+            false,
+        );
+        check_authority(
+            &f,
+            &tx,
+            &proof(Some(m.base), Some(m.incoming), Some(m.next)),
+            true,
+        );
+    }
+
+    #[test]
+    fn a07_every_reachable_object_is_rechecked_after_missing_or_same_length_corruption() {
+        let f = Fixture::new();
+        let m = merge_fixture(&f);
+        let tx = transaction(Some(&m.base), Some(&m.next));
+        let p = proof(
+            Some(m.base.clone()),
+            Some(m.incoming.clone()),
+            Some(m.next.clone()),
+        );
+        let before = ledger(&f.root);
+        let mut all = BTreeMap::new();
+        for r in [&m.base, &m.incoming, &m.next] {
+            for object in verify_fixture(&f, r).objects {
+                all.insert(object.sha256.clone(), object);
+            }
+        }
+        // All objects created by this fixture are reachable through these three
+        // roots. Compare to actual independent file inventory, not just V2 output.
+        assert_eq!(all.len(), 22, "3 roots + 3 Trial revisions + original + 7 analysis runs + 2 reports + 4 advice runs + advice result + reflection");
+        let files: Vec<_> = fs::read_dir(f.root.join("audio-history/assets"))
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .collect();
+        assert_eq!(files.len(), all.len());
+        for path in files {
+            let bytes = fs::read(&path).unwrap();
+            let reference = all
+                .get(&digest(&bytes))
+                .expect("every stored object must be visited");
+            assert_eq!(reference.bytes, bytes.len() as u64);
+            assert_eq!(f.path(reference), path);
+        }
+        check_authority(&f, &tx, &p, true);
+        for object in all.values() {
+            let path = f.path(object);
+            let bytes = fs::read(&path).unwrap();
+            assert_eq!(bytes.len() as u64, object.bytes);
+            assert!(!bytes.is_empty());
+            fs::remove_file(&path).unwrap();
+            assert!(!path.exists());
+            check_authority(&f, &tx, &p, false); // snapshots after injection: validator must not repair.
+            fs::write(&path, &bytes).unwrap();
+            assert_eq!(ledger(&f.root), before);
+            check_authority(&f, &tx, &p, true);
+            let mut damaged = bytes.clone();
+            damaged[0] ^= 1;
+            fs::write(&path, &damaged).unwrap();
+            assert_ne!(digest(&damaged), object.sha256);
+            assert_eq!(damaged.len(), bytes.len());
+            check_authority(&f, &tx, &p, false);
+            fs::write(&path, &bytes).unwrap();
+            assert_eq!(ledger(&f.root), before);
+            check_authority(&f, &tx, &p, true);
+        }
+    }
+
+    #[test]
+    fn a08_valid_objects_outside_local_root_cannot_fill_missing_local_closure() {
+        let local = Fixture::new();
+        let external = Fixture::new();
+        let m = merge_fixture(&external);
+        let external_before = ledger(&external.root);
+        check_authority(
+            &local,
+            &transaction(Some(&m.base), Some(&m.next)),
+            &proof(Some(m.base), Some(m.incoming), Some(m.next)),
+            false,
+        );
+        assert_eq!(ledger(&external.root), external_before);
+    }
+
+    #[test]
+    fn a09_same_trial_content_conflict_rejects_all_in_both_directions() {
+        let f = Fixture::new();
+        let original = f.put_bytes(b"synthetic audio");
+        let active = trial(1, original.clone());
+        let active_ref = f.put(&active);
+        let mut trash = active;
+        trash.revision = 2;
+        trash.previous = Some(active_ref.clone());
+        trash.trashed_at = Some(at());
+        trash.validate().unwrap();
+        let extra = f.put(&trial(2, original));
+        let a = f.root_ref(&root(1, 2, &[(1, 1, active_ref)]));
+        let b = f.root_ref(&root(2, 3, &[(1, 1, f.put(&trash)), (2, 2, extra)]));
+        verify_fixture(&f, &a);
+        verify_fixture(&f, &b);
+        for (base, incoming) in [(&a, &b), (&b, &a)] {
+            let tx = transaction(Some(base), Some(base));
+            let p = proof(
+                Some(base.clone()),
+                Some(incoming.clone()),
+                Some(base.clone()),
+            );
+            let before = ledger(&f.root);
+            let result = validate_restore_authority(&f.root, &tx, &p);
+            assert_eq!(ledger(&f.root), before);
+            assert_eq!(
+                result,
+                Err(HistoryError {
+                    kind: HistoryErrorKind::Conflict
+                })
+            );
+            check_authority(&f, &tx, &p, false);
+        }
+    }
+
+    #[test]
+    fn a10_receipt_conflict_refuses_even_noop_trials_and_preserves_error_kind() {
+        let f = Fixture::new();
+        let blob = f.put(&trial(1, f.put_bytes(b"synthetic audio")));
+        let mut a = root(3, 2, &[(1, 1, blob)]);
+        a.receipts.insert(operation(1), receipt(1, 2, &[1]));
+        let base = f.root_ref(&a);
+        verify_fixture(&f, &base);
+        for field in 0..3 {
+            let mut b = a.clone();
+            let changed = b.receipts.get_mut(&operation(1)).unwrap();
+            match field {
+                0 => changed.request = digest(b"different request"),
+                1 => changed.committed_revision = 3,
+                _ => changed.affected = vec![],
+            }
+            let incoming = f.root_ref(&b);
+            verify_fixture(&f, &incoming);
+            let tx = transaction(Some(&base), Some(&base));
+            let p = proof(Some(base.clone()), Some(incoming), Some(base.clone()));
+            let before = ledger(&f.root);
+            let result = validate_restore_authority(&f.root, &tx, &p);
+            assert_eq!(ledger(&f.root), before);
+            assert_eq!(
+                result,
+                Err(HistoryError {
+                    kind: HistoryErrorKind::Conflict
+                })
+            );
+            check_authority(&f, &tx, &p, false);
+        }
+    }
+
+    #[test]
+    fn a11_receipt_only_merge_requires_exact_union_and_duplicate_receipt_is_noop() {
+        let f = Fixture::new();
+        let blob = f.put(&trial(1, f.put_bytes(b"synthetic audio")));
+        let a = root(3, 9, &[(1, 7, blob)]);
+        let mut b = a.clone();
+        b.revision = 5;
+        b.receipts.insert(operation(1), receipt(1, 5, &[1]));
+        let base = f.pretty_root(&a);
+        let incoming = f.pretty_root(&b);
+        let mut expected = a;
+        expected.revision = 6;
+        expected.receipts = b.receipts;
+        let next = f.root_ref(&expected);
+        for r in [&base, &incoming, &next] {
+            verify_fixture(&f, r);
+        }
+        check_authority(
+            &f,
+            &transaction(Some(&base), Some(&next)),
+            &proof(
+                Some(base.clone()),
+                Some(incoming.clone()),
+                Some(next.clone()),
+            ),
+            true,
+        );
+        check_authority(
+            &f,
+            &transaction(Some(&base), Some(&base)),
+            &proof(Some(base.clone()), Some(incoming.clone()), Some(base)),
+            false,
+        );
+        check_authority(
+            &f,
+            &transaction(Some(&next), Some(&next)),
+            &proof(Some(next.clone()), Some(incoming), Some(next)),
+            true,
+        );
+    }
+
+    #[test]
+    fn a12_union_counter_overflow_is_preserved_but_noop_at_maximum_is_valid() {
+        let f = Fixture::new();
+        let audio = f.put_bytes(b"synthetic audio");
+        let first = f.put(&trial(1, audio.clone()));
+        let second = f.put(&trial(2, audio));
+        for a in [
+            root(u64::MAX, 2, &[(1, 1, first.clone())]),
+            root(1, u64::MAX, &[(1, 1, first.clone())]),
+        ] {
+            let base = f.root_ref(&a);
+            let incoming = f.root_ref(&root(1, 2, &[(2, 1, second.clone())]));
+            verify_fixture(&f, &base);
+            verify_fixture(&f, &incoming);
+            let tx = transaction(Some(&base), Some(&base));
+            let p = proof(Some(base.clone()), Some(incoming), Some(base.clone()));
+            let before = ledger(&f.root);
+            let result = validate_restore_authority(&f.root, &tx, &p);
+            assert_eq!(ledger(&f.root), before);
+            assert_eq!(
+                result,
+                Err(HistoryError {
+                    kind: HistoryErrorKind::LimitExceeded
+                })
+            );
+            check_authority(
+                &f,
+                &tx,
+                &proof(Some(base.clone()), Some(base.clone()), Some(base)),
+                true,
+            );
+        }
+    }
+
+    #[test]
+    fn a13_new_deck_and_both_progress_wires_are_validated_without_migration() {
+        let f = Fixture::new();
+        let p = proof(None, None, None);
+        let valid = transaction(None, None);
+        check_authority(&f, &valid, &p, true);
+        let mut bad_deck = transaction(None, None);
+        bad_deck.deck = "this is not a deck".into();
+        assert!(
+            model::parse_deck(&bad_deck.deck).is_err(),
+            "invalid fixture must be rejected by deck parser"
+        );
+        check_authority(&f, &bad_deck, &p, false);
+        for raw in [
+            "{}".to_owned(),
+            "null".into(),
+            progress(None, 2).replace("\"version\":2", "\"version\":3"),
+            progress(None, 2).replace(",\"audio_history\":null", ""),
+            progress(None, 2).replace(
+                "\"audio_history\":null",
+                "\"audio_history\":null,\"audio_history\":null",
+            ),
+        ] {
+            assert!(
+                crate::store::decode_progress_for_material(raw.as_bytes()).is_err(),
+                "invalid fixture"
+            );
+            let mut tx = transaction(None, None);
+            tx.old_progress = Some(raw.clone());
+            check_authority(&f, &tx, &p, false);
+            tx = transaction(None, None);
+            tx.progress = raw;
+            check_authority(&f, &tx, &p, false);
+        }
+        let mut tx = transaction(None, None);
+        tx.progress = progress(None, 1);
+        assert_eq!(
+            crate::store::decode_progress_for_material(tx.progress.as_bytes())
+                .unwrap()
+                .0,
+            1
+        );
+        check_authority(&f, &tx, &p, false);
+    }
+
+    #[test]
+    fn a14_reference_hash_and_length_mismatch_are_refused_for_every_role() {
+        let f = Fixture::new();
+        let m = merge_fixture(&f);
+        for slot in 0..3 {
+            for change_hash in [false, true] {
+                let mut p = proof(
+                    Some(m.base.clone()),
+                    Some(m.incoming.clone()),
+                    Some(m.next.clone()),
+                );
+                let original = match slot {
+                    0 => &m.base,
+                    1 => &m.incoming,
+                    _ => &m.next,
+                };
+                let mut blob = original.as_blob().clone();
+                if change_hash {
+                    blob.sha256 = digest(b"absent valid reference");
+                } else {
+                    blob.bytes += 1;
+                }
+                let changed = RootRef::new(blob);
+                changed.validate().unwrap();
+                let mut tx = transaction(Some(&m.base), Some(&m.next));
+                match slot {
+                    0 => {
+                        tx.old_progress = Some(progress(Some(&changed), 2));
+                        p.base = Some(changed);
+                    }
+                    1 => p.incoming = Some(changed),
+                    _ => {
+                        tx.progress = progress(Some(&changed), 2);
+                        p.next = Some(changed);
+                    }
+                }
+                check_authority(&f, &tx, &p, false);
+            }
+        }
+    }
+
+    #[test]
+    fn a15_root_and_trial_actual_byte_caps_accept_exact_and_reject_one_extra() {
+        let f = Fixture::new();
+        let empty = root(0, 1, &[]);
+        for extra in [0, 1] {
+            let mut raw = serde_json::to_vec(&empty).unwrap();
+            raw.resize(8 * 1024 * 1024 + extra, b' ');
+            let reference = RootRef::new(f.put_bytes(&raw));
+            if extra == 0 {
+                verify_fixture(&f, &reference);
+            }
+            check_authority(
+                &f,
+                &transaction(None, Some(&reference)),
+                &proof(None, Some(reference.clone()), Some(reference)),
+                extra == 0,
+            );
+        }
+        let t = trial(1, f.put_bytes(b"synthetic audio"));
+        t.validate().unwrap();
+        for extra in [0, 1] {
+            let mut raw = serde_json::to_vec(&t).unwrap();
+            raw.resize(256 * 1024 + extra, b' ');
+            let reference = f.root_ref(&root(1, 2, &[(1, 1, f.put_bytes(&raw))]));
+            if extra == 0 {
+                verify_fixture(&f, &reference);
+            }
+            check_authority(
+                &f,
+                &transaction(None, Some(&reference)),
+                &proof(None, Some(reference.clone()), Some(reference)),
+                extra == 0,
+            );
+        }
+    }
+
+    #[test]
+    fn a16_union_root_size_overflow_is_rejected_without_partial_adoption() {
+        let f = Fixture::new();
+        let t = f.put(&trial(1, f.put_bytes(b"synthetic audio")));
+        let mut a = root(1, 2, &[(1, 1, t)]);
+        let mut b = a.clone();
+        // Repeated affected IDs are legal; two independently sub-cap receipt
+        // payloads form an over-cap union. No production union builds this oracle.
+        let mut r = receipt(1, 1, &[]);
+        r.affected = vec![id(1); 110_000];
+        a.receipts.insert(operation(1), r.clone());
+        b.receipts.insert(operation(2), r);
+        let base = f.root_ref(&a);
+        let incoming = f.root_ref(&b);
+        verify_fixture(&f, &base);
+        verify_fixture(&f, &incoming);
+        let mut expected = a;
+        expected.revision = 2;
+        expected.receipts.extend(b.receipts);
+        assert!(serde_json::to_vec(&expected).unwrap().len() > 8 * 1024 * 1024);
+        let tx = transaction(Some(&base), Some(&base));
+        let p = proof(Some(base.clone()), Some(incoming), Some(base));
+        let before = ledger(&f.root);
+        let result = validate_restore_authority(&f.root, &tx, &p);
+        assert_eq!(ledger(&f.root), before);
+        assert_eq!(
+            result,
+            Err(HistoryError {
+                kind: HistoryErrorKind::LimitExceeded
+            })
+        );
+    }
+
+    #[test]
+    fn a17_matching_progress_and_proof_do_not_authorize_unjustified_some_or_none() {
+        let f = Fixture::new();
+        let reference = f.root_ref(&root(0, 1, &[]));
+        verify_fixture(&f, &reference);
+        check_authority(
+            &f,
+            &transaction(Some(&reference), None),
+            &proof(Some(reference.clone()), None, None),
+            false,
+        );
+        check_authority(
+            &f,
+            &transaction(None, Some(&reference)),
+            &proof(None, None, Some(reference)),
+            false,
+        );
+    }
+
+    #[test]
+    fn a18_valid_hashes_do_not_authorize_wrong_relationship_or_unknown_trial_schema() {
+        let f = Fixture::new();
+        let t = trial(1, f.put_bytes(b"synthetic audio"));
+        t.validate().unwrap();
+        let valid = f.root_ref(&root(1, 2, &[(1, 1, f.put(&t))]));
+        verify_fixture(&f, &valid);
+        check_authority(
+            &f,
+            &transaction(None, Some(&valid)),
+            &proof(None, Some(valid.clone()), Some(valid)),
+            true,
+        );
+        let wrong_relationship = f.root_ref(&root(1, 2, &[(2, 1, f.put(&t))]));
+        let mut unknown = t;
+        unknown.schema_version = 999;
+        let unknown = f.root_ref(&root(1, 2, &[(1, 1, f.put(&unknown))]));
+        for reference in [wrong_relationship, unknown] {
+            let raw = fs::read(f.path(reference.as_blob())).unwrap();
+            assert_eq!(digest(&raw), reference.as_blob().sha256);
+            check_authority(
+                &f,
+                &transaction(None, Some(&reference)),
+                &proof(None, Some(reference.clone()), Some(reference)),
+                false,
+            );
+        }
+    }
+}
