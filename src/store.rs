@@ -2420,6 +2420,187 @@ pub(crate) struct ExternalExportGuard {
     _guard: ProgressWriteGuard,
 }
 
+pub(crate) struct NewExternalDirectory<'g> {
+    checked: CheckedExternalDestination<'g>,
+    invalid: Cell<bool>,
+}
+
+pub(crate) struct CreatedExternalDirectory<'g> {
+    _guard: &'g ExternalExportGuard,
+    #[cfg(windows)]
+    state: external_destination_windows::CreatedState,
+}
+
+pub(crate) fn plan_new_external_directory<'g>(
+    root: &Path,
+    dest: &Path,
+    guard: &'g ExternalExportGuard,
+) -> Result<NewExternalDirectory<'g>, String> {
+    let checked =
+        prepare_external_destination(root, dest, ExternalDestinationKind::Directory, guard)
+            .map_err(ExternalDestinationError::message)?;
+    recheck_external_destination(&checked).map_err(ExternalDestinationError::message)?;
+    Ok(NewExternalDirectory {
+        checked,
+        invalid: Cell::new(false),
+    })
+}
+
+impl<'g> NewExternalDirectory<'g> {
+    pub(crate) fn available_bytes(&self) -> Result<u64, String> {
+        #[cfg(windows)]
+        {
+            available_bytes_with(self, external_destination_windows::available_on_directory)
+        }
+        #[cfg(not(windows))]
+        Err(ExternalDestinationError::IdentityUnavailable.message())
+    }
+
+    pub(crate) fn create(self) -> Result<CreatedExternalDirectory<'g>, String> {
+        create_external_directory_with(self, &mut |_, _| Ok(()))
+    }
+
+    fn recheck(&self) -> Result<(), String> {
+        if self.invalid.get() {
+            return Err(ExternalDestinationError::Changed.message());
+        }
+        recheck_external_destination(&self.checked).map_err(|error| {
+            self.invalid.set(true);
+            error.message()
+        })
+    }
+}
+
+impl CreatedExternalDirectory<'_> {
+    pub(crate) fn create_child(&mut self, relative: &Path) -> Result<(), String> {
+        create_external_child_with(self, relative, &mut |_, _| Ok(()))
+    }
+
+    pub(crate) fn recheck(&self) -> Result<(), String> {
+        #[cfg(windows)]
+        {
+            self.state.recheck()
+        }
+        #[cfg(not(windows))]
+        Err(ExternalDestinationError::IdentityUnavailable.message())
+    }
+
+    pub(crate) fn with_checked_path<T>(
+        &self,
+        read: impl FnOnce(&Path) -> Result<T, String>,
+    ) -> Result<T, String> {
+        self.recheck()?;
+        #[cfg(windows)]
+        {
+            let result = read(self.state.path());
+            self.recheck()?;
+            result
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = read;
+            Err(ExternalDestinationError::IdentityUnavailable.message())
+        }
+    }
+}
+
+pub(crate) fn write_new_external_file_under_guard(
+    output: &CreatedExternalDirectory<'_>,
+    relative: &Path,
+    bytes: &[u8],
+) -> Result<(), String> {
+    write_new_external_file_with(output, relative, bytes, &mut |_, _| Ok(()))
+}
+
+fn available_bytes_with<Q>(plan: &NewExternalDirectory<'_>, query: Q) -> Result<u64, String>
+where
+    Q: FnOnce(&Path) -> std::io::Result<u64>,
+{
+    plan.recheck()?;
+    let parent = plan
+        .checked
+        .destination
+        .parent()
+        .ok_or_else(|| ExternalDestinationError::UnsafePath.message())?;
+    let result = query(parent);
+    plan.recheck()?;
+    result.map_err(|error| error.to_string())
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ExternalIoPoint {
+    BeforeDirectoryCreate,
+    AfterDirectoryCreate,
+    BeforeTempCreate,
+    AfterTempCreate,
+    BeforeWrite,
+    AfterWrite,
+    BeforeSync,
+    AfterSync,
+    BeforeRename,
+    AfterRename,
+}
+
+fn create_external_directory_with<'g, F>(
+    plan: NewExternalDirectory<'g>,
+    observer: &mut F,
+) -> Result<CreatedExternalDirectory<'g>, String>
+where
+    F: FnMut(ExternalIoPoint, &Path) -> std::io::Result<()>,
+{
+    plan.recheck()?;
+    #[cfg(windows)]
+    {
+        external_destination_windows::create_output(plan, observer)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = observer;
+        Err(ExternalDestinationError::IdentityUnavailable.message())
+    }
+}
+
+fn create_external_child_with<F>(
+    output: &mut CreatedExternalDirectory<'_>,
+    relative: &Path,
+    observer: &mut F,
+) -> Result<(), String>
+where
+    F: FnMut(ExternalIoPoint, &Path) -> std::io::Result<()>,
+{
+    output.recheck()?;
+    #[cfg(windows)]
+    {
+        output.state.create_child(relative, observer)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (relative, observer);
+        Err(ExternalDestinationError::IdentityUnavailable.message())
+    }
+}
+
+fn write_new_external_file_with<F>(
+    output: &CreatedExternalDirectory<'_>,
+    relative: &Path,
+    bytes: &[u8],
+    observer: &mut F,
+) -> Result<(), String>
+where
+    F: FnMut(ExternalIoPoint, &Path) -> std::io::Result<()>,
+{
+    output.recheck()?;
+    #[cfg(windows)]
+    {
+        output.state.write_file(relative, bytes, observer)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (relative, bytes, observer);
+        Err(ExternalDestinationError::IdentityUnavailable.message())
+    }
+}
+
 pub(crate) fn acquire_external_export() -> Result<ExternalExportGuard, ProgressGateError> {
     Ok(ExternalExportGuard {
         _guard: acquire_progress_exclusion()?,
@@ -2590,12 +2771,322 @@ mod external_destination_windows {
         os::windows::{
             ffi::{OsStrExt, OsStringExt},
             fs::{MetadataExt, OpenOptionsExt},
-            io::AsRawHandle,
+            io::{AsRawHandle, FromRawHandle},
         },
         path::{Component, Prefix},
     };
 
     type Error = ExternalDestinationError;
+
+    #[repr(C)]
+    struct UnicodeString {
+        length: u16,
+        maximum_length: u16,
+        buffer: *mut u16,
+    }
+
+    #[repr(C)]
+    struct ObjectAttributes {
+        length: u32,
+        root_directory: *mut c_void,
+        object_name: *mut UnicodeString,
+        attributes: u32,
+        security_descriptor: *mut c_void,
+        security_quality_of_service: *mut c_void,
+    }
+
+    #[repr(C)]
+    union IoStatus {
+        status: i32,
+        pointer: *mut c_void,
+    }
+
+    #[repr(C)]
+    struct IoStatusBlock {
+        status: IoStatus,
+        information: usize,
+    }
+
+    #[repr(C)]
+    struct FileRenameInformation {
+        flags: u32,
+        root_directory: *mut c_void,
+        file_name_length: u32,
+        file_name: [u16; 1],
+    }
+
+    pub(super) fn available_on_directory(path: &Path) -> std::io::Result<u64> {
+        validate_path(path).map_err(io_path_error)?;
+        let mut name: Vec<u16> = path.as_os_str().encode_wide().collect();
+        name.push(0);
+        let mut available = 0u64;
+        // SAFETY: the name is NUL-terminated and the u64 output remains live.
+        // The optional volume-total/free outputs are deliberately not requested.
+        if unsafe {
+            GetDiskFreeSpaceExW(
+                name.as_ptr(),
+                &mut available,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            )
+        } == 0
+        {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(available)
+    }
+
+    fn open_bound_parent(path: &Path, expected: FileIdentity) -> std::io::Result<File> {
+        validate_path(path).map_err(io_path_error)?;
+        if !matches!(path.components().next(), Some(Component::Prefix(prefix))
+            if matches!(prefix.kind(), Prefix::Verbatim(name) if volume_guid(name)))
+        {
+            return Err(io_path_error(Error::UnsafePath));
+        }
+        let mut name: Vec<u16> = path.as_os_str().encode_wide().collect();
+        if !name.starts_with(&[92, 92, 63, 92]) {
+            return Err(io_path_error(Error::UnsafePath));
+        }
+        // Only the checked Volume GUID namespace is converted to its NT form.
+        name[1] = 63;
+        let file = nt_file(None, &mut name, true, false, |_| {})?;
+        let fingerprint = fingerprint_handle(&file).map_err(io_path_error)?;
+        if !fingerprint.directory || fingerprint.identity != expected {
+            return Err(io_path_error(Error::Changed));
+        }
+        Ok(file)
+    }
+
+    fn create_directory_at(parent: &File, leaf: &OsStr) -> std::io::Result<File> {
+        create_directory_at_observed(parent, leaf, |_| {})
+    }
+
+    fn create_temp_at(parent: &File, leaf: &OsStr) -> std::io::Result<File> {
+        create_temp_at_observed(parent, leaf, |_| {})
+    }
+
+    fn rename_new_at(file: &File, parent: &File, leaf: &OsStr) -> std::io::Result<()> {
+        rename_new_at_observed(file, parent, leaf, |_| {})
+    }
+
+    fn fingerprint_handle(handle: &File) -> Result<Fingerprint, ExternalDestinationError> {
+        let mut information: HandleInformation = unsafe { std::mem::zeroed() };
+        let mut identity = FileIdentity {
+            volume_serial: 0,
+            file_id: [0; 16],
+        };
+        // SAFETY: the live File owns the handle; both repr(C) output buffers have
+        // the Windows ABI layout/size asserted below. FileIdInfo is class 18.
+        unsafe {
+            if GetFileType(handle.as_raw_handle()) != 1 {
+                return Err(Error::UnsafePath);
+            }
+            if GetFileInformationByHandle(handle.as_raw_handle(), &mut information) == 0
+                || GetFileInformationByHandleEx(
+                    handle.as_raw_handle(),
+                    18,
+                    (&mut identity as *mut FileIdentity).cast(),
+                    std::mem::size_of::<FileIdentity>() as u32,
+                ) == 0
+            {
+                return Err(Error::IdentityUnavailable);
+            }
+        }
+        if information.attributes & 0x400 != 0 {
+            return Err(Error::UnsafePath);
+        }
+        Ok(Fingerprint {
+            identity,
+            directory: information.attributes & 0x10 != 0,
+            links: information.links,
+        })
+    }
+
+    fn create_directory_at_observed<F>(
+        parent: &File,
+        leaf: &OsStr,
+        observed: F,
+    ) -> std::io::Result<File>
+    where
+        F: FnOnce(i32),
+    {
+        let mut name = native_leaf(leaf)?;
+        nt_file(Some(parent), &mut name, true, true, observed)
+    }
+
+    fn create_temp_at_observed<F>(parent: &File, leaf: &OsStr, observed: F) -> std::io::Result<File>
+    where
+        F: FnOnce(i32),
+    {
+        let mut name = native_leaf(leaf)?;
+        nt_file(Some(parent), &mut name, false, true, observed)
+    }
+
+    fn rename_new_at_observed<F>(
+        file: &File,
+        parent: &File,
+        leaf: &OsStr,
+        observed: F,
+    ) -> std::io::Result<()>
+    where
+        F: FnOnce(i32),
+    {
+        let name = native_leaf(leaf)?;
+        let name_bytes = name
+            .len()
+            .checked_mul(2)
+            .ok_or_else(|| io_path_error(Error::UnsafePath))?;
+        let offset = std::mem::offset_of!(FileRenameInformation, file_name);
+        let bytes = std::mem::size_of::<FileRenameInformation>()
+            .checked_add(name_bytes)
+            .ok_or_else(|| io_path_error(Error::UnsafePath))?;
+        let ffi_bytes = u32::try_from(bytes).map_err(|_| io_path_error(Error::UnsafePath))?;
+        let word = std::mem::size_of::<usize>();
+        let words = bytes
+            .checked_add(word - 1)
+            .ok_or_else(|| io_path_error(Error::UnsafePath))?
+            / word;
+        // A usize allocation has the header's pointer alignment. Zero all storage,
+        // including header padding and the tail beyond the counted WCHAR name.
+        let mut storage = vec![0usize; words];
+        let header = storage.as_mut_ptr().cast::<FileRenameInformation>();
+        let mut status = IoStatusBlock {
+            status: IoStatus { status: 0x103 }, // STATUS_PENDING until completion is reported.
+            information: 0,
+        };
+        // SAFETY: allocation is aligned for this repr(C) header and at least
+        // sizeof(header) + name_bytes long. Both handles, the counted name, and
+        // IO_STATUS_BLOCK remain live for this synchronous native call.
+        let raw = unsafe {
+            (*header).flags = 0; // ReplaceIfExists=false; no extended rename flags.
+            (*header).root_directory = parent.as_raw_handle();
+            (*header).file_name_length =
+                u32::try_from(name_bytes).map_err(|_| io_path_error(Error::UnsafePath))?;
+            std::ptr::copy_nonoverlapping(
+                name.as_ptr(),
+                storage.as_mut_ptr().cast::<u8>().add(offset).cast::<u16>(),
+                name.len(),
+            );
+            NtSetInformationFile(
+                file.as_raw_handle(),
+                &mut status,
+                storage.as_mut_ptr().cast(),
+                ffi_bytes,
+                10, // FileRenameInformation
+            )
+        };
+        // SAFETY: the i32 union arm was initialized above and this synchronous
+        // operation reports completion through IO_STATUS_BLOCK.Status.
+        let completion = unsafe { status.status.status };
+        // Capture both native results before notification. STATUS_PENDING and
+        // any other non-success value are errors, not asynchronous success.
+        let result = if raw == 0 && completion == 0 {
+            Ok(())
+        } else {
+            Err(std::io::Error::other(format!(
+                "NtSetInformationFile NTSTATUS=0x{:08X}; IO_STATUS_BLOCK.Status=0x{:08X}; synchronous completion required",
+                raw as u32, completion as u32,
+            )))
+        };
+        observed(raw);
+        result
+    }
+
+    fn io_path_error(error: Error) -> std::io::Error {
+        std::io::Error::other(error.message())
+    }
+
+    fn native_leaf(leaf: &OsStr) -> std::io::Result<Vec<u16>> {
+        validate_bundle_leaf(leaf).map_err(io_path_error)?;
+        let name: Vec<u16> = leaf.encode_wide().collect();
+        native_name_bytes(&name)?;
+        Ok(name)
+    }
+
+    fn native_name_bytes(name: &[u16]) -> std::io::Result<u16> {
+        if name.is_empty() || name.contains(&0) {
+            return Err(io_path_error(Error::UnsafePath));
+        }
+        name.len()
+            .checked_mul(2)
+            .and_then(|bytes| u16::try_from(bytes).ok())
+            .ok_or_else(|| io_path_error(Error::UnsafePath))
+    }
+
+    fn nt_file(
+        parent: Option<&File>,
+        name: &mut [u16],
+        directory: bool,
+        create: bool,
+        observed: impl FnOnce(i32),
+    ) -> std::io::Result<File> {
+        let length = native_name_bytes(name)?;
+        let mut unicode = UnicodeString {
+            length,
+            maximum_length: length,
+            buffer: name.as_mut_ptr(),
+        };
+        let mut attributes = ObjectAttributes {
+            length: std::mem::size_of::<ObjectAttributes>() as u32,
+            root_directory: parent.map_or(std::ptr::null_mut(), |file| file.as_raw_handle()),
+            object_name: &mut unicode,
+            attributes: 0x40, // OBJ_CASE_INSENSITIVE
+            security_descriptor: std::ptr::null_mut(),
+            security_quality_of_service: std::ptr::null_mut(),
+        };
+        let mut status = IoStatusBlock {
+            status: IoStatus {
+                pointer: std::ptr::null_mut(),
+            },
+            information: 0,
+        };
+        let mut handle = std::ptr::null_mut();
+        let access = if directory {
+            0x80 | 0x20 | 0x0010_0000
+        } else {
+            0x4000_0000 | 0x0001_0000 | 0x80 | 0x0010_0000
+        };
+        // SAFETY: native repr(C) inputs/outputs and the counted UTF-16 slice live
+        // throughout this synchronous call. No allocation/EA/security pointer is used.
+        let raw = unsafe {
+            NtCreateFile(
+                &mut handle,
+                access,
+                &mut attributes,
+                &mut status,
+                std::ptr::null(),
+                0,
+                7,
+                if create { 2 } else { 1 },
+                if directory { 0x1 | 0x20 } else { 0x40 | 0x20 },
+                std::ptr::null(),
+                0,
+            )
+        };
+        // Establish the sole RAII owner before notification (including a panic).
+        let file = if raw >= 0 && !handle.is_null() && handle as isize != -1 {
+            // SAFETY: NtCreateFile returned this new successful owned handle once.
+            Some(unsafe { File::from_raw_handle(handle) })
+        } else {
+            None
+        };
+        observed(raw);
+        if raw < 0 {
+            return Err(std::io::Error::other(format!(
+                "NtCreateFile NTSTATUS=0x{:08X}",
+                raw as u32
+            )));
+        }
+        let file = file.ok_or_else(|| io_path_error(Error::IdentityUnavailable))?;
+        if status.information != if create { 2 } else { 1 } {
+            return Err(io_path_error(Error::IdentityUnavailable));
+        }
+        let fingerprint = fingerprint_handle(&file).map_err(io_path_error)?;
+        if fingerprint.directory != directory || (!directory && fingerprint.links != 1) {
+            return Err(io_path_error(Error::UnsafePath));
+        }
+        Ok(file)
+    }
 
     #[repr(C)]
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2624,6 +3115,12 @@ mod external_destination_windows {
 
     #[link(name = "kernel32")]
     extern "system" {
+        fn GetDiskFreeSpaceExW(
+            path: *const u16,
+            available: *mut u64,
+            total: *mut u64,
+            free: *mut u64,
+        ) -> i32;
         fn GetFileInformationByHandleEx(
             handle: *mut c_void,
             class: i32,
@@ -2647,6 +3144,30 @@ mod external_destination_windows {
             second: *const u16,
             second_length: i32,
             ignore_case: i32,
+        ) -> i32;
+    }
+
+    #[link(name = "ntdll")]
+    extern "system" {
+        fn NtSetInformationFile(
+            file: *mut c_void,
+            status: *mut IoStatusBlock,
+            information: *mut c_void,
+            length: u32,
+            class: i32,
+        ) -> i32;
+        fn NtCreateFile(
+            handle: *mut *mut c_void,
+            desired_access: u32,
+            attributes: *mut ObjectAttributes,
+            status: *mut IoStatusBlock,
+            allocation: *const i64,
+            file_attributes: u32,
+            share_access: u32,
+            disposition: u32,
+            options: u32,
+            ea: *const c_void,
+            ea_length: u32,
         ) -> i32;
     }
 
@@ -2680,6 +3201,350 @@ mod external_destination_windows {
         observations: Vec<Observation>,
     }
 
+    struct BoundEntry {
+        path: PathBuf,
+        fingerprint: Fingerprint,
+        handle: File,
+    }
+
+    impl BoundEntry {
+        fn created(path: PathBuf, handle: File, directory: bool) -> Result<Self, Error> {
+            let fingerprint = fingerprint_handle(&handle)?;
+            if fingerprint.directory != directory || (!directory && fingerprint.links != 1) {
+                return Err(Error::Changed);
+            }
+            let entry = Self {
+                path,
+                fingerprint,
+                handle,
+            };
+            entry.check_at(&entry.path)?;
+            Ok(entry)
+        }
+
+        fn check_at(&self, path: &Path) -> Result<(), Error> {
+            if fingerprint_handle(&self.handle)? != self.fingerprint
+                || observe(path)?.fingerprint != Some(self.fingerprint)
+            {
+                return Err(Error::Changed);
+            }
+            Ok(())
+        }
+    }
+
+    pub(super) struct CreatedState {
+        original: CheckedState,
+        // This is the NtCreateFile parent used to create the root, not a re-open
+        // of the subsequently observed path. Keep it until the output is dropped.
+        _parent: File,
+        directories: Vec<BoundEntry>,
+        invalid: Cell<bool>,
+    }
+
+    fn absent(path: &Path) -> Result<(), Error> {
+        if observe(path)?.fingerprint.is_some() {
+            return Err(Error::AlreadyExists);
+        }
+        Ok(())
+    }
+
+    // Only the intended leaf's original/resolved absences may transition.
+    // Every other observation, including absent protected roots, stays intact.
+    fn adopt_created_root(state: &mut CheckedState, entry: &BoundEntry) -> Result<(), Error> {
+        let leaf = entry.path.file_name().ok_or(Error::UnsafePath)?;
+        let mut indices = Vec::new();
+        for (index, prior) in state.observations.iter().enumerate() {
+            if prior.fingerprint.is_some() {
+                continue;
+            }
+            let (Some(parent), Some(name)) = (prior.path.parent(), prior.path.file_name()) else {
+                continue;
+            };
+            if same_planned_name(leaf, name)?
+                && state.observations.iter().any(|value| {
+                    value.path == parent
+                        && value
+                            .fingerprint
+                            .is_some_and(|fp| fp.directory && fp.identity == state.parent_identity)
+                })
+            {
+                entry.check_at(&prior.path)?;
+                indices.push(index);
+            }
+        }
+        if indices.is_empty() {
+            return Err(Error::IdentityUnavailable);
+        }
+        for index in indices {
+            let prior = &mut state.observations[index];
+            prior.fingerprint = Some(entry.fingerprint);
+            // Duplicate the creation handle, never adopt a path's replacement.
+            prior.handle = Some(entry.handle.try_clone().map_err(|_| Error::Io)?);
+        }
+        recheck(state)
+    }
+
+    pub(super) fn create_output<'g, F>(
+        mut plan: NewExternalDirectory<'g>,
+        observer: &mut F,
+    ) -> Result<CreatedExternalDirectory<'g>, String>
+    where
+        F: FnMut(ExternalIoPoint, &Path) -> std::io::Result<()>,
+    {
+        let path = plan.checked.destination.clone();
+        let parent_path = path.parent().ok_or_else(|| Error::UnsafePath.message())?;
+        plan.recheck()?;
+        let parent = open_bound_parent(parent_path, plan.checked.state.parent_identity);
+        plan.recheck()?;
+        let parent = parent.map_err(|error| error.to_string())?;
+        let before = observer(ExternalIoPoint::BeforeDirectoryCreate, &path);
+        plan.recheck()?;
+        before.map_err(|error| error.to_string())?;
+        let result = create_directory_at(
+            &parent,
+            path.file_name()
+                .ok_or_else(|| Error::UnsafePath.message())?,
+        );
+        let after = observer(ExternalIoPoint::AfterDirectoryCreate, &path);
+        // Always check the actual operation outcome after the callback, even
+        // when the callback or syscall failed. No failure triggers cleanup.
+        let entry = match result {
+            Ok(handle) => {
+                let entry = BoundEntry::created(path, handle, true).map_err(Error::message)?;
+                adopt_created_root(&mut plan.checked.state, &entry).map_err(Error::message)?;
+                entry
+            }
+            Err(error) => {
+                plan.recheck()?;
+                return Err(error.to_string());
+            }
+        };
+        let output = CreatedExternalDirectory {
+            _guard: plan.checked._guard,
+            state: CreatedState {
+                original: plan.checked.state,
+                _parent: parent,
+                directories: vec![entry],
+                invalid: Cell::new(false),
+            },
+        };
+        output.recheck()?;
+        after.map_err(|error| error.to_string())?;
+        Ok(output)
+    }
+
+    impl CreatedState {
+        pub(super) fn path(&self) -> &Path {
+            &self.directories[0].path
+        }
+
+        fn enforce(&self, result: Result<(), Error>) -> Result<(), String> {
+            result.map_err(|error| {
+                self.invalid.set(true);
+                error.message()
+            })
+        }
+
+        pub(super) fn recheck(&self) -> Result<(), String> {
+            if self.invalid.get() {
+                return Err(Error::Changed.message());
+            }
+            self.enforce((|| {
+                recheck(&self.original)?;
+                for entry in &self.directories {
+                    entry.check_at(&entry.path)?;
+                }
+                Ok(())
+            })())
+        }
+
+        fn resolve(&self, relative: &Path) -> Result<(PathBuf, &BoundEntry), String> {
+            // Inspect raw components too: Path::components otherwise erases
+            // interior '.' components before the strict leaf validator sees them.
+            let units: Vec<u16> = relative.as_os_str().encode_wide().collect();
+            for name in units.split(|unit| *unit == 92 || *unit == 47) {
+                validate_bundle_leaf(&OsString::from_wide(name)).map_err(Error::message)?;
+            }
+            for part in relative.components() {
+                if !matches!(part, Component::Normal(_)) {
+                    return Err(Error::UnsafePath.message());
+                }
+            }
+            let path = self.path().join(relative);
+            let parent = path.parent().ok_or_else(|| Error::UnsafePath.message())?;
+            let bound = self
+                .directories
+                .iter()
+                .find(|entry| entry.path == parent)
+                .ok_or_else(|| Error::UnsafePath.message())?;
+            Ok((path, bound))
+        }
+
+        pub(super) fn create_child<F>(
+            &mut self,
+            relative: &Path,
+            observer: &mut F,
+        ) -> Result<(), String>
+        where
+            F: FnMut(ExternalIoPoint, &Path) -> std::io::Result<()>,
+        {
+            self.recheck()?;
+            let (path, parent) = self.resolve(relative)?;
+            absent(&path).map_err(Error::message)?;
+            let before = observer(ExternalIoPoint::BeforeDirectoryCreate, &path);
+            self.recheck()?;
+            self.enforce(absent(&path))?;
+            before.map_err(|error| error.to_string())?;
+            let result = create_directory_at(
+                &parent.handle,
+                path.file_name()
+                    .ok_or_else(|| Error::UnsafePath.message())?,
+            );
+            let after = observer(ExternalIoPoint::AfterDirectoryCreate, &path);
+            self.recheck()?;
+            match result {
+                Ok(handle) => {
+                    let entry = BoundEntry::created(path, handle, true).map_err(|error| {
+                        self.invalid.set(true);
+                        error.message()
+                    })?;
+                    self.directories.push(entry);
+                    self.recheck()?;
+                }
+                Err(error) => {
+                    self.enforce(absent(&path))?;
+                    return Err(error.to_string());
+                }
+            }
+            after.map_err(|error| error.to_string())
+        }
+
+        fn check_file(
+            &self,
+            entry: &BoundEntry,
+            destination: &Path,
+            published: bool,
+        ) -> Result<(), String> {
+            self.recheck()?;
+            self.enforce((|| {
+                if published {
+                    entry.check_at(destination)?;
+                    absent(&entry.path)?;
+                } else {
+                    entry.check_at(&entry.path)?;
+                    absent(destination)?;
+                }
+                Ok(())
+            })())
+        }
+
+        fn file_step<F>(
+            &self,
+            entry: &BoundEntry,
+            destination: &Path,
+            points: (ExternalIoPoint, ExternalIoPoint),
+            publish: bool,
+            observer: &mut F,
+            action: impl FnOnce() -> std::io::Result<()>,
+        ) -> Result<(), String>
+        where
+            F: FnMut(ExternalIoPoint, &Path) -> std::io::Result<()>,
+        {
+            let path = if publish { destination } else { &entry.path };
+            let before = observer(points.0, path);
+            self.check_file(entry, destination, false)?;
+            before.map_err(|error| error.to_string())?;
+            let result = action();
+            let after = observer(points.1, path);
+            self.check_file(entry, destination, publish && result.is_ok())?;
+            result.map_err(|error| error.to_string())?;
+            after.map_err(|error| error.to_string())
+        }
+
+        pub(super) fn write_file<F>(
+            &self,
+            relative: &Path,
+            bytes: &[u8],
+            observer: &mut F,
+        ) -> Result<(), String>
+        where
+            F: FnMut(ExternalIoPoint, &Path) -> std::io::Result<()>,
+        {
+            self.recheck()?;
+            let (destination, parent) = self.resolve(relative)?;
+            absent(&destination).map_err(Error::message)?;
+            let temp = atomic_temp_path(&destination);
+            let temp_leaf = temp
+                .file_name()
+                .ok_or_else(|| Error::UnsafePath.message())?;
+            validate_bundle_leaf(temp_leaf).map_err(Error::message)?;
+            if same_planned_name(
+                temp_leaf,
+                destination
+                    .file_name()
+                    .ok_or_else(|| Error::UnsafePath.message())?,
+            )
+            .map_err(Error::message)?
+            {
+                return Err(Error::UnsafePath.message());
+            }
+            absent(&temp).map_err(Error::message)?;
+            let before = observer(ExternalIoPoint::BeforeTempCreate, &temp);
+            self.recheck()?;
+            self.enforce(absent(&destination))?;
+            self.enforce(absent(&temp))?;
+            before.map_err(|error| error.to_string())?;
+            let result = create_temp_at(&parent.handle, temp_leaf);
+            let after = observer(ExternalIoPoint::AfterTempCreate, &temp);
+            self.recheck()?;
+            self.enforce(absent(&destination))?;
+            let entry = match result {
+                Ok(handle) => BoundEntry::created(temp, handle, false).map_err(|error| {
+                    self.invalid.set(true);
+                    error.message()
+                })?,
+                Err(error) => {
+                    self.enforce(absent(&temp))?;
+                    return Err(error.to_string());
+                }
+            };
+            self.check_file(&entry, &destination, false)?;
+            after.map_err(|error| error.to_string())?;
+            self.file_step(
+                &entry,
+                &destination,
+                (ExternalIoPoint::BeforeWrite, ExternalIoPoint::AfterWrite),
+                false,
+                observer,
+                || (&entry.handle).write_all(bytes),
+            )?;
+            self.file_step(
+                &entry,
+                &destination,
+                (ExternalIoPoint::BeforeSync, ExternalIoPoint::AfterSync),
+                false,
+                observer,
+                || entry.handle.sync_all(),
+            )?;
+            self.file_step(
+                &entry,
+                &destination,
+                (ExternalIoPoint::BeforeRename, ExternalIoPoint::AfterRename),
+                true,
+                observer,
+                || {
+                    rename_new_at(
+                        &entry.handle,
+                        &parent.handle,
+                        destination
+                            .file_name()
+                            .ok_or_else(|| io_path_error(Error::UnsafePath))?,
+                    )
+                },
+            )
+        }
+    }
+
     fn observe(path: &Path) -> Result<Observation, Error> {
         let metadata = match fs::symlink_metadata(path) {
             Ok(value) => value,
@@ -2704,38 +3569,10 @@ mod external_destination_windows {
             .custom_flags(0x0020_0000 | 0x0200_0000) // OPEN_REPARSE_POINT | BACKUP_SEMANTICS
             .open(path)
             .map_err(|_| Error::Io)?;
-        let mut information: HandleInformation = unsafe { std::mem::zeroed() };
-        let mut identity = FileIdentity {
-            volume_serial: 0,
-            file_id: [0; 16],
-        };
-        // SAFETY: the live File owns the handle; both repr(C) output buffers have
-        // the Windows ABI layout/size asserted above. FileIdInfo is class 18.
-        unsafe {
-            if GetFileType(handle.as_raw_handle()) != 1 {
-                return Err(Error::UnsafePath);
-            }
-            if GetFileInformationByHandle(handle.as_raw_handle(), &mut information) == 0
-                || GetFileInformationByHandleEx(
-                    handle.as_raw_handle(),
-                    18,
-                    (&mut identity as *mut FileIdentity).cast(),
-                    std::mem::size_of::<FileIdentity>() as u32,
-                ) == 0
-            {
-                return Err(Error::IdentityUnavailable);
-            }
-        }
-        if information.attributes & 0x400 != 0 {
-            return Err(Error::UnsafePath);
-        }
+        let fingerprint = fingerprint_handle(&handle)?;
         Ok(Observation {
             path: path.to_owned(),
-            fingerprint: Some(Fingerprint {
-                identity,
-                directory: information.attributes & 0x10 != 0,
-                links: information.links,
-            }),
+            fingerprint: Some(fingerprint),
             handle: Some(handle),
         })
     }
@@ -3244,6 +4081,505 @@ mod external_destination_windows {
         }
         checked.recheck()?;
         Ok(checked)
+    }
+
+    // Independent native-I/O and ABI regression tests for I3-E-D / AH-AC16.
+    // Access to adapter internals is confined to this test module.
+    #[cfg(all(test, windows))]
+    mod i3_ed_adapter_tests {
+        use super::*;
+        use crate::store::i2_gate_tests::Temp;
+        use crate::store::i3_ed_tests::{identity, isolated, ledger, PAYLOAD};
+        use std::{
+            io,
+            mem::{align_of, offset_of, size_of, size_of_val},
+        };
+
+        fn parent_handle(path: &Path) -> File {
+            let observed = observe(path).expect("FIXTURE_FAILURE: observe ordinary parent");
+            let expected = observed.fingerprint.unwrap().identity;
+            let resolved = final_path(observed.handle.as_ref().unwrap()).unwrap();
+            let parent = open_bound_parent(&resolved, expected)
+                .expect("E-D behavior prerequisite: NtCreateFile FILE_OPEN parent; later syscall checks not yet reached");
+            let fingerprint = fingerprint_handle(&parent).unwrap();
+            assert!(fingerprint.directory);
+            assert_eq!(fingerprint.identity, expected);
+            let independent = identity(path);
+            assert_eq!(
+                (
+                    fingerprint.identity.volume_serial,
+                    fingerprint.identity.file_id
+                ),
+                (independent.volume, independent.id)
+            );
+            assert_eq!(identity(path), identity(&resolved));
+            parent
+        }
+
+        fn collision(temp: &mut Temp, parent: &Path, kind: &str) -> PathBuf {
+            let leaf = parent.join("occupied");
+            match kind {
+                "file" => fs::write(&leaf, b"existing file bytes").unwrap(),
+                "directory" => {
+                    fs::create_dir(&leaf).unwrap();
+                    fs::write(leaf.join("sentinel"), b"existing directory child bytes").unwrap();
+                }
+                "hardlink" => {
+                    let original = temp.root.join("hardlink-origin");
+                    fs::write(&original, b"shared existing bytes").unwrap();
+                    fs::hard_link(&original, &leaf).expect("FIXTURE_FAILURE: local hardlink");
+                    assert_eq!(identity(&original), identity(&leaf));
+                }
+                "junction" => {
+                    let target = temp.root.join("junction-target");
+                    fs::create_dir(&target).unwrap();
+                    fs::write(target.join("sentinel"), b"junction target bytes").unwrap();
+                    temp.junction(&leaf, &target);
+                    assert_ne!(identity(&leaf), identity(&target));
+                }
+                _ => unreachable!(),
+            }
+            leaf
+        }
+
+        #[test]
+        fn eda01_windows_sdk_native_layout_sizes_alignments_offsets_and_widths() {
+            // Oracle: Windows SDK 10.0.26100.0 um/winternl.h and um/WinBase.h.
+            // Values below are fixed independently, not computed from production offsets.
+            let p = size_of::<usize>();
+            assert!(p == 4 || p == 8);
+            // SAFETY for the four zeroed layouts below: their SDK fields are integer,
+            // raw pointer, union or WCHAR storage; nulls are never dereferenced.
+            let unicode: UnicodeString = unsafe { std::mem::zeroed() };
+            assert_eq!(size_of_val(&unicode.length), 2);
+            assert_eq!(size_of_val(&unicode.maximum_length), 2);
+            assert_eq!(size_of_val(&unicode.buffer), p);
+            assert_eq!(align_of::<UnicodeString>(), p);
+            assert_eq!(offset_of!(UnicodeString, length), 0);
+            assert_eq!(offset_of!(UnicodeString, maximum_length), 2);
+            assert_eq!(
+                offset_of!(UnicodeString, buffer),
+                if p == 8 { 8 } else { 4 }
+            );
+            assert_eq!(size_of::<UnicodeString>(), if p == 8 { 16 } else { 8 });
+
+            let attributes: ObjectAttributes = unsafe { std::mem::zeroed() };
+            assert_eq!(size_of_val(&attributes.length), 4);
+            assert_eq!(size_of_val(&attributes.attributes), 4);
+            assert_eq!(size_of_val(&attributes.root_directory), p);
+            assert_eq!(size_of_val(&attributes.object_name), p);
+            assert_eq!(size_of_val(&attributes.security_descriptor), p);
+            assert_eq!(size_of_val(&attributes.security_quality_of_service), p);
+            assert_eq!(align_of::<ObjectAttributes>(), p);
+            assert_eq!(size_of::<ObjectAttributes>(), if p == 8 { 48 } else { 24 });
+            let offsets = [
+                offset_of!(ObjectAttributes, length),
+                offset_of!(ObjectAttributes, root_directory),
+                offset_of!(ObjectAttributes, object_name),
+                offset_of!(ObjectAttributes, attributes),
+                offset_of!(ObjectAttributes, security_descriptor),
+                offset_of!(ObjectAttributes, security_quality_of_service),
+            ];
+            assert_eq!(
+                offsets,
+                if p == 8 {
+                    [0, 8, 16, 24, 32, 40]
+                } else {
+                    [0, 4, 8, 12, 16, 20]
+                }
+            );
+
+            let status: IoStatusBlock = unsafe { std::mem::zeroed() };
+            assert_eq!(
+                size_of_val(&status.status),
+                p,
+                "status/pointer union, not NTSTATUS alone"
+            );
+            assert_eq!(size_of_val(&status.information), p);
+            assert_eq!(align_of::<IoStatusBlock>(), p);
+            assert_eq!(size_of::<IoStatusBlock>(), if p == 8 { 16 } else { 8 });
+            assert_eq!(offset_of!(IoStatusBlock, status), 0);
+            assert_eq!(
+                offset_of!(IoStatusBlock, information),
+                if p == 8 { 8 } else { 4 }
+            );
+
+            let rename: FileRenameInformation = unsafe { std::mem::zeroed() };
+            assert_eq!(
+                size_of_val(&rename.flags),
+                4,
+                "native BOOLEAN/ULONG union storage"
+            );
+            assert_eq!(rename.flags, 0);
+            assert_eq!(size_of_val(&rename.root_directory), p);
+            assert_eq!(size_of_val(&rename.file_name_length), 4);
+            assert_eq!(size_of_val(&rename.file_name), 2);
+            assert_eq!(align_of::<FileRenameInformation>(), p);
+            assert_eq!(
+                size_of::<FileRenameInformation>(),
+                if p == 8 { 24 } else { 16 }
+            );
+            assert_eq!(offset_of!(FileRenameInformation, flags), 0);
+            assert_eq!(
+                offset_of!(FileRenameInformation, root_directory),
+                if p == 8 { 8 } else { 4 }
+            );
+            assert_eq!(
+                offset_of!(FileRenameInformation, file_name_length),
+                if p == 8 { 16 } else { 8 }
+            );
+            assert_eq!(
+                offset_of!(FileRenameInformation, file_name),
+                if p == 8 { 20 } else { 12 }
+            );
+        }
+
+        #[test]
+        fn eda02_real_directory_and_temp_creation_reach_nt_once_and_return_same_object() {
+            isolated("store::external_destination_windows::i3_ed_adapter_tests::eda02_real_directory_and_temp_creation_reach_nt_once_and_return_same_object", || {
+                for directory in [true, false] {
+                    let temp = Temp::new();
+                    let parent = parent_handle(&temp.root);
+                    let mut raw = Vec::new();
+                    let name = OsStr::new("新規-🦀.entry");
+                    let file = if directory {
+                        create_directory_at_observed(&parent, name, |status| raw.push(status))
+                    } else { create_temp_at_observed(&parent, name, |status| raw.push(status)) }.unwrap();
+                    assert_eq!(raw.len(), 1, "must reach real NtCreateFile exactly once");
+                    assert!(raw[0] >= 0, "NT success, got {}", raw[0]);
+                    let created = temp.root.join(name);
+                    let handle_fp = fingerprint_handle(&file).unwrap();
+                    let path_fp = observe(&created).unwrap().fingerprint.unwrap();
+                    assert!(handle_fp == path_fp);
+                    let independent = identity(&created);
+                    assert_eq!((handle_fp.identity.volume_serial, handle_fp.identity.file_id),
+                        (independent.volume, independent.id));
+                    assert_eq!(handle_fp.directory, directory);
+                    if !directory {
+                        let mut writer = &file; writer.write_all(PAYLOAD).unwrap(); file.sync_all().unwrap();
+                        assert_eq!(fs::read(&created).unwrap(), PAYLOAD);
+                        assert_eq!(handle_fp.links, 1);
+                    }
+                    let before_drop = ledger(&temp.root);
+                    drop(file); drop(parent);
+                    assert_eq!(ledger(&temp.root), before_drop, "no DELETE_ON_CLOSE");
+                    eprintln!("I3_ED_REAL_CREATE:directory={directory};raw={raw:?};same-object=true");
+                }
+            });
+        }
+
+        #[test]
+        fn eda03_real_file_create_collisions_preserve_file_directory_hardlink_and_reparse() {
+            isolated("store::external_destination_windows::i3_ed_adapter_tests::eda03_real_file_create_collisions_preserve_file_directory_hardlink_and_reparse", || {
+                for directory in [true, false] {
+                    for kind in ["file", "directory", "hardlink", "junction"] {
+                        let mut temp = Temp::new(); let parent_path = temp.root.join("parent");
+                        fs::create_dir(&parent_path).unwrap();
+                        collision(&mut temp, &parent_path, kind);
+                        let parent = parent_handle(&parent_path); let before = ledger(&temp.root);
+                        let mut raw = Vec::new();
+                        let result = if directory {
+                            create_directory_at_observed(&parent, OsStr::new("occupied"), |s| raw.push(s))
+                        } else { create_temp_at_observed(&parent, OsStr::new("occupied"), |s| raw.push(s)) };
+                        assert_eq!(raw.len(), 1, "upper precheck is not OS collision evidence");
+                        assert!(raw[0] < 0, "existing {kind} requires failure NTSTATUS: {raw:?}");
+                        assert!(result.is_err());
+                        assert_eq!(ledger(&temp.root), before, "directory={directory};{kind}");
+                        eprintln!("I3_ED_REAL_CREATE_COLLISION:directory={directory};kind={kind};raw={raw:?}");
+                    }
+                }
+            });
+        }
+
+        #[test]
+        fn eda04_real_relative_rename_reaches_os_once_preserves_identity_and_unicode_name() {
+            isolated("store::external_destination_windows::i3_ed_adapter_tests::eda04_real_relative_rename_reaches_os_once_preserves_identity_and_unicode_name", || {
+                let temp = Temp::new(); let parent = parent_handle(&temp.root);
+                let mut file = create_temp_at(&parent, OsStr::new("source.tmp")).unwrap();
+                file.write_all(PAYLOAD).unwrap(); file.sync_all().unwrap();
+                let before = identity(&temp.root.join("source.tmp"));
+                let mut raw = Vec::new(); let name = OsStr::new("新規-🦀.bin");
+                let result = rename_new_at_observed(&file, &parent, name, |value| raw.push(value));
+                eprintln!("I3_ED_R2_RENAME_NORMAL:raw={raw:?};result={result:?}");
+                assert_eq!(raw.len(), 1);
+                assert_eq!(raw[0], 0, "native STATUS_SUCCESS is exactly zero");
+                result.expect("E-D normal native rename must succeed; API errors are not collisions");
+                assert_eq!(identity(&temp.root.join(name)), before);
+                assert_eq!(fs::read(temp.root.join(name)).unwrap(), PAYLOAD);
+                assert_eq!(fs::symlink_metadata(temp.root.join("source.tmp")).unwrap_err().kind(), io::ErrorKind::NotFound);
+                assert_eq!(fs::read_dir(&temp.root).unwrap().count(), 1);
+                eprintln!("I3_ED_REAL_RENAME:raw={raw:?};source-name-absent=true;same-object=true");
+            });
+        }
+
+        #[test]
+        fn eda05_real_no_replace_collision_keeps_temp_name_identity_and_every_target_type() {
+            isolated("store::external_destination_windows::i3_ed_adapter_tests::eda05_real_no_replace_collision_keeps_temp_name_identity_and_every_target_type", || {
+                const COLLISION: i32 = 0xc000_0035u32 as i32;
+                let mut outcomes = Vec::new();
+                for kind in ["file", "directory", "hardlink", "junction"] {
+                    let mut temp = Temp::new(); let parent_path = temp.root.join("parent"); fs::create_dir(&parent_path).unwrap();
+                    let occupied = collision(&mut temp, &parent_path, kind);
+                    let parent = parent_handle(&parent_path);
+                    // Same parent/access/handle/buffer construction, absent destination first.
+                    let mut control = create_temp_at(&parent, OsStr::new("control.tmp")).unwrap();
+                    control.write_all(PAYLOAD).unwrap(); control.sync_all().unwrap();
+                    let control_id = identity(&parent_path.join("control.tmp"));
+                    let control_before = ledger(&temp.root);
+                    let mut control_raw = Vec::new();
+                    let control_result = rename_new_at_observed(&control, &parent, OsStr::new("fresh"), |value| control_raw.push(value));
+                    assert_eq!(control_raw.len(), 1, "normal control must reach syscall");
+                    let control_ok = control_raw == [0] && control_result.is_ok();
+                    if control_result.is_ok() {
+                        assert_eq!(identity(&parent_path.join("fresh")), control_id);
+                        assert_eq!(fs::read(parent_path.join("fresh")).unwrap(), PAYLOAD);
+                        assert_eq!(fs::symlink_metadata(parent_path.join("control.tmp")).unwrap_err().kind(), io::ErrorKind::NotFound);
+                    } else {
+                        assert_eq!(ledger(&temp.root), control_before, "failed normal operation must preserve its source");
+                    }
+                    let mut file = create_temp_at(&parent, OsStr::new("source.tmp")).unwrap();
+                    file.write_all(PAYLOAD).unwrap(); file.sync_all().unwrap();
+                    assert_ne!(identity(&parent_path.join("source.tmp")), identity(&occupied), "FIXTURE_FAILURE: source and occupied target must differ");
+                    let before = ledger(&temp.root);
+                    let mut raw = Vec::new();
+                    let result = rename_new_at_observed(&file, &parent, OsStr::new("occupied"), |value| {
+                        raw.push(value);
+                        // Native status must not be replaced by this thread-local Win32 error.
+                        assert!(File::open(temp.root.join("definitely-absent")).is_err());
+                    });
+                    assert_eq!(raw.len(), 1, "collision must reach syscall exactly once");
+                    assert_eq!(ledger(&temp.root), before);
+                    let collision_ok = raw == [COLLISION] && result.as_ref().is_err_and(|error|
+                        error.raw_os_error().is_none() && error.to_string().to_ascii_uppercase().contains("C0000035"));
+                    eprintln!("I3_ED_R2_RENAME_PAIR:kind={kind};control_raw={control_raw:?};control_result={control_result:?};collision_raw={raw:?};collision_result={result:?};ledger_unchanged=true;control_ok={control_ok};collision_ok={collision_ok}");
+                    outcomes.push((kind, control_ok, collision_ok));
+                }
+                assert_eq!(outcomes.len(), 4);
+                eprintln!("I3_ED_R2_RENAME_REACHED:normal=4;collision=4;expected_collision=0xC0000035");
+                assert!(outcomes.iter().all(|(_, _, collision)| *collision), "must reject API errors/BOOL=0 as collision evidence: {outcomes:?}");
+                assert!(outcomes.iter().all(|(_, normal, _)| *normal), "every collision requires matching successful normal control: {outcomes:?}");
+            });
+        }
+
+        #[test]
+        fn eda06_invalid_leaf_is_rejected_without_a_syscall_or_mutation() {
+            isolated("store::external_destination_windows::i3_ed_adapter_tests::eda06_invalid_leaf_is_rejected_without_a_syscall_or_mutation", || {
+                let temp = Temp::new(); let parent = parent_handle(&temp.root);
+                let mut file = create_temp_at(&parent, OsStr::new("source.tmp")).unwrap();
+                file.write_all(PAYLOAD).unwrap(); file.sync_all().unwrap();
+                let before = ledger(&temp.root);
+                let overlong = "a".repeat(32_768); // 65,536 UTF-16 bytes cannot fit UNICODE_STRING.Length.
+                for name in ["", ".", "..", "x/y", "x\\y", "x:stream", "NUL", "x.", "x ", "x\0y", overlong.as_str()] {
+                    let mut calls = 0;
+                    assert!(create_directory_at_observed(&parent, OsStr::new(name), |_| calls += 1).is_err());
+                    assert!(create_temp_at_observed(&parent, OsStr::new(name), |_| calls += 1).is_err());
+                    assert!(rename_new_at_observed(&file, &parent, OsStr::new(name), |_| calls += 1).is_err());
+                    assert_eq!(calls, 0, "invalid buffer/name never reaches FFI: {name:?}");
+                    assert_eq!(ledger(&temp.root), before);
+                }
+            });
+        }
+
+        #[test]
+        fn eda07_bound_parent_rejects_identity_mismatch_before_create() {
+            isolated("store::external_destination_windows::i3_ed_adapter_tests::eda07_bound_parent_rejects_identity_mismatch_before_create", || {
+                let temp = Temp::new(); let first = temp.root.join("first"); let second = temp.root.join("second");
+                fs::create_dir(&first).unwrap(); fs::create_dir(&second).unwrap();
+                let first_observed = observe(&first).unwrap(); let second_observed = observe(&second).unwrap();
+                let first_id = first_observed.fingerprint.unwrap().identity;
+                let second_path = final_path(second_observed.handle.as_ref().unwrap()).unwrap();
+                let before = ledger(&temp.root);
+                assert!(open_bound_parent(&second_path, first_id).is_err());
+                assert_eq!(ledger(&temp.root), before);
+            });
+        }
+
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        enum ObservationSlot {
+            Original(usize),
+            BoundDirectory(usize),
+        }
+
+        fn replace_observed_path(
+            state: &mut CreatedState,
+            slot: ObservationSlot,
+            replacement: PathBuf,
+        ) -> PathBuf {
+            match slot {
+                ObservationSlot::Original(index) => {
+                    std::mem::replace(&mut state.original.observations[index].path, replacement)
+                }
+                ObservationSlot::BoundDirectory(index) => {
+                    std::mem::replace(&mut state.directories[index].path, replacement)
+                }
+            }
+        }
+
+        fn slot_path(state: &CreatedState, slot: ObservationSlot) -> &Path {
+            match slot {
+                ObservationSlot::Original(index) => &state.original.observations[index].path,
+                ObservationSlot::BoundDirectory(index) => &state.directories[index].path,
+            }
+        }
+
+        fn fully_published_output<'g>(
+            temp: &Temp,
+            guard: &'g ExternalExportGuard,
+        ) -> (PathBuf, PathBuf, PathBuf, CreatedExternalDirectory<'g>) {
+            let (root, parent, dest) = crate::store::i3_ed_tests::paths(temp);
+            let mut output = plan_new_external_directory(&root, &dest, guard)
+                .unwrap()
+                .create()
+                .unwrap();
+            for child in ["assets", "audio-history", "audio-history/assets"] {
+                output.create_child(Path::new(child)).unwrap();
+            }
+            for relative in [
+                "deck.json",
+                "assets/a.bin",
+                "audio-history/history.json",
+                "audio-history/assets/blob",
+            ] {
+                write_new_external_file_under_guard(&output, Path::new(relative), PAYLOAD).unwrap();
+                assert_eq!(fs::read(dest.join(relative)).unwrap(), PAYLOAD);
+            }
+            output.recheck().unwrap();
+            (root, parent, dest, output)
+        }
+
+        fn all_target_slots(
+            output: &CreatedExternalDirectory<'_>,
+            source: &Path,
+            parent: &Path,
+            dest: &Path,
+        ) -> Vec<(ObservationSlot, &'static str)> {
+            let targets = [
+                ("source", identity(source)),
+                ("parent", identity(parent)),
+                ("output-root", identity(dest)),
+            ];
+            let mut slots = Vec::new();
+            for (index, observed) in output.state.original.observations.iter().enumerate() {
+                if let Some(fp) = observed.fingerprint {
+                    for (role, expected) in &targets {
+                        if (fp.identity.volume_serial, fp.identity.file_id)
+                            == (expected.volume, expected.id)
+                        {
+                            assert!(fp.directory);
+                            assert_eq!(identity(&observed.path), *expected);
+                            slots.push((ObservationSlot::Original(index), *role));
+                        }
+                    }
+                }
+            }
+            assert!(
+                slots.iter().any(|(_, role)| *role == "source"),
+                "protected source observation required"
+            );
+            for role in ["parent", "output-root"] {
+                assert!(
+                    slots.iter().filter(|(_, actual)| *actual == role).count() >= 2,
+                    "both original and resolved observations required: {role}"
+                );
+                let paths = slots
+                    .iter()
+                    .filter_map(|(slot, actual)| {
+                        if *actual != role {
+                            return None;
+                        }
+                        match slot {
+                            ObservationSlot::Original(index) => {
+                                Some(output.state.original.observations[*index].path.clone())
+                            }
+                            ObservationSlot::BoundDirectory(_) => unreachable!(),
+                        }
+                    })
+                    .collect::<std::collections::BTreeSet<_>>();
+                let input = if role == "parent" { parent } else { dest };
+                assert!(
+                    paths.contains(input),
+                    "original input path observation required: {role}"
+                );
+                assert!(
+                    paths.len() >= 2,
+                    "distinct original and resolved path slots required: {role}"
+                );
+            }
+            let children = ["", "assets", "audio-history", "audio-history/assets"];
+            assert_eq!(output.state.directories.len(), children.len());
+            for (index, relative) in children.into_iter().enumerate() {
+                let entry = &output.state.directories[index];
+                let path = if relative.is_empty() {
+                    dest.to_owned()
+                } else {
+                    dest.join(relative)
+                };
+                assert_eq!(identity(&entry.path), identity(&path));
+                slots.push((ObservationSlot::BoundDirectory(index), relative));
+            }
+            slots
+        }
+
+        #[test]
+        fn eda08_each_original_and_bound_slot_compares_real_identity_and_stays_revoked() {
+            isolated("store::external_destination_windows::i3_ed_adapter_tests::eda08_each_original_and_bound_slot_compares_real_identity_and_stays_revoked", || {
+                // Each slot has a fresh, fully published real state; a previous invalidation
+                // must never mask whether a later slot is actually compared.
+                let planned = {
+                    let seed = Temp::new(); let guard = acquire_external_export().unwrap();
+                    let (source, parent, dest, output) = fully_published_output(&seed, &guard);
+                    all_target_slots(&output, &source, &parent, &dest)
+                };
+                let original_count = planned.iter().filter(|(slot, _)| matches!(slot, ObservationSlot::Original(_))).count();
+                let bound_count = planned.len() - original_count;
+                assert_eq!(bound_count, 4);
+                eprintln!("I3_ED_R4_SLOT_PLAN:original={original_count};bound={bound_count};total={};slots={planned:?}", planned.len());
+                let mut completed = Vec::new();
+                for (slot, role) in &planned {
+                    let temp = Temp::new(); let guard = acquire_external_export().unwrap();
+                    let (source, parent, dest, mut output) = fully_published_output(&temp, &guard);
+                    assert_eq!(all_target_slots(&output, &source, &parent, &dest), planned);
+                    let prior_path = slot_path(&output.state, *slot).to_owned();
+                    let prior_identity = identity(&prior_path);
+                    let donor = temp.root.join("donor");
+                    crate::store::i3_ed_tests::copy_plain_directory(&prior_path, &donor);
+                    assert_ne!(identity(&donor), prior_identity, "FIXTURE_FAILURE: donor must be a different real directory");
+                    assert_eq!(crate::store::i3_ed_tests::plain_contents(&donor), crate::store::i3_ed_tests::plain_contents(&prior_path));
+                    output.recheck().unwrap();
+                    assert!(!output.state.invalid.get());
+                    let fingerprints = output.state.original.observations.iter().map(|v| v.fingerprint).collect::<Vec<_>>();
+                    let directory_fingerprints = output.state.directories.iter().map(|v| v.fingerprint).collect::<Vec<_>>();
+                    let original_handles = output.state.original.observations.iter().map(|v| v.handle.as_ref().map(AsRawHandle::as_raw_handle)).collect::<Vec<_>>();
+                    let directory_handles = output.state.directories.iter().map(|v| v.handle.as_raw_handle()).collect::<Vec<_>>();
+                    let parent_handle = output.state._parent.as_raw_handle();
+                    let before = ledger(&temp.root);
+                    eprintln!("I3_ED_R4_SLOT_START:slot={slot:?};role={role};original={prior_path:?};donor={donor:?};same_contents=true;different_identity=true;physical_rename=false");
+                    let saved_path = replace_observed_path(&mut output.state, *slot, donor.clone());
+                    assert_eq!(saved_path, prior_path);
+                    assert!(output.state.original.observations.iter().map(|v| v.fingerprint).collect::<Vec<_>>() == fingerprints);
+                    assert!(output.state.directories.iter().map(|v| v.fingerprint).collect::<Vec<_>>() == directory_fingerprints);
+                    assert_eq!(output.state.original.observations.iter().map(|v| v.handle.as_ref().map(AsRawHandle::as_raw_handle)).collect::<Vec<_>>(), original_handles);
+                    assert_eq!(output.state.directories.iter().map(|v| v.handle.as_raw_handle()).collect::<Vec<_>>(), directory_handles);
+                    assert_eq!(output.state._parent.as_raw_handle(), parent_handle);
+                    assert!(!output.state.invalid.get(), "test helper must not set invalid");
+                    assert!(output.recheck().is_err(), "real donor comparison must fail for {slot:?}");
+                    assert!(output.state.invalid.get(), "production recheck must invalidate for {slot:?}");
+                    assert!(output.state.original.observations.iter().map(|v| v.fingerprint).collect::<Vec<_>>() == fingerprints);
+                    assert!(output.state.directories.iter().map(|v| v.fingerprint).collect::<Vec<_>>() == directory_fingerprints);
+                    assert_eq!(ledger(&temp.root), before);
+                    assert_eq!(replace_observed_path(&mut output.state, *slot, saved_path), donor);
+                    assert_eq!(identity(slot_path(&output.state, *slot)), prior_identity);
+                    assert!(output.recheck().is_err(), "restoring only the path must not revive {slot:?}");
+                    assert!(write_new_external_file_under_guard(&output, Path::new("later-file"), PAYLOAD).is_err());
+                    assert!(output.create_child(Path::new("later-child")).is_err());
+                    assert_eq!(ledger(&temp.root), before);
+                    completed.push((*slot, *role));
+                    eprintln!("I3_ED_R4_SLOT_COMPLETE:slot={slot:?};role={role};real_compare_err=true;permanently_revoked=true;ledger_unchanged=true");
+                }
+                assert_eq!(completed, planned);
+                eprintln!("I3_ED_R4_SLOT_MATRIX:completed={};expected={};original={original_count};bound={bound_count};physical_rename=false", completed.len(), planned.len());
+            });
+        }
     }
 }
 
@@ -4632,6 +5968,1186 @@ mod i2_export_destination_tests {
                 let created = create_checked_external_directory(&dir).unwrap();
                 assert!(created.is_absolute());
                 assert!(created.is_dir());
+            },
+        );
+    }
+}
+
+// I3-E-D / AH-AC16 independent destination and preservation tests.
+// Filesystem cases use isolated processes and synthetic data.
+#[cfg(all(test, windows))]
+mod i3_ed_tests {
+    use super::*;
+    use crate::store::i2_gate_tests::Temp;
+    use std::{
+        collections::BTreeMap,
+        ffi::c_void,
+        io,
+        os::windows::{
+            ffi::OsStrExt,
+            fs::{MetadataExt, OpenOptionsExt},
+            io::AsRawHandle,
+            process::CommandExt,
+        },
+        process::{Command, Stdio},
+        sync::mpsc,
+        thread,
+        time::{Duration, Instant},
+    };
+
+    pub(super) const PAYLOAD: &[u8] = b"independent export bytes\x00\xff\n";
+    const CHILD: &str = "WW5_I3_ED_AUTHOR_CHILD";
+
+    pub(super) fn isolated(exact: &str, body: impl FnOnce()) {
+        use std::io::Read;
+
+        if std::env::var(CHILD).as_deref() == Ok(exact) {
+            body();
+            println!("I3_ED_CHILD_OK:{exact}");
+            return;
+        }
+        let temp = Temp::new();
+        fs::create_dir(temp.root.join("temp")).unwrap();
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args([exact, "--exact", "--nocapture", "--test-threads=1"])
+            .env(CHILD, exact)
+            .env("WW5_I2_GATE_LIB_ROOT", &temp.root)
+            .env("LOCALAPPDATA", temp.root.join("local"))
+            .env("TEMP", temp.root.join("temp"))
+            .env("TMP", temp.root.join("temp"))
+            .creation_flags(0x08000000)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(45);
+        let mut stdout_pipe = child.stdout.take().unwrap();
+        let mut stderr_pipe = child.stderr.take().unwrap();
+        // Drain both pipes while the child is running so progress output cannot
+        // block the child before it exits or the timeout monitor can reap it.
+        let stdout_reader = thread::spawn(move || {
+            let mut bytes = Vec::new();
+            let result = stdout_pipe.read_to_end(&mut bytes);
+            (result, bytes)
+        });
+        let stderr_reader = thread::spawn(move || {
+            let mut bytes = Vec::new();
+            let result = stderr_pipe.read_to_end(&mut bytes);
+            (result, bytes)
+        });
+        let mut timed_out = false;
+        while child.try_wait().unwrap().is_none() {
+            if Instant::now() >= deadline {
+                child.kill().unwrap();
+                timed_out = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        let status = child.wait().unwrap();
+        let stdout_result = stdout_reader.join();
+        let stderr_result = stderr_reader.join();
+        let (stdout_read, stdout_bytes) = stdout_result.expect("stdout reader panicked");
+        let (stderr_read, stderr_bytes) = stderr_result.expect("stderr reader panicked");
+        let stdout = String::from_utf8_lossy(&stdout_bytes);
+        eprintln!("{stdout}\n{}", String::from_utf8_lossy(&stderr_bytes));
+        stdout_read.expect("FIXTURE_FAILURE: child stdout read failed");
+        stderr_read.expect("FIXTURE_FAILURE: child stderr read failed");
+        assert!(
+            !timed_out,
+            "FIXTURE_FAILURE: isolated test timed out, killed/reaped"
+        );
+        assert!(status.success(), "child test failed: {exact}");
+        assert!(stdout.contains("running 1 test") && stdout.contains("1 passed; 0 failed"));
+        assert!(stdout.contains(&format!("I3_ED_CHILD_OK:{exact}")));
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(super) struct Identity {
+        pub(super) volume: u64,
+        pub(super) id: [u8; 16],
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetFileInformationByHandleEx(
+            handle: *mut c_void,
+            class: i32,
+            buffer: *mut c_void,
+            length: u32,
+        ) -> i32;
+    }
+    // Independent FileIdInfo query: never calls the production fingerprint helper.
+    pub(super) fn identity(path: &Path) -> Identity {
+        let file = OpenOptions::new()
+            .access_mode(0x80)
+            .share_mode(7)
+            .custom_flags(0x0200_0000 | 0x0020_0000)
+            .open(path)
+            .unwrap_or_else(|e| panic!("FIXTURE_FAILURE: identity open {path:?}: {e}"));
+        let mut id = Identity {
+            volume: 0,
+            id: [0; 16],
+        };
+        assert_eq!(std::mem::size_of::<Identity>(), 24);
+        assert_eq!(std::mem::align_of::<Identity>(), 8);
+        // SAFETY: live handle and initialized 24-byte, 8-aligned FileIdInfo buffer.
+        let ok = unsafe {
+            GetFileInformationByHandleEx(
+                file.as_raw_handle(),
+                18,
+                (&mut id as *mut Identity).cast(),
+                24,
+            )
+        };
+        assert_ne!(
+            ok,
+            0,
+            "FIXTURE_FAILURE: FileIdInfo: {}",
+            io::Error::last_os_error()
+        );
+        id
+    }
+    #[derive(Debug, PartialEq, Eq)]
+    pub(super) struct Entry {
+        identity: Identity,
+        kind: u8,
+        bytes: Vec<u8>,
+    }
+    pub(super) type Ledger = BTreeMap<PathBuf, Entry>;
+    pub(super) fn ledger(base: &Path) -> Ledger {
+        fn visit(base: &Path, path: &Path, output: &mut Ledger) {
+            let meta = fs::symlink_metadata(path).unwrap();
+            let reparse = meta.file_attributes() & 0x400 != 0;
+            let kind = if reparse {
+                2
+            } else if meta.is_dir() {
+                1
+            } else {
+                0
+            };
+            output.insert(
+                path.strip_prefix(base).unwrap().to_owned(),
+                Entry {
+                    identity: identity(path),
+                    kind,
+                    bytes: if kind == 0 {
+                        fs::read(path).unwrap()
+                    } else if kind == 2 {
+                        fs::read_link(path)
+                            .unwrap()
+                            .as_os_str()
+                            .encode_wide()
+                            .flat_map(u16::to_le_bytes)
+                            .collect()
+                    } else {
+                        Vec::new()
+                    },
+                },
+            );
+            if kind == 1 {
+                for entry in fs::read_dir(path).unwrap() {
+                    visit(base, &entry.unwrap().path(), output);
+                }
+            }
+        }
+        let mut result = BTreeMap::new();
+        visit(base, base, &mut result);
+        result
+    }
+    pub(super) fn paths(temp: &Temp) -> (PathBuf, PathBuf, PathBuf) {
+        let root = temp.root.join("host");
+        let parent = temp.root.join("external");
+        fs::create_dir(&root).unwrap();
+        fs::create_dir(&parent).unwrap();
+        for name in [
+            "progress.json",
+            "custom.tsv",
+            "pending-material-commit.json",
+            "recording",
+        ] {
+            fs::write(root.join(name), format!("synthetic preserved {name}\n")).unwrap();
+        }
+        let dest = parent.join("backup");
+        (root, parent, dest)
+    }
+    fn fault() -> io::Error {
+        io::Error::other("I3-ED synthetic observer failure")
+    }
+
+    pub(super) fn plain_contents(path: &Path) -> BTreeMap<PathBuf, (u8, Vec<u8>)> {
+        ledger(path)
+            .into_iter()
+            .map(|(name, entry)| (name, (entry.kind, entry.bytes)))
+            .collect()
+    }
+
+    pub(super) fn copy_plain_directory(from: &Path, to: &Path) {
+        fs::create_dir(to).unwrap();
+        for entry in fs::read_dir(from).unwrap() {
+            let entry = entry.unwrap();
+            let meta = fs::symlink_metadata(entry.path()).unwrap();
+            assert_eq!(
+                meta.file_attributes() & 0x400,
+                0,
+                "FIXTURE_FAILURE: plain-copy input"
+            );
+            let dst = to.join(entry.file_name());
+            if meta.is_dir() {
+                copy_plain_directory(&entry.path(), &dst);
+            } else {
+                fs::copy(entry.path(), dst).unwrap();
+            }
+        }
+    }
+
+    fn make_leaf(output: &mut CreatedExternalDirectory<'_>, selected: &str) {
+        if selected == "audio-history/assets" {
+            output.create_child(Path::new("audio-history")).unwrap();
+        }
+        if !selected.is_empty() {
+            output.create_child(Path::new(selected)).unwrap();
+        }
+    }
+
+    fn restore_and_assert_revoked(
+        output: &mut CreatedExternalDirectory<'_>,
+        selected: &Path,
+        parked: &Path,
+        fixture: &Path,
+    ) {
+        let original = identity(parked);
+        fs::rename(selected, selected.with_extension("replacement"))
+            .expect("FIXTURE_FAILURE: move leaf replacement after operation");
+        fs::rename(parked, selected).expect("FIXTURE_FAILURE: restore original leaf path");
+        assert_eq!(identity(selected), original);
+        let restored = ledger(fixture);
+        assert!(
+            output.recheck().is_err(),
+            "invalid token must not revive after path restoration"
+        );
+        assert!(
+            write_new_external_file_under_guard(output, Path::new("later-file"), PAYLOAD).is_err()
+        );
+        assert!(output.create_child(Path::new("later-child")).is_err());
+        assert_eq!(ledger(fixture), restored);
+    }
+
+    // Replace an ordinary directory by a byte-identical ordinary directory.
+    // All input is test-owned; links are forbidden here, not recursively followed.
+    fn swap_directory(path: &Path) -> PathBuf {
+        let parked = path.with_extension("parked");
+        assert!(!parked.exists(), "FIXTURE_FAILURE: parked collision");
+        let before = identity(path);
+        let contents = plain_contents(path);
+        fs::rename(path, &parked).expect("FIXTURE_FAILURE: swap rename");
+        copy_plain_directory(&parked, path);
+        assert_eq!(identity(&parked), before);
+        assert_ne!(
+            identity(path),
+            before,
+            "FIXTURE_FAILURE: replacement must be a different object"
+        );
+        assert_eq!(plain_contents(&parked), contents);
+        assert_eq!(plain_contents(path), contents);
+        eprintln!("I3_ED_R2_SWAP:target={path:?};parked={parked:?};rename_succeeded=true;parked_original_identity=true;replacement_different_identity=true;contents_equal=true");
+        parked
+    }
+
+    #[test]
+    fn ed01_normal_nested_export_readback_and_drop_preserve_source() {
+        isolated(
+            "store::i3_ed_tests::ed01_normal_nested_export_readback_and_drop_preserve_source",
+            || {
+                let temp = Temp::new();
+                let (root, _, dest) = paths(&temp);
+                let source = ledger(&root);
+                let guard = acquire_external_export().unwrap();
+                let planned = plan_new_external_directory(&root, &dest, &guard).unwrap();
+                let _instantaneous_available = planned.available_bytes().unwrap();
+                assert!(!dest.exists());
+                let mut output = planned.create().unwrap();
+                let root_id = identity(&dest);
+                for dir in ["assets", "audio-history", "audio-history/assets"] {
+                    output.create_child(Path::new(dir)).unwrap();
+                }
+                for leaf in [
+                    "deck.json",
+                    "assets/a.bin",
+                    "audio-history/assets/object.bin",
+                ] {
+                    write_new_external_file_under_guard(&output, Path::new(leaf), PAYLOAD).unwrap();
+                }
+                let read = output
+                    .with_checked_path(|path| {
+                        assert!(path.is_absolute());
+                        Ok(fs::read(path.join("audio-history/assets/object.bin")).unwrap())
+                    })
+                    .unwrap();
+                assert_eq!(read, PAYLOAD);
+                output.recheck().unwrap();
+                assert_eq!(identity(&dest), root_id);
+                let before_drop = ledger(&temp.root);
+                drop(output);
+                drop(guard);
+                assert_eq!(
+                    ledger(&temp.root),
+                    before_drop,
+                    "drop closes handles, no cleanup"
+                );
+                assert_eq!(ledger(&root), source);
+                drop(acquire_progress_write().unwrap());
+            },
+        );
+    }
+
+    #[test]
+    fn ed02_capacity_exact_u64_zero_and_query_error_leave_destination_absent() {
+        isolated("store::i3_ed_tests::ed02_capacity_exact_u64_zero_and_query_error_leave_destination_absent", || {
+            let temp = Temp::new(); let (root, parent, dest) = paths(&temp);
+            let before = ledger(&temp.root);
+            let guard = acquire_external_export().unwrap();
+            let plan = plan_new_external_directory(&root, &dest, &guard).unwrap();
+            for value in [0, 1, u32::MAX as u64 + 1, u64::MAX] {
+                let mut calls = 0;
+                assert_eq!(available_bytes_with(&plan, |path| {
+                    calls += 1;
+                    assert_eq!(identity(path), identity(&parent));
+                    Ok(value)
+                }).unwrap(), value);
+                assert_eq!(calls, 1);
+            }
+            let mut calls = 0;
+            assert!(available_bytes_with(&plan, |_| { calls += 1; Err(fault()) }).is_err());
+            assert_eq!(calls, 1);
+            assert_eq!(ledger(&temp.root), before);
+        });
+    }
+
+    #[test]
+    fn ed03_capacity_parent_swap_on_ok_and_error_invalidates_plan() {
+        isolated(
+            "store::i3_ed_tests::ed03_capacity_parent_swap_on_ok_and_error_invalidates_plan",
+            || {
+                let mut completed = 0;
+                for fail in [false, true] {
+                    eprintln!("I3_ED_R4_START:case=ed03;target=parent;stage=query;error={fail}");
+                    let temp = Temp::new();
+                    let (root, parent, dest) = paths(&temp);
+                    let guard = acquire_external_export().unwrap();
+                    let plan = plan_new_external_directory(&root, &dest, &guard).unwrap();
+                    let mut injected = None;
+                    let mut parked = None;
+                    let mut calls = 0;
+                    let result = available_bytes_with(&plan, |_| {
+                        calls += 1;
+                        parked = Some(swap_directory(&parent));
+                        injected = Some(ledger(&temp.root));
+                        if fail {
+                            Err(fault())
+                        } else {
+                            Ok(u64::MAX)
+                        }
+                    });
+                    assert_eq!(calls, 1);
+                    assert!(result.is_err());
+                    assert_eq!(ledger(&temp.root), injected.unwrap());
+                    let parked = parked.unwrap();
+                    let original = identity(&parked);
+                    fs::rename(&parent, parent.with_extension("replacement"))
+                        .expect("FIXTURE_FAILURE: move closed replacement parent");
+                    fs::rename(parked, &parent)
+                        .expect("FIXTURE_FAILURE: restore closed original parent");
+                    assert_eq!(identity(&parent), original);
+                    let restored = ledger(&temp.root);
+                    assert!(plan.recheck().is_err());
+                    assert!(plan.create().is_err());
+                    assert_eq!(ledger(&temp.root), restored);
+                    completed += 1;
+                    eprintln!("I3_ED_R4_COMPLETE:case=ed03;target=parent;stage=query;error={fail};calls=1;ledger_unchanged=true;permanently_revoked=true");
+                }
+                assert_eq!(completed, 2);
+                eprintln!("I3_ED_R4_MATRIX:case=ed03;completed={completed};expected=2");
+            },
+        );
+    }
+
+    #[test]
+    fn ed04_protected_existing_alias_and_unobserved_parent_are_read_only_rejections() {
+        isolated("store::i3_ed_tests::ed04_protected_existing_alias_and_unobserved_parent_are_read_only_rejections", || {
+            let mut temp = Temp::new(); let (root, parent, dest) = paths(&temp);
+            for dir in ["assets", "audio-history", "work"] { fs::create_dir(root.join(dir)).unwrap(); }
+            let alias = temp.root.join("alias"); temp.junction(&alias, &root);
+            let outside_alias = temp.root.join("outside-alias"); temp.junction(&outside_alias, &parent);
+            fs::write(parent.join("existing-file"), b"sentinel").unwrap();
+            fs::create_dir(&dest).unwrap(); fs::write(dest.join("sentinel"), b"keep").unwrap();
+            let before = ledger(&temp.root); let guard = acquire_external_export().unwrap();
+            for path in [root.clone(), root.join("new"), root.join("assets/new"),
+                root.join("audio-history/new"), root.join("work/new"), alias.join("new"),
+                outside_alias.join("new"), outside_alias.join("../safe"),
+                dest.clone(), parent.join("existing-file"), parent.join("missing/new")] {
+                assert!(plan_new_external_directory(&root, &path, &guard).is_err(), "{path:?}");
+                assert_eq!(ledger(&temp.root), before);
+            }
+        });
+    }
+
+    #[test]
+    fn ed05_invalid_relative_names_and_untracked_intermediates_never_write() {
+        isolated("store::i3_ed_tests::ed05_invalid_relative_names_and_untracked_intermediates_never_write", || {
+            let temp = Temp::new(); let (root, _, dest) = paths(&temp);
+            let guard = acquire_external_export().unwrap();
+            let mut output = plan_new_external_directory(&root, &dest, &guard).unwrap().create().unwrap();
+            fs::create_dir(dest.join("untracked")).unwrap();
+            let before = ledger(&temp.root);
+            for relative in ["", ".", "..", "../escape", "C:\\escape", "\\escape", "a:stream",
+                "CON", "NUL.txt", "trailing.", "trailing ", "unknown/leaf", "untracked/leaf", "x\0y"] {
+                assert!(output.create_child(Path::new(relative)).is_err(), "child {relative:?}");
+                assert!(write_new_external_file_under_guard(&output, Path::new(relative), PAYLOAD).is_err(), "file {relative:?}");
+                assert_eq!(ledger(&temp.root), before);
+            }
+        });
+    }
+
+    #[test]
+    fn ed06_existing_leaf_types_and_retry_never_replace_or_merge() {
+        isolated(
+            "store::i3_ed_tests::ed06_existing_leaf_types_and_retry_never_replace_or_merge",
+            || {
+                let mut temp = Temp::new();
+                let (root, parent, dest) = paths(&temp);
+                let target = parent.join("target");
+                fs::create_dir(&target).unwrap();
+                fs::write(target.join("sentinel"), b"target bytes").unwrap();
+                let guard = acquire_external_export().unwrap();
+                let mut output = plan_new_external_directory(&root, &dest, &guard)
+                    .unwrap()
+                    .create()
+                    .unwrap();
+                fs::write(dest.join("file"), b"existing").unwrap();
+                fs::hard_link(dest.join("file"), dest.join("hardlink")).unwrap();
+                output.create_child(Path::new("directory")).unwrap();
+                fs::write(dest.join("directory/sentinel"), b"existing child").unwrap();
+                temp.junction(&dest.join("junction"), &target);
+                let before = ledger(&temp.root);
+                for leaf in ["file", "hardlink", "directory", "junction"] {
+                    assert!(
+                        write_new_external_file_under_guard(&output, Path::new(leaf), PAYLOAD)
+                            .is_err()
+                    );
+                    assert!(output.create_child(Path::new(leaf)).is_err());
+                    assert_eq!(ledger(&temp.root), before);
+                }
+                drop(output);
+                assert!(plan_new_external_directory(&root, &dest, &guard).is_err());
+                assert_eq!(ledger(&temp.root), before);
+            },
+        );
+    }
+
+    #[test]
+    fn ed07_root_create_invasion_before_and_swap_after_are_not_adopted() {
+        isolated(
+            "store::i3_ed_tests::ed07_root_create_invasion_before_and_swap_after_are_not_adopted",
+            || {
+                for mode in ["file", "directory", "junction", "after-swap"] {
+                    let mut temp = Temp::new();
+                    let (root, parent, dest) = paths(&temp);
+                    let target = parent.join("target");
+                    fs::create_dir(&target).unwrap();
+                    fs::write(target.join("sentinel"), b"keep target").unwrap();
+                    let guard = acquire_external_export().unwrap();
+                    let plan = plan_new_external_directory(&root, &dest, &guard).unwrap();
+                    let mut injected = None;
+                    let mut seen = Vec::new();
+                    let trigger = if mode == "after-swap" {
+                        ExternalIoPoint::AfterDirectoryCreate
+                    } else {
+                        ExternalIoPoint::BeforeDirectoryCreate
+                    };
+                    let result = create_external_directory_with(plan, &mut |point, _| {
+                        seen.push(point);
+                        if point == trigger {
+                            match mode {
+                                "file" => fs::write(&dest, b"invader").unwrap(),
+                                "directory" => {
+                                    fs::create_dir(&dest).unwrap();
+                                    fs::write(dest.join("sentinel"), b"invader").unwrap();
+                                }
+                                "junction" => temp.junction(&dest, &target),
+                                "after-swap" => {
+                                    swap_directory(&dest);
+                                }
+                                _ => unreachable!(),
+                            }
+                            injected = Some(ledger(&temp.root));
+                        }
+                        Ok(())
+                    });
+                    assert!(result.is_err(), "must not adopt {mode}");
+                    assert_eq!(seen.iter().filter(|p| **p == trigger).count(), 1);
+                    assert_eq!(ledger(&temp.root), injected.expect("fixture must execute"));
+                }
+            },
+        );
+    }
+
+    #[test]
+    fn ed08_child_create_swap_after_handle_return_is_rejected_and_preserved() {
+        isolated("store::i3_ed_tests::ed08_child_create_swap_after_handle_return_is_rejected_and_preserved", || {
+            let temp = Temp::new(); let (root, _, dest) = paths(&temp);
+            let guard = acquire_external_export().unwrap();
+            let mut output = plan_new_external_directory(&root, &dest, &guard).unwrap().create().unwrap();
+            let mut injected = None; let mut calls = 0;
+            assert!(create_external_child_with(&mut output, Path::new("assets"), &mut |point, _| {
+                if point == ExternalIoPoint::AfterDirectoryCreate {
+                    calls += 1; swap_directory(&dest.join("assets")); injected = Some(ledger(&temp.root));
+                }
+                Ok(())
+            }).is_err());
+            assert_eq!(calls, 1);
+            assert!(output.create_child(Path::new("more")).is_err());
+            assert!(write_new_external_file_under_guard(&output, Path::new("later"), PAYLOAD).is_err());
+            assert_eq!(ledger(&temp.root), injected.unwrap());
+        });
+    }
+
+    #[test]
+    fn ed09_root_parent_and_each_child_swap_stop_write_sync_and_rename() {
+        isolated(
+            "store::i3_ed_tests::ed09_root_parent_and_each_child_swap_stop_write_sync_and_rename",
+            || {
+                // Parent/root physical moves are covered before descendants open (ed03/21/23).
+                let mut completed = 0;
+                for selected in ["assets", "audio-history", "audio-history/assets"] {
+                    for trigger in [
+                        ExternalIoPoint::BeforeWrite,
+                        ExternalIoPoint::BeforeSync,
+                        ExternalIoPoint::BeforeRename,
+                    ] {
+                        for fail in [false, true] {
+                            eprintln!("I3_ED_R4_START:case=ed09;target={selected};stage={trigger:?};error={fail}");
+                            let temp = Temp::new();
+                            let (root, _, dest) = paths(&temp);
+                            let guard = acquire_external_export().unwrap();
+                            let mut output = plan_new_external_directory(&root, &dest, &guard)
+                                .unwrap()
+                                .create()
+                                .unwrap();
+                            make_leaf(&mut output, selected);
+                            let active = if selected == "assets" {
+                                output.create_child(Path::new("audio-history")).unwrap();
+                                "audio-history/blob"
+                            } else {
+                                output.create_child(Path::new("assets")).unwrap();
+                                "assets/blob"
+                            };
+                            let target = dest.join(selected);
+                            fs::write(target.join("closed-sentinel"), PAYLOAD).unwrap();
+                            let source = ledger(&root);
+                            let mut parked = None;
+                            let mut injected = None;
+                            let mut calls = 0;
+                            let result = write_new_external_file_with(
+                                &output,
+                                Path::new(active),
+                                PAYLOAD,
+                                &mut |point, _| {
+                                    if point == trigger {
+                                        calls += 1;
+                                        parked = Some(swap_directory(&target));
+                                        injected = Some(ledger(&temp.root));
+                                        if fail {
+                                            return Err(fault());
+                                        }
+                                    }
+                                    Ok(())
+                                },
+                            );
+                            assert_eq!(calls, 1);
+                            assert!(result.is_err());
+                            assert_eq!(ledger(&temp.root), injected.expect("swap must execute"));
+                            assert_eq!(ledger(&root), source);
+                            restore_and_assert_revoked(
+                                &mut output,
+                                &target,
+                                &parked.unwrap(),
+                                &temp.root,
+                            );
+                            completed += 1;
+                            eprintln!("I3_ED_R4_COMPLETE:case=ed09;target={selected};stage={trigger:?};error={fail};calls=1;ledger_unchanged=true;permanently_revoked=true");
+                        }
+                    }
+                }
+                assert_eq!(completed, 18);
+                eprintln!("I3_ED_R4_MATRIX:case=ed09;completed={completed};expected=18");
+            },
+        );
+    }
+
+    #[test]
+    fn ed10_read_ok_and_error_both_recheck_and_permanently_revoke_swapped_token() {
+        isolated("store::i3_ed_tests::ed10_read_ok_and_error_both_recheck_and_permanently_revoke_swapped_token", || {
+            for fail in [false, true] {
+                let temp = Temp::new(); let (root, _, dest) = paths(&temp);
+                let guard = acquire_external_export().unwrap();
+                let mut output = plan_new_external_directory(&root, &dest, &guard).unwrap().create().unwrap();
+                fs::write(dest.join("sentinel"), PAYLOAD).unwrap();
+                let mut parked = None; let mut injected = None;
+                let result = output.with_checked_path(|_| {
+                    parked = Some(swap_directory(&dest)); injected = Some(ledger(&temp.root));
+                    if fail { Err("read sentinel error".to_owned()) } else { Ok(73) }
+                });
+                assert!(result.is_err()); assert_eq!(ledger(&temp.root), injected.unwrap());
+                fs::rename(&dest, dest.with_extension("replacement")).unwrap();
+                fs::rename(parked.unwrap(), &dest).unwrap();
+                let restored = ledger(&temp.root);
+                let mut called = false;
+                assert!(output.with_checked_path(|_| { called = true; Ok(()) }).is_err());
+                assert!(!called, "known-invalid token must reject before read");
+                assert!(output.recheck().is_err());
+                assert!(output.create_child(Path::new("later")).is_err());
+                assert!(write_new_external_file_under_guard(&output, Path::new("later"), PAYLOAD).is_err());
+                assert_eq!(ledger(&temp.root), restored);
+            }
+        });
+    }
+
+    #[test]
+    fn ed11_temp_and_final_leaf_invasion_preserve_intruder_and_temp() {
+        isolated(
+            "store::i3_ed_tests::ed11_temp_and_final_leaf_invasion_preserve_intruder_and_temp",
+            || {
+                for trigger in [
+                    ExternalIoPoint::BeforeTempCreate,
+                    ExternalIoPoint::BeforeRename,
+                ] {
+                    let temp = Temp::new();
+                    let (root, _, dest) = paths(&temp);
+                    let guard = acquire_external_export().unwrap();
+                    let output = plan_new_external_directory(&root, &dest, &guard)
+                        .unwrap()
+                        .create()
+                        .unwrap();
+                    let mut injected = None;
+                    let mut calls = 0;
+                    assert!(write_new_external_file_with(
+                        &output,
+                        Path::new("final"),
+                        PAYLOAD,
+                        &mut |point, path| {
+                            if point == trigger {
+                                calls += 1;
+                                let intrusion = if trigger == ExternalIoPoint::BeforeRename {
+                                    dest.join("final")
+                                } else {
+                                    path.to_owned()
+                                };
+                                OpenOptions::new()
+                                    .write(true)
+                                    .create_new(true)
+                                    .open(&intrusion)
+                                    .unwrap()
+                                    .write_all(b"intruder")
+                                    .unwrap();
+                                injected = Some(ledger(&temp.root));
+                            }
+                            Ok(())
+                        }
+                    )
+                    .is_err());
+                    assert_eq!(calls, 1);
+                    assert_eq!(ledger(&temp.root), injected.unwrap());
+                }
+            },
+        );
+    }
+
+    #[test]
+    fn ed12_temp_identity_replacement_and_added_hardlink_stop_later_io() {
+        isolated(
+            "store::i3_ed_tests::ed12_temp_identity_replacement_and_added_hardlink_stop_later_io",
+            || {
+                for hardlink in [false, true] {
+                    for trigger in [
+                        ExternalIoPoint::AfterTempCreate,
+                        ExternalIoPoint::BeforeWrite,
+                        ExternalIoPoint::BeforeSync,
+                        ExternalIoPoint::BeforeRename,
+                    ] {
+                        let temp = Temp::new();
+                        let (root, _, dest) = paths(&temp);
+                        let guard = acquire_external_export().unwrap();
+                        let output = plan_new_external_directory(&root, &dest, &guard)
+                            .unwrap()
+                            .create()
+                            .unwrap();
+                        let mut temporary = None;
+                        let mut injected = None;
+                        let mut calls = 0;
+                        let result = write_new_external_file_with(
+                            &output,
+                            Path::new("final"),
+                            PAYLOAD,
+                            &mut |point, path| {
+                                if point == ExternalIoPoint::AfterTempCreate {
+                                    temporary = Some(path.to_owned());
+                                }
+                                if point == trigger {
+                                    calls += 1;
+                                    let file = temporary
+                                        .as_ref()
+                                        .expect("temp stage must precede injection");
+                                    if hardlink {
+                                        fs::hard_link(file, dest.join("extra-link")).unwrap();
+                                    } else {
+                                        fs::rename(file, dest.join("parked-temp")).unwrap();
+                                        fs::write(file, b"replacement temp").unwrap();
+                                    }
+                                    injected = Some(ledger(&temp.root));
+                                }
+                                Ok(())
+                            },
+                        );
+                        assert_eq!(calls, 1);
+                        assert!(result.is_err());
+                        assert_eq!(ledger(&temp.root), injected.unwrap());
+                        assert!(!dest.join("final").exists());
+                    }
+                }
+            },
+        );
+    }
+
+    #[test]
+    fn ed13_each_write_fault_preserves_completed_effects_without_cleanup() {
+        isolated(
+            "store::i3_ed_tests::ed13_each_write_fault_preserves_completed_effects_without_cleanup",
+            || {
+                for trigger in [
+                    ExternalIoPoint::BeforeTempCreate,
+                    ExternalIoPoint::AfterTempCreate,
+                    ExternalIoPoint::BeforeWrite,
+                    ExternalIoPoint::AfterWrite,
+                    ExternalIoPoint::BeforeSync,
+                    ExternalIoPoint::AfterSync,
+                    ExternalIoPoint::BeforeRename,
+                    ExternalIoPoint::AfterRename,
+                ] {
+                    let temp = Temp::new();
+                    let (root, _, dest) = paths(&temp);
+                    let guard = acquire_external_export().unwrap();
+                    let output = plan_new_external_directory(&root, &dest, &guard)
+                        .unwrap()
+                        .create()
+                        .unwrap();
+                    let mut injected = None;
+                    let mut calls = 0;
+                    assert!(write_new_external_file_with(
+                        &output,
+                        Path::new("final"),
+                        PAYLOAD,
+                        &mut |point, _| {
+                            if point == trigger {
+                                calls += 1;
+                                injected = Some(ledger(&temp.root));
+                                return Err(fault());
+                            }
+                            Ok(())
+                        }
+                    )
+                    .is_err());
+                    assert_eq!(calls, 1);
+                    assert_eq!(ledger(&temp.root), injected.unwrap());
+                    if trigger == ExternalIoPoint::AfterRename {
+                        assert_eq!(fs::read(dest.join("final")).unwrap(), PAYLOAD);
+                    } else {
+                        assert!(!dest.join("final").exists());
+                    }
+                    let before_drop = ledger(&temp.root);
+                    drop(output);
+                    assert_eq!(ledger(&temp.root), before_drop);
+                    assert!(plan_new_external_directory(&root, &dest, &guard).is_err());
+                }
+            },
+        );
+    }
+
+    #[test]
+    fn ed14_root_and_child_directory_faults_keep_created_objects() {
+        isolated(
+            "store::i3_ed_tests::ed14_root_and_child_directory_faults_keep_created_objects",
+            || {
+                for child in [false, true] {
+                    for trigger in [
+                        ExternalIoPoint::BeforeDirectoryCreate,
+                        ExternalIoPoint::AfterDirectoryCreate,
+                    ] {
+                        let temp = Temp::new();
+                        let (root, _, dest) = paths(&temp);
+                        let guard = acquire_external_export().unwrap();
+                        let plan = plan_new_external_directory(&root, &dest, &guard).unwrap();
+                        let mut injected = None;
+                        let mut calls = 0;
+                        let mut observer = |point, _: &Path| {
+                            if point == trigger {
+                                calls += 1;
+                                injected = Some(ledger(&temp.root));
+                                return Err(fault());
+                            }
+                            Ok(())
+                        };
+                        if child {
+                            let mut output = plan.create().unwrap();
+                            assert!(create_external_child_with(
+                                &mut output,
+                                Path::new("child"),
+                                &mut observer
+                            )
+                            .is_err());
+                        } else {
+                            assert!(create_external_directory_with(plan, &mut observer).is_err());
+                        }
+                        assert_eq!(calls, 1);
+                        assert_eq!(ledger(&temp.root), injected.unwrap());
+                        assert_eq!(
+                            if child {
+                                dest.join("child").exists()
+                            } else {
+                                dest.exists()
+                            },
+                            trigger == ExternalIoPoint::AfterDirectoryCreate
+                        );
+                    }
+                }
+            },
+        );
+    }
+
+    #[test]
+    fn ed15_write_block_export_keeps_block_and_legacy_replacement_contract() {
+        isolated("store::i3_ed_tests::ed15_write_block_export_keeps_block_and_legacy_replacement_contract", || {
+            let temp = Temp::new(); let (root, parent, dest) = paths(&temp);
+            let source = ledger(&root); let normal = acquire_progress_write().unwrap(); normal.block_writes(); drop(normal);
+            let guard = acquire_external_export().unwrap();
+            let output = plan_new_external_directory(&root, &dest, &guard).unwrap().create().unwrap();
+            write_new_external_file_under_guard(&output, Path::new("new"), PAYLOAD).unwrap();
+            let legacy = parent.join("legacy"); fs::write(&legacy, b"old").unwrap();
+            write_external_file_under_guard(&root, &legacy, PAYLOAD, &guard).unwrap();
+            assert_eq!(fs::read(legacy).unwrap(), PAYLOAD);
+            assert!(matches!(acquire_progress_write(), Err(ProgressGateError::Reentrant)));
+            assert!(matches!(acquire_external_export(), Err(ProgressGateError::Reentrant)));
+            drop(output); drop(guard);
+            assert!(matches!(acquire_progress_write(), Err(ProgressGateError::WriteBlocked)));
+            assert_eq!(ledger(&root), source);
+        });
+    }
+
+    #[test]
+    fn ed16_export_token_lifetime_excludes_normal_writer_until_guard_drop() {
+        isolated("store::i3_ed_tests::ed16_export_token_lifetime_excludes_normal_writer_until_guard_drop", || {
+            let temp = Temp::new(); let (root, _, dest) = paths(&temp);
+            let guard = acquire_external_export().unwrap();
+            let output = plan_new_external_directory(&root, &dest, &guard).unwrap().create().unwrap();
+            let (started_tx, started_rx) = mpsc::channel(); let (entered_tx, entered_rx) = mpsc::channel();
+            let worker = thread::spawn(move || { started_tx.send(()).unwrap(); let _normal = acquire_progress_write().unwrap(); entered_tx.send(()).unwrap(); });
+            started_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+            assert_eq!(entered_rx.recv_timeout(Duration::from_millis(200)), Err(mpsc::RecvTimeoutError::Timeout));
+            write_new_external_file_under_guard(&output, Path::new("new"), PAYLOAD).unwrap();
+            drop(output);
+            assert_eq!(entered_rx.try_recv(), Err(mpsc::TryRecvError::Empty));
+            drop(guard); entered_rx.recv_timeout(Duration::from_secs(3)).unwrap(); worker.join().unwrap();
+        });
+    }
+
+    #[test]
+    fn ed17_poison_refuses_export_and_normal_gate_without_source_mutation() {
+        isolated("store::i3_ed_tests::ed17_poison_refuses_export_and_normal_gate_without_source_mutation", || {
+            let temp = Temp::new(); let (root, _, dest) = paths(&temp); let before = ledger(&temp.root);
+            assert!(std::panic::catch_unwind(|| { let _guard = acquire_external_export().unwrap(); panic!("isolated poison"); }).is_err());
+            assert!(matches!(acquire_external_export(), Err(ProgressGateError::Poisoned)));
+            assert!(matches!(acquire_progress_write(), Err(ProgressGateError::Poisoned)));
+            assert!(create_external_directory(&root, &dest).is_err());
+            assert_eq!(ledger(&temp.root), before);
+        });
+    }
+
+    #[test]
+    fn ed19_read_callback_rechecks_each_tracked_child_on_ok_and_error() {
+        isolated(
+            "store::i3_ed_tests::ed19_read_callback_rechecks_each_tracked_child_on_ok_and_error",
+            || {
+                let mut completed = 0;
+                for selected in ["assets", "audio-history", "audio-history/assets"] {
+                    for fail in [false, true] {
+                        eprintln!(
+                            "I3_ED_R4_START:case=ed19;target={selected};stage=read;error={fail}"
+                        );
+                        let temp = Temp::new();
+                        let (root, _, dest) = paths(&temp);
+                        let guard = acquire_external_export().unwrap();
+                        let mut output = plan_new_external_directory(&root, &dest, &guard)
+                            .unwrap()
+                            .create()
+                            .unwrap();
+                        make_leaf(&mut output, selected);
+                        let target = dest.join(selected);
+                        fs::write(target.join("closed-sentinel"), PAYLOAD).unwrap();
+                        let mut injected = None;
+                        let mut parked = None;
+                        let mut calls = 0;
+                        let result = output.with_checked_path(|_| {
+                            calls += 1;
+                            parked = Some(swap_directory(&target));
+                            injected = Some(ledger(&temp.root));
+                            if fail {
+                                Err("reader error".to_owned())
+                            } else {
+                                Ok(91)
+                            }
+                        });
+                        assert_eq!(calls, 1);
+                        assert!(result.is_err());
+                        assert_eq!(ledger(&temp.root), injected.unwrap());
+                        restore_and_assert_revoked(
+                            &mut output,
+                            &target,
+                            &parked.unwrap(),
+                            &temp.root,
+                        );
+                        completed += 1;
+                        eprintln!("I3_ED_R4_COMPLETE:case=ed19;target={selected};stage=read;error={fail};calls=1;ledger_unchanged=true;permanently_revoked=true");
+                    }
+                }
+                assert_eq!(completed, 6);
+                eprintln!("I3_ED_R4_MATRIX:case=ed19;completed={completed};expected=6");
+            },
+        );
+    }
+
+    #[test]
+    fn ed20_error_observer_still_rechecks_and_revokes_even_after_path_is_restored() {
+        isolated("store::i3_ed_tests::ed20_error_observer_still_rechecks_and_revokes_even_after_path_is_restored", || {
+            let mut completed = 0;
+            for trigger in [ExternalIoPoint::BeforeTempCreate, ExternalIoPoint::AfterTempCreate,
+                ExternalIoPoint::BeforeWrite, ExternalIoPoint::AfterWrite, ExternalIoPoint::BeforeSync,
+                ExternalIoPoint::AfterSync, ExternalIoPoint::BeforeRename, ExternalIoPoint::AfterRename] {
+                for fail in [false, true] {
+                    eprintln!("I3_ED_R4_START:case=ed20;target=assets;stage={trigger:?};error={fail}");
+                    let temp = Temp::new(); let (root, _, dest) = paths(&temp);
+                    let guard = acquire_external_export().unwrap();
+                    let mut output = plan_new_external_directory(&root, &dest, &guard).unwrap().create().unwrap();
+                    output.create_child(Path::new("assets")).unwrap();
+                    let target = dest.join("assets");
+                    fs::write(target.join("closed-sentinel"), PAYLOAD).unwrap();
+                    let mut parked = None; let mut injected = None; let mut calls = 0;
+                    let result = write_new_external_file_with(&output, Path::new("final"), PAYLOAD, &mut |point, _| {
+                        if point == trigger {
+                            calls += 1; parked = Some(swap_directory(&target));
+                            injected = Some(ledger(&temp.root));
+                            if fail { return Err(fault()); }
+                        }
+                        Ok(())
+                    });
+                    assert_eq!(calls, 1); assert!(result.is_err());
+                    assert_eq!(ledger(&temp.root), injected.expect("injection reached"));
+                    if trigger == ExternalIoPoint::AfterRename {
+                        assert_eq!(fs::read(dest.join("final")).unwrap(), PAYLOAD, "after-rename requires a real completed publish");
+                    }
+                    restore_and_assert_revoked(&mut output, &target, &parked.unwrap(), &temp.root);
+                    completed += 1;
+                    eprintln!("I3_ED_R4_COMPLETE:case=ed20;target=assets;stage={trigger:?};error={fail};calls=1;ledger_unchanged=true;permanently_revoked=true");
+                }
+            }
+            assert_eq!(completed, 16);
+            eprintln!("I3_ED_R4_MATRIX:case=ed20;completed={completed};expected=16");
+        });
+    }
+
+    #[test]
+    fn ed21_root_or_child_swap_before_next_child_prevents_creation() {
+        isolated(
+            "store::i3_ed_tests::ed21_root_or_child_swap_before_next_child_prevents_creation",
+            || {
+                let mut completed = 0;
+                for selected in ["", "assets", "audio-history", "audio-history/assets"] {
+                    for fail in [false, true] {
+                        eprintln!("I3_ED_R4_START:case=ed21;target={selected:?};stage=BeforeDirectoryCreate;error={fail}");
+                        let temp = Temp::new();
+                        let (root, _, dest) = paths(&temp);
+                        let guard = acquire_external_export().unwrap();
+                        let mut output = plan_new_external_directory(&root, &dest, &guard)
+                            .unwrap()
+                            .create()
+                            .unwrap();
+                        make_leaf(&mut output, selected);
+                        let target = if selected.is_empty() {
+                            dest.clone()
+                        } else {
+                            dest.join(selected)
+                        };
+                        fs::write(target.join("closed-sentinel"), PAYLOAD).unwrap();
+                        let mut parked = None;
+                        let mut injected = None;
+                        let mut calls = 0;
+                        let result = create_external_child_with(
+                            &mut output,
+                            Path::new("later"),
+                            &mut |point, _| {
+                                if point == ExternalIoPoint::BeforeDirectoryCreate {
+                                    calls += 1;
+                                    parked = Some(swap_directory(&target));
+                                    injected = Some(ledger(&temp.root));
+                                    if fail {
+                                        return Err(fault());
+                                    }
+                                }
+                                Ok(())
+                            },
+                        );
+                        assert_eq!(calls, 1);
+                        assert!(result.is_err());
+                        assert_eq!(ledger(&temp.root), injected.unwrap());
+                        restore_and_assert_revoked(
+                            &mut output,
+                            &target,
+                            &parked.unwrap(),
+                            &temp.root,
+                        );
+                        completed += 1;
+                        eprintln!("I3_ED_R4_COMPLETE:case=ed21;target={selected:?};stage=BeforeDirectoryCreate;error={fail};calls=1;ledger_unchanged=true;permanently_revoked=true");
+                    }
+                }
+                assert_eq!(completed, 8);
+                eprintln!("I3_ED_R4_MATRIX:case=ed21;completed={completed};expected=8");
+            },
+        );
+    }
+
+    #[test]
+    fn ed22_source_root_swap_is_detected_by_planned_and_created_states() {
+        isolated(
+            "store::i3_ed_tests::ed22_source_root_swap_is_detected_by_planned_and_created_states",
+            || {
+                for created in [false, true] {
+                    let temp = Temp::new();
+                    let (root, _, dest) = paths(&temp);
+                    let guard = acquire_external_export().unwrap();
+                    let plan = plan_new_external_directory(&root, &dest, &guard).unwrap();
+                    if created {
+                        let output = plan.create().unwrap();
+                        swap_directory(&root);
+                        let injected = ledger(&temp.root);
+                        assert!(output.recheck().is_err());
+                        assert!(write_new_external_file_under_guard(
+                            &output,
+                            Path::new("later"),
+                            PAYLOAD
+                        )
+                        .is_err());
+                        assert_eq!(ledger(&temp.root), injected);
+                    } else {
+                        swap_directory(&root);
+                        let injected = ledger(&temp.root);
+                        let mut queried = false;
+                        assert!(available_bytes_with(&plan, |_| {
+                            queried = true;
+                            Ok(1)
+                        })
+                        .is_err());
+                        assert!(!queried);
+                        assert!(plan.create().is_err());
+                        assert_eq!(ledger(&temp.root), injected);
+                    }
+                }
+            },
+        );
+    }
+
+    #[test]
+    fn ed23_root_swap_before_descendants_on_ok_and_error() {
+        isolated(
+            "store::i3_ed_tests::ed23_root_swap_before_descendants_on_ok_and_error",
+            || {
+                let mut completed = 0;
+                for trigger in [
+                    ExternalIoPoint::AfterDirectoryCreate,
+                    ExternalIoPoint::BeforeTempCreate,
+                ] {
+                    for fail in [false, true] {
+                        eprintln!(
+                            "I3_ED_R4_START:case=ed23;target=root;stage={trigger:?};error={fail}"
+                        );
+                        let temp = Temp::new();
+                        let (root, _, dest) = paths(&temp);
+                        let guard = acquire_external_export().unwrap();
+                        let plan = plan_new_external_directory(&root, &dest, &guard).unwrap();
+                        let mut parked = None;
+                        let mut injected = None;
+                        let mut calls = 0;
+                        let mut observer = |point, _: &Path| {
+                            if point == trigger {
+                                calls += 1;
+                                parked = Some(swap_directory(&dest));
+                                injected = Some(ledger(&temp.root));
+                                if fail {
+                                    return Err(fault());
+                                }
+                            }
+                            Ok(())
+                        };
+                        if trigger == ExternalIoPoint::AfterDirectoryCreate {
+                            assert!(create_external_directory_with(plan, &mut observer).is_err());
+                            assert_eq!(calls, 1);
+                            assert_eq!(ledger(&temp.root), injected.unwrap());
+                        } else {
+                            let mut output = plan.create().unwrap();
+                            assert!(write_new_external_file_with(
+                                &output,
+                                Path::new("final"),
+                                PAYLOAD,
+                                &mut observer
+                            )
+                            .is_err());
+                            assert_eq!(calls, 1);
+                            assert_eq!(ledger(&temp.root), injected.unwrap());
+                            restore_and_assert_revoked(
+                                &mut output,
+                                &dest,
+                                &parked.unwrap(),
+                                &temp.root,
+                            );
+                        }
+                        completed += 1;
+                        eprintln!("I3_ED_R4_COMPLETE:case=ed23;target=root;stage={trigger:?};error={fail};calls=1;ledger_unchanged=true;token_returned=false_or_revoked");
+                    }
+                }
+                assert_eq!(completed, 4);
+                eprintln!("I3_ED_R4_MATRIX:case=ed23;completed={completed};expected=4");
+            },
+        );
+    }
+
+    #[cfg(feature = "early-trial")]
+    #[test]
+    fn ed18_registered_normal_and_trial_roots_remain_protected() {
+        isolated(
+            "store::i3_ed_tests::ed18_registered_normal_and_trial_roots_remain_protected",
+            || {
+                let temp = Temp::new();
+                let (root, _, _) = paths(&temp);
+                let (trial, normal) = super::early_trial_paths_tests::roots(&temp);
+                fs::create_dir(&normal).unwrap();
+                let storage = open_early_trial(trial.clone(), normal.clone()).unwrap();
+                drop(storage);
+                let before = ledger(&temp.root);
+                let guard = acquire_external_export().unwrap();
+                for protected in [&trial, &normal] {
+                    for path in [protected.clone(), protected.join("new")] {
+                        assert!(plan_new_external_directory(&root, &path, &guard).is_err());
+                        assert_eq!(ledger(&temp.root), before);
+                    }
+                }
             },
         );
     }
