@@ -78,8 +78,8 @@ skillは [開発体制](../../docs/process/development-team.md) の役別指定�
 各単位で独立oracleとレビューをAstraへ、固定差分の検証実施をSol/mediumへ割り当てる既定理由を維持する。planner/specは `gpt-6-astra/high` 固定、親モデル/effort・役別skill・品質gateは不変。後続の割当確定は所有/未決の解消を代替しない。
 
 - [x] U作者が手製root/期待値の試験ファイルを先に作る。**I7-host完了前にUで独立可能なのはこのファイルの作成だけ**であり、U本体/stub/module接合・試験実行は待つ。同試験が使用中runner/reviewerの固定対象でないことを親が確認し、既存呼出枠を維持する。
-- [ ] I7-hostの独立Post・所有返却後、親が現行 `src/audio_history.rs` に対する接合とU設計Preの継続性を確認する。実装担当が設計済み型と副作用なし最小未実装関数を追加→独立作者が非0件・fixture成立と行動REDを記録→実装→独立runner→Postとする。API不在のcompile失敗をREDとせず、未実行や後段未到達をPASSにしない。
-- [ ] U検証は `cargo test --locked --test audio_history_union`（作成後 `-- --list` で実在case固定）、module接合に影響する既存 `cargo test --locked --lib audio_history::`、root fmt/diffである。U01–09、入力不変、固定source/EXE hash、失敗/未実行を記録する。Uの成功をclosure/hashの検証成功・保存権限・全I3受入としない。
+- [x] I7-hostの独立Post・所有返却後、親が現行 `src/audio_history.rs` に対する接合とU設計Preの継続性を確認する。実装担当が設計済み型と副作用なし最小未実装関数を追加→独立作者が非0件・fixture成立と行動REDを記録→実装→独立runner→Postとする。API不在のcompile失敗をREDとせず、未実行や後段未到達をPASSにしない。
+- [x] U検証は `cargo test --locked --test audio_history_union`（作成後 `-- --list` で実在case固定）、module接合に影響する既存 `cargo test --locked --lib audio_history::`、root fmt/diffである。U01–09、入力不変、固定source/EXE hash、失敗/未実行を記録する。Uの成功をclosure/hashの検証成功・保存権限・全I3受入としない。
 
 後続V/E/R/P/Cは設計§7の各4file以内の分割案・受入を再利用する。順序はU→V→E、RはU/V後、PはR/E後、CはPとI6 snapshot/停止境界確定後である。共有fileがあるため実装は逐次とする。現時点では後続本体の所有を自動付与せず、各段階の設計確認後に設計§7の正確なpath/限定helperを親/plannerが確定する。必要な第5fileやcontroller変更を暗黙追加しない。
 
@@ -157,6 +157,6 @@ runnerは親が固定したcommit/dirty差分・source/試験EXE hash・case件�
 
 保存時に画面とディスクで参照する履歴が異なる問題は、I2b-S と I2b-C の実装・独立検証・レビューで確認を終えた。[試験結果](save-resume-results.md)に再現条件と合否を記録した。
 
-次工程では I3 の履歴統合と専用の復旧処理を設計する。I7 は[実装前レビュー](compare-results.md)を終え、共有ライブラリと本体への接続を分けて進める。
+I7 の共有ライブラリと本体接続は[実装と独立検証](compare-results.md)を終えた。I3 は[統合の判定と参照の検証](backup-v2-results.md)から順に進める。専用の復元処理と画面は後続である。
 
 本plannerはAGENTS、開発体制、KPI、planning-and-task-breakdown全文と参照DoDを読了した。文書のみのpath/差分検査を行い、本体試験は実施しない。指定model/effortは `gpt-6-astra/high`、runtime metadataとusage開始/終了カウンターは未取得、親子包含関係も未確認である。欠測は親の同一task記録へ渡し、推定で埋めない。

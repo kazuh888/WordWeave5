@@ -8,6 +8,7 @@ pub use practice_history::*;
 
 use crate::store::Storage;
 
+mod backup;
 mod closure;
 #[path = "audio_history/compare.rs"]
 mod comparison_adapter;
@@ -16,6 +17,7 @@ mod recovery;
 mod results;
 mod store;
 
+pub use backup::{plan_history_union, HistoryUnionPlan, UnionRoot};
 pub use comparison_adapter::{load_comparison, ComparisonLoad};
 pub use recovery::{RecoveryCandidate, RecoveryState, RecoveryView};
 pub use store::*;
