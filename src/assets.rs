@@ -58,6 +58,18 @@ impl AssetRef {
     }
 }
 
+pub(crate) fn validate_asset_bytes(reference: &AssetRef, bytes: &[u8]) -> Result<(), String> {
+    reference.validate()?;
+    if bytes.len() as u64 != reference.bytes {
+        return Err("媒体のサイズが一致しません。".into());
+    }
+    check_format(reference.kind, bytes)?;
+    if sha256(bytes)? != reference.id {
+        return Err("媒体の内容が参照と一致しません。".into());
+    }
+    Ok(())
+}
+
 fn check_format(kind: AssetKind, bytes: &[u8]) -> Result<(), String> {
     let valid = !bytes.is_empty()
         && bytes.len() <= MAX_ASSET_BYTES
@@ -452,5 +464,248 @@ mod tests {
         let dest = f.0.join("backup");
         assert!(f.store().export_to(&dest, &[reference]).is_err());
         assert!(!dest.exists());
+    }
+}
+
+// AH-AC14/16, I3-P-I1: in-memory reference/content validation only.
+#[cfg(all(test, windows))]
+mod i3_pi1_tests {
+    use super::*;
+
+    const KINDS: [AssetKind; 7] = [
+        AssetKind::AudioWav,
+        AssetKind::ImagePng,
+        AssetKind::ImageBmp,
+        AssetKind::ImageGif,
+        AssetKind::ImageJpeg,
+        AssetKind::InkJson,
+        AssetKind::FileBlob,
+    ];
+    const CAP: usize = 12 * 1024 * 1024;
+
+    // These exercise the existing signature/object predicates. They do not
+    // claim to be complete, decodable image/audio files or application ink.
+    fn payload(kind: AssetKind) -> &'static [u8] {
+        match kind {
+            AssetKind::AudioWav => b"RIFF\0\0\0\0WAVEa",
+            AssetKind::ImagePng => b"\x89PNG\r\n\x1a\na",
+            AssetKind::ImageBmp => b"BMa",
+            AssetKind::ImageGif => b"GIF87aa",
+            AssetKind::ImageJpeg => b"\xff\xd8\xffa",
+            AssetKind::InkJson => br#"{"x":1}"#,
+            AssetKind::FileBlob => b"abc",
+        }
+    }
+    fn reference(kind: AssetKind, bytes: &[u8]) -> AssetRef {
+        AssetRef {
+            id: sha256(bytes).expect("FIXTURE_FAILURE CNG SHA-256"),
+            kind,
+            bytes: bytes.len() as u64,
+        }
+    }
+    fn check(label: &str, reference: &AssetRef, bytes: &[u8], accepted: bool) {
+        let old_reference = reference.clone();
+        let old_bytes = bytes.to_vec();
+        eprintln!(
+            "PI1 begin {label} kind={:?} declared={} actual={} accepted={accepted}",
+            reference.kind,
+            reference.bytes,
+            bytes.len()
+        );
+        let result = validate_asset_bytes(reference, bytes);
+        assert_eq!(result.is_ok(), accepted, "{label}: {result:?}");
+        assert_eq!(reference, &old_reference, "reference changed: {label}");
+        assert_eq!(bytes, old_bytes, "input bytes changed: {label}");
+        eprintln!("PI1 complete {label}");
+    }
+
+    #[test]
+    fn pi101_seven_kinds_follow_their_existing_format_predicates() {
+        // 49 validations: 7 matching kinds plus 6 FileBlob acceptances,
+        // and 36 wrong-format refusals. FileBlob accepts every nonempty format.
+        for content_kind in KINDS {
+            let bytes = payload(content_kind);
+            for declared_kind in KINDS {
+                let reference = reference(declared_kind, bytes);
+                check(
+                    &format!("matrix/{content_kind:?}/{declared_kind:?}"),
+                    &reference,
+                    bytes,
+                    declared_kind == content_kind || declared_kind == AssetKind::FileBlob,
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn pi102_invalid_reference_values_are_rejected_for_every_kind() {
+        // 9 invalid references x 7 kinds. Do not freeze error message wording
+        // to infer order; reference -> length -> format -> SHA is reviewed statically.
+        for kind in KINDS {
+            let bytes = payload(kind);
+            let valid = reference(kind, bytes);
+            for mode in 0..9 {
+                let mut invalid = valid.clone();
+                match mode {
+                    0 => invalid.id = "a".repeat(63),
+                    1 => invalid.id = "a".repeat(65),
+                    2 => invalid.id = "A".repeat(64),
+                    3 => invalid.id = "g".repeat(64),
+                    4 => invalid.id = "é".repeat(32),
+                    5 => invalid.id = String::new(),
+                    6 => invalid.bytes = 0,
+                    7 => invalid.bytes = CAP as u64 + 1,
+                    _ => invalid.bytes = u64::MAX,
+                }
+                check(
+                    &format!("reference/{kind:?}/{mode}"),
+                    &invalid,
+                    bytes,
+                    false,
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn pi103_valid_format_and_hash_do_not_override_declared_length() {
+        // Actual bytes have a matching digest and accepted format. Only the
+        // otherwise valid declared size differs, on both sides of actual size.
+        for kind in KINDS {
+            let bytes = payload(kind);
+            for longer in [false, true] {
+                let mut wrong = reference(kind, bytes);
+                wrong.bytes = if longer {
+                    wrong.bytes + 1
+                } else {
+                    wrong.bytes - 1
+                };
+                assert!(
+                    wrong.bytes > 0 && wrong.bytes <= CAP as u64,
+                    "FIXTURE_FAILURE valid size domain"
+                );
+                check(&format!("length/{kind:?}/{longer}"), &wrong, bytes, false);
+            }
+        }
+    }
+
+    #[test]
+    fn pi104_same_length_valid_content_requires_its_own_sha256() {
+        for kind in KINDS {
+            let original = payload(kind);
+            let old = reference(kind, original);
+            if kind == AssetKind::FileBlob {
+                assert_eq!(
+                    old.id, "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+                    "FIXTURE_FAILURE SHA-256 abc known answer"
+                );
+            }
+            let mut changed = original.to_vec();
+            if kind == AssetKind::InkJson {
+                changed[5] = b'2';
+            } else {
+                let last = changed.len() - 1;
+                changed[last] ^= 1;
+            }
+            let current = reference(kind, &changed);
+            assert_eq!(changed.len(), original.len());
+            assert_ne!(current.id, old.id);
+            check(&format!("hash-positive/{kind:?}"), &current, &changed, true);
+            check(&format!("hash-stale/{kind:?}"), &old, &changed, false);
+        }
+    }
+
+    #[test]
+    fn pi105_format_boundaries_and_json_object_only_contract_are_preserved() {
+        let minimums: [(AssetKind, &[u8]); 7] = [
+            (AssetKind::AudioWav, b"RIFF\0\0\0\0WAVE"),
+            (AssetKind::ImagePng, b"\x89PNG\r\n\x1a\n"),
+            (AssetKind::ImageBmp, b"BM"),
+            (AssetKind::ImageGif, b"GIF87a"),
+            (AssetKind::ImageJpeg, b"\xff\xd8\xff"),
+            (AssetKind::InkJson, b"{}"),
+            (AssetKind::FileBlob, b"\0"),
+        ];
+        for (kind, bytes) in minimums {
+            check(
+                &format!("minimum/{kind:?}"),
+                &reference(kind, bytes),
+                bytes,
+                true,
+            );
+            if kind != AssetKind::FileBlob {
+                let short = &bytes[..bytes.len() - 1];
+                check(
+                    &format!("truncated/{kind:?}"),
+                    &reference(kind, short),
+                    short,
+                    false,
+                );
+            }
+        }
+        for (label, bytes, accepted) in [
+            ("gif89", b"GIF89a".as_slice(), true),
+            ("gif88", b"GIF88a".as_slice(), false),
+        ] {
+            check(
+                label,
+                &reference(AssetKind::ImageGif, bytes),
+                bytes,
+                accepted,
+            );
+        }
+        let object = " \n{\"text\":\"合成\",\"nested\":[1,null,true]}\r\n".as_bytes();
+        check(
+            "ink-object",
+            &reference(AssetKind::InkJson, object),
+            object,
+            true,
+        );
+        for (index, bytes) in [
+            b"[]".as_slice(),
+            b"null",
+            b"1",
+            b"true",
+            b"\"text\"",
+            b"{}{}",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            check(
+                &format!("ink-not-object/{index}"),
+                &reference(AssetKind::InkJson, bytes),
+                bytes,
+                false,
+            );
+        }
+    }
+
+    #[test]
+    fn pi106_empty_exact_twelve_mib_and_one_over_are_checked_for_each_kind() {
+        for kind in KINDS {
+            let mut bytes = vec![b'x'; CAP];
+            if kind == AssetKind::InkJson {
+                let prefix = b"{\"pad\":\"";
+                bytes[..prefix.len()].copy_from_slice(prefix);
+                bytes[CAP - 2..].copy_from_slice(b"\"}");
+            } else {
+                let prefix = payload(kind);
+                bytes[..prefix.len()].copy_from_slice(prefix);
+            }
+            let exact = reference(kind, &bytes);
+            check(&format!("cap-exact/{kind:?}"), &exact, &bytes, true);
+            // A trailing space retains each signature and valid JSON syntax;
+            // the only new invalid condition is the 12 MiB size limit.
+            bytes.push(b' ');
+            let over = reference(kind, &bytes);
+            check(&format!("cap-over/{kind:?}"), &over, &bytes, false);
+            check(
+                &format!("empty/{kind:?}"),
+                &reference(kind, b""),
+                b"",
+                false,
+            );
+        }
     }
 }
