@@ -122,10 +122,28 @@ codecは設計§2の `pub(super) fn decode_v2_manifest(bytes: &[u8]) -> Result<M
 | 単位・順序 | 確定する限定所有 | 必須受入・検証 |
 | --- | --- | --- |
 | E-R → E-D | `src/audio_history/store.rs` 1本。本体は読取分類共有と `recovery_for_export`、作者は同file専用cfg(test)を先行・逐次所有 | 既存recoverと7状態/12診断同値、33件以上/不正名/破損/列挙不足、Complete/Partial、固定expected head/pending、write-block下読取、全ledger不変、custom head/32件互換。request/payloadを要約へ残さない |
-| E-D → E-S | `src/store.rs` 1本。本体は既存外部guard/identity検査を共有するdirectory token・容量・新規leaf publish、作者は同file専用cfg(test)を逐次所有 | root/alias/link/hardlink/既存dest・侵入leaf拒否、容量不足/取得不能/overflow、directory差替え、write/sync/rename失敗、no-replace publish、既存file置換契約、guard再入/poison/競合 |
-| E-S（V3/E-R/E-Dの独立Post後） | 本体 `src/backup/export_v2.rs`、`src/backup.rs` のmodule/re-export、`src/backup/v2.rs` の内容検証共有、`src/audio_history/backup.rs` のbounded object読取。作者 `tests/audio_history_export_v2.rs`。計5本 | 設計§6 E01–E08。最新disk root＋candidate非履歴snapshot、全版/trash/媒体往復、v1拒否維持、omissions/秘密非出力、identity/各fault/容量・メモリ・guard、公開V3による出力再検証 |
+| E-D → E-S | `src/store.rs` 1本。本体は既存外部guard/identity検査を共有するdirectory token・容量取得・新規leaf publish、作者は同file専用cfg(test)を逐次所有 | root/alias/link/hardlink/既存dest・侵入leaf拒否、容量取得値/取得不能/照会後identity、directory差替え、write/sync/rename失敗、no-replace実衝突、API/ABI、既存file置換契約、guard再入/poison/競合。必要容量の加算overflow/不足判定はE-S |
+| E-S（V3/E-R/E-Dの独立Post後） | 本体 `src/backup/export_v2.rs`、`src/backup.rs` のmodule/re-export、`src/backup/v2.rs` の既存内容検証利用とread_v2_file/recheck_v2_fileだけの必要なpub(super)化、`src/audio_history.rs` のread_backup_object直接定義。作者 `tests/audio_history_export_v2.rs` とexport_v2.rs末尾の専用cfg(test) mod coordinator_testsを先行所有。必要なhelper直接試験はaudio_history.rs専用cfg(test)を逐次所有。計5本。旧候補audio_history/backup.rsは所有外 | 設計§6 E01–E08。最新disk root＋candidate非履歴snapshot、全版/trash/媒体往復、v1拒否維持、omissions/秘密非出力、identity/各fault/容量・メモリ・guard、公開V3による出力再検証 |
 
 E-R、E-D、E-Sの各単位に designer/implementer/test author/reviewer=`gpt-6-astra/high`、test runner=`gpt-6.1-sol/medium` を明示適用する。planner/specも既定 `gpt-6-astra/high`。難易度/危険はE-Rが高/高（読取分類・全件性・旧契約）、E-D/Sが高/最高（競合するfilesystem・出力確定）であり、設計/実装/独立oracle/レビューをAstra、固定検証実施をSolへ割り当てる既定理由を維持する。
+
+E-R/S限定delta：[design-i3-export-notes.md](design-i3-export-notes.md) SHA-256 `CB19833E94F5C3D2DECE8FD2A3DE57384999EAAF8470D2F736022E9811B1C528` を照合し、V3 `f7efe4e` の独立Post・親/designer接合確認と本delta限定Pre再確認PASSを親から受領した。E-Rは同file作者先行中であり、その所有返却前に本体を編集しない。E-DはWindows詳細設計中であり、本追補で前提・所有・開始条件を変更しない。
+
+E-Rは同じ `src/audio_history/store.rs` のprivate `recovery_for_export_with<O,F>` だけを追加対象に含める。既定入口は実 `recovery::operations` とno-op終了observerを渡し、同じ実検証bodyを使う。開始検査成功後に列挙1回→実intent/共通分類→終了observer1回→実strict pending/head再確認とし、列挙ErrでもPartial候補から終了検査へ進む。列挙Errはcomplete=false/records空/元error保持、列挙Okの個別診断はCompleteと両立する。作者は列挙Ok/Errそれぞれで終了正常・root変更・pending出現、呼出回数、注入後ledgerと返却後一致を固定する。検査結果の差替え・公開recoverへのhook接合・recovery.rs変更は不可。合成Errでの型透過性を実OSの列挙上限/権限失敗の実証へ読み替えず、7状態/12診断・旧custom head/32件契約と独立RED→GREENを維持する。
+
+E-Sの `pub(crate) fn read_backup_object(source: &std::path::Path, reference: &BlobRef) -> Result<Vec<u8>, HistoryError>` は `src/audio_history.rs` のHistoryReader実装直後へ同署名で直接置く。HistoryReader::for_root（max_nodes=1、max_total_bytes=既存DOCUMENT_CAP）→ReadSession::bytes（同12MiB）だけへ委譲し、追加re-export/別validatorを作らない。copy前のV2全closure/役割別capは別に維持し、read_originalの6MiBを緩和しない。V3の既存pub(super) verify_v2_content、marker必須入口・observer・exact再読・各metadata上限は不変。AssetRef::filenameは既存crate関数を利用する。宛先読戻しのwith_checked_path束縛と元directory identity保持も維持する。
+
+E-S作者所有補足：[design-i3-export-coordinator.md](design-i3-export-coordinator.md) SHA-256 `A5FBF159772CCCA1500283A4D2B6A6C00EA85A11DB396BD94FC4A12717014495` を照合し、marker helper返却Errとobserver単独Errを分けるP2訂正の限定Pre再確認PASSを親から受領した。作者は既定5file内のexport_v2.rs末尾専用cfg(test)も先行所有するが、**E-R/Dの最終Postと完成APIの接合確認前は試験/本体を開始しない**。型/可視性、with_checked_pathのErr後検査、marker Err後の同token照合、実容量helperをdesigner/親が現物へ照合し、差異は作者着手前に戻す。新公開API・E-R/D observer再公開・第6fileは追加しない。
+
+専用試験は実E-R/容量取得成功後だけの限定写像と、実marker helperを1回呼んだResultへのand_then(map_success)を使う同じbodyを対象とする。実Err→Ok注入は禁止であり、実Errはmapを呼ばず保持する。helper返却ErrでもAfterMarkerPublishを1回呼び、observer Errでも実exact再読と元identity検査へ合流する。**実公開成功→mapでhelper返却Err・observer Ok**と、**helper Ok・observer単独Err**を別fixtureにし、双方でexact＋元identity一致の場合だけ成功する。前者を実syscall Errの証拠へ、後者をhelper Errの証拠へ転用しない。安全な不存在は未完了、第三bytes/読取不能/identity不明は結果不明とし、自動修復しない。公開前の最後のobserver以降はV3検証→source/head/token検査→実marker公開の間へmutation hookを追加しない。
+
+E-S検証には既定integrationに加え `cargo test --locked --lib backup::export_v2::coordinator_tests` を作成後に実在名/非0件で固定する。E04合成Partial、E05差替え、E06二つのErrとmarker各状態、E07不足/等値/overflow・重複bytes計上・payload所有個数を設計§3の独立oracleで確認する。写像成功は実列挙失敗/実空き不足の実証ではなく、payload個数はcoordinator所有Vecの証拠に限る。既定RED→GREEN/runner/Post、最大fixture実測と未計測、既存回帰・I10 gate・モデル割当・未決I6/C/R/P境界を維持する。
+
+E-D詳細確定：[design-i3-export-directory.md](design-i3-export-directory.md) SHA-256 `9D4E103C0EB7B724B757C70134021EA7C7B8312365BE2A5AB7F92032DFC5BACE` を照合し、上位拒否と低層FFI実到達を分離するP2訂正の独立再Pre PASSを親から受領した。上記「Windows詳細設計中」を本範囲で更新する。所有は `src/store.rs` 1本のまま、作者は専用cfg(test)とWindows adapter内の独立test子module、本体は設計のcrate-private API・狭いFFI wrapperだけを逐次所有する。E-R実装中に所有fileが異なるだけで並行書込可とはせず、共有checkoutのbuild/runner/reviewer入力を固定している間はstore.rsを書き換えない。E-R所有返却・固定対象との独立性を親が確認した後に作者→最小API→独立RED→本体→runner/Postへ進む。既定Astra/highの設計/実装/作者/reviewer、Sol/mediumのrunnerと既存gateは維持する。
+
+E-DはGetDiskFreeSpaceExWのcaller利用可能u64取得と前後identity検査を所有し、E-Sは全出力bytesのchecked加算・overflow/required>availableのcreate前拒否・等値許可を所有する。E-Dの合成0/u64::MAX/ErrでE-S不足試験を代替しない。通常権限のWindows fixtureでNtCreateFileのFILE_CREATE、SetFileInformationByHandleの置換しないrename、Volume GUID親のNT openと相対操作を検証する。上位Before observerの侵入は事前拒否の証拠、private observed低層wrapperへの既存leaf直接入力は実FFI衝突の証拠として分ける。低層成功/衝突ともcallback1回・raw NTSTATUS/BOOL・捕捉済みOS error・Result・元entry/temp identity/bytesを記録し、返値注入や上位拒否を実到達と称さない。全observer/query/readのOk/Err後identity検査、注入後ledger保全、失効token再利用拒否を維持する。
+
+ABIは設計§6のrepr(C)・pointer幅・size/align/offset・可変長buffer alignment/checked長・UTF-16寿命・成功handleのRAII一回所有を独立確認する。管理者/ACL変更/新依存なしで正常作成→write→sync→renameと実衝突を示し、不成立はblockerへ返す。API不在/権限不足をfallbackやPASSにせず、合成Errをdisk-full/flush障害の実証としない。新E-D caseは作成後に実在filter/非0件を固定する。既存回帰の実在対象は `cargo test --locked --lib store::i2_export_destination_tests`、`cargo test --locked --lib store::i2_export_bundle_tests`、`cargo test --locked --test progress_export_destination`、`cargo test --locked --test audio_history_gate`、`cargo test --locked --test audio_history_backup` であり、変更影響に沿って実施する。既存leaf置換・v1 backup・write-block外部退避を維持し、権限/環境条件不足は未実行として区別する。
 
 出力は別入口 `export_v2` に限定し、元host保存・復旧・R/Pのrestore権限を追加しない。runtimeは `NotObserved {}` 固定、recoveryは単一external guard下の全件読取と開始/終了head照合であり、head変化/pendingは拒否、列挙不足はPartial、個別診断を含むCompleteと健全性を混同しない。自動repair/cleanup/再base/再始動は0回である。
 
@@ -133,7 +151,7 @@ directory競合は親/root/全子の元identityとhandleを完了まで保持し
 
 各単位は独立作者→最小API→行動RED→実装→独立runner/Postで逐次所有する。E-R/Dの専用lib caseは作成後に実名/非0件を固定し、E-Sは `cargo test --locked --test audio_history_export_v2`。設計§6 E01–E08の手製ledger、通常directoryと各子差替え、marker前後fault、既存v1/V1–3/closure/guard回帰の変更影響分を必要検証とする。最大fixtureのピーク実測と未計測を区別し、上限保証を推定しない。format/diff、I10/Windows全体gateは維持する。容量/no-replaceのWindows実装APIと実測は内部未決であり、新依存・権限・gate変更なら親へ返す。I6/Cの実観測/停止、R/P復元、電源断/native受入はEの完了に含めない。
 
-次はV3完了後の実体照合、続いて **E-R独立作者 / `gpt-6-astra/high`** への設計§2/6の限定handoffである。V3の固定source/artifactと進行中の他者差分を変更せず、完成単位以外のtest/scaffoldをcommitへ混ぜない。本追補は計画のみでありEのコード・試験実行・進捗チェックは行っていない。
+次は **E-R独立作者 / `gpt-6-astra/high`** の既存試験へ本限定seam契約を引き継ぎ、所有返却→最小接合→独立RED→実装へ進む。E-SはE-R/E-D Post後に上記5file所有を渡す。V3の固定source/artifactと進行中の他者差分を変更せず、完成単位以外のtest/scaffoldをcommitへ混ぜない。本追補は計画のみでありEのコード・試験実行・進捗チェックは行っていない。
 
 ### I3-R1–3限定追補（2026-12-13）
 
