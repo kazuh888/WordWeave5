@@ -8,7 +8,9 @@
 
 [設定・配色・会話・添付の保存](ACOUSTIC-HISTORY-001/save-resume-results.md)は I2b-S（`b793f00`）と I2b-C（`7d09d1c`）の実装、独立検証、保存経路のレビューを完了した。保存後は画面もディスクの最新の音読履歴を参照する。
 
-[実装計画](ACOUSTIC-HISTORY-001/implementation.md)に従い、I3 の履歴付きバックアップと復元の設計に進んだ。並行して、[比較処理の設計](ACOUSTIC-HISTORY-001/compare-design.md)に基づき、I7 の共有ライブラリ部分を開発している。次の接続先は本体の履歴読み取り処理である。
+[履歴の比較処理](ACOUSTIC-HISTORY-001/compare-results.md)は共有ライブラリ（`d2e3bdf`）と本体の読み取り処理（`ca55427`）を接続し、独立検証とレビューを完了した。利用者が操作するグラフ・表・再生画面は I8 の作業である。
+
+[次の作業](ACOUSTIC-HISTORY-001/save-resume-plan.md)は I3 の履歴付きバックアップである。まず同じ試行の重複と衝突を判定し、次に取り込むファイルと全参照先を検証する。復元の適用と画面への接続は未完了である。
 
 [早期試用版の提供（ET3）](ACOUSTIC-HISTORY-001/early-trial-plan.md)は未完了である。全体試験、Windows実機での分離確認、提供前レビューの条件を維持する。
 

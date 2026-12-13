@@ -60,13 +60,82 @@ skillは [開発体制](../../docs/process/development-team.md) の役別指定�
 
 以後の主依存順は既存 `I2→I3` と `I4→I5` の完了証拠→C1→I6→I8→I9→C2→I10を維持する。I4/I5は親から実装・限定受入済みと引継ぎ済みであり、初めから再開せず既存証拠と残gateだけを照合する。過去失敗・未測定やET3をS/C成功から閉鎖しない。I7は既定の例外どおりI1/I0のDTO確定後に先行でき、I8でI6と合流する。
 
+### I3-U開始と後続分割の追補（2026-12-13）
+
+親からI2-T02 S/C集約PASS、[design-i3.md](design-i3.md) の完成と**U限定の独立設計Pre PASS**を受領した。設計SHA-256は `9E678B401EC3C2A3F7335324B88FC870B46ED02BD7AB7B6421AEFD8A4011D1DD` と一致した。既存AC15/16を再利用し、新規外部仕様執筆は非該当である。UのPreをV/E/R/P/C全体の設計承認へ読み替えない。以前の「I3設計準備」から次の限定handoffへ進め、S/C・I7の進捗チェックは親の記録を保持する。
+
+**Uの所有を3fileへ確定する。** 実装者は `src/audio_history/backup.rs` のpure unionと `src/audio_history.rs` のmodule/re-exportだけ、独立作者は `tests/audio_history_union.rs` だけを所有する。設計§2の `UnionRoot`、`HistoryUnionPlan`、`plan_history_union` の署名を維持する。manifest/lock/保存DTO、I7比較、既存writer/backup本体は所有外である。受入は (1) None/採用/no-op・Trial/receipt一致と衝突の全体拒否、(2) 既存順と取込順写像・receipt原値保持・決定性、(3) 入力不変・構造/8MiB/overflow検査・I/O/保存権限なし、の3点とし、正確なU01–09 oracleは設計§2を正本にする。
+
+| 単位 | 難易度/危険・選定理由 | designer | implementer | test author | test runner | reviewer |
+| --- | --- | --- | --- | --- | --- | --- |
+| I3-U | 中/高。純関数だが衝突/receipt/順序を後続復元が信頼するため既定Astraを維持 | `gpt-6-astra/high` | `gpt-6-astra/high` | `gpt-6-astra/high` | `gpt-6.1-sol/medium` | `gpt-6-astra/high` |
+| I3-V | 高/最高。外部wireと全版closureの厳格検証 | `gpt-6-astra/high` | `gpt-6-astra/high` | `gpt-6-astra/high` | `gpt-6.1-sol/medium` | `gpt-6-astra/high` |
+| I3-E | 高/最高。snapshot/宛先保護/外部書込の故障境界 | `gpt-6-astra/high` | `gpt-6-astra/high` | `gpt-6-astra/high` | `gpt-6.1-sol/medium` | `gpt-6-astra/high` |
+| I3-R | 高/最高。専用intent/CASと共通復旧の権限・原子性 | `gpt-6-astra/high` | `gpt-6-astra/high` | `gpt-6-astra/high` | `gpt-6.1-sol/medium` | `gpt-6-astra/high` |
+| I3-P | 高/最高。preview後競合・容量・draft保護と確定結果 | `gpt-6-astra/high` | `gpt-6-astra/high` | `gpt-6-astra/high` | `gpt-6.1-sol/medium` | `gpt-6-astra/high` |
+| I3-C | 高/高。確認/停止/結果表示の接合。I2b-Cとは別単位 | `gpt-6-astra/high` | `gpt-6-astra/high` | `gpt-6-astra/high` | `gpt-6.1-sol/medium` | `gpt-6-astra/high` |
+
+各単位で独立oracleとレビューをAstraへ、固定差分の検証実施をSol/mediumへ割り当てる既定理由を維持する。planner/specは `gpt-6-astra/high` 固定、親モデル/effort・役別skill・品質gateは不変。後続の割当確定は所有/未決の解消を代替しない。
+
+- [x] U作者が手製root/期待値の試験ファイルを先に作る。**I7-host完了前にUで独立可能なのはこのファイルの作成だけ**であり、U本体/stub/module接合・試験実行は待つ。同試験が使用中runner/reviewerの固定対象でないことを親が確認し、既存呼出枠を維持する。
+- [ ] I7-hostの独立Post・所有返却後、親が現行 `src/audio_history.rs` に対する接合とU設計Preの継続性を確認する。実装担当が設計済み型と副作用なし最小未実装関数を追加→独立作者が非0件・fixture成立と行動REDを記録→実装→独立runner→Postとする。API不在のcompile失敗をREDとせず、未実行や後段未到達をPASSにしない。
+- [ ] U検証は `cargo test --locked --test audio_history_union`（作成後 `-- --list` で実在case固定）、module接合に影響する既存 `cargo test --locked --lib audio_history::`、root fmt/diffである。U01–09、入力不変、固定source/EXE hash、失敗/未実行を記録する。Uの成功をclosure/hashの検証成功・保存権限・全I3受入としない。
+
+後続V/E/R/P/Cは設計§7の各4file以内の分割案・受入を再利用する。順序はU→V→E、RはU/V後、PはR/E後、CはPとI6 snapshot/停止境界確定後である。共有fileがあるため実装は逐次とする。現時点では後続本体の所有を自動付与せず、各段階の設計確認後に設計§7の正確なpath/限定helperを親/plannerが確定する。必要な第5fileやcontroller変更を暗黙追加しない。
+
+V開始前にomissions等のwire詳細を「診断要約のみ・実行権限なし」の範囲で独立固定する。I6由来の `BackupRuntimeSnapshot` 相当、世代による採用失効、復元前停止確認は未決であり、件数を架空の0や自動停止済みとして埋めない。Cはその解消まで開始しない。未保存原音/結果の復元保証、自動取消し/破棄/再始動が必要なら既存仕様工程へ戻す。専用commit submodule、Eの外部helper、Cの停止seamも該当単位前に確定する。
+
+後続検証は設計§7の新target（`audio_history_backup_v2` / `audio_history_restore_intent` / `audio_history_restore`）と限定lib fault/復旧caseを作成後に実在確認し、影響するbackup/material/history回帰だけを合わせる。各段階の独立RED→GREEN/runner/Post、全ledger・proof差替え・部分適用0の既定oracle、Windows全体test/releaseとI10 gateを維持する。通過済み全suiteを単位ごとに反復しない。
+
+**次のhandoffはI3-U独立作者 / `gpt-6-astra/high`**。入力を設計§2 U01–09・U限定Pre・本追補・既存root DTO/契約試験の必要箇所に限定し、出力は `tests/audio_history_union.rs` と親への短いcase/未実行報告である。I7-hostの本体/成果物を変更せず、最小APIの実装は所有返却後に親が別dispatchする。本追補は文書検査だけであり、Uのruntime成功は未取得である。
+
+### I3-V1–3限定追補（2026-12-13）
+
+[design-i3-verify.md](design-i3-verify.md) SHA-256 `E24C21BC832E5EC2519A145D3A79173FE2EFFB4EAFB1426F7D7A59D8FF2C804C` と一致を確認した。親からV2独立Pre PASSとV1両 `NotObserved {}` のP2修正再確認PASSを受領した。前節のV wire未決は本設計§2の範囲で解消し、I6実観測/停止・E収集helper・R/P restoreの未決は維持する。**I7-host→Uの本体順序を変更しない。** V3はV1/V2の独立完了後であり、今回のPreから開始可能へ読み替えない。
+
+| 単位 | 正確な所有と依存 | focused検証・保持条件 |
+| --- | --- | --- |
+| V1（2file） | 本体 `src/backup/v2.rs`、`src/backup.rs` のmodule宣言のみ。作者は前者の専用 `cfg(test)` だけを先に所有。本体/cfg(test)を逐次移譲 | `cargo test --locked --lib backup::v2::`。設計§2/6の手書きraw・8MB/件数/strict field・両NotObserved正規往復/余分/重複拒否。公開omissions型・codec可視性は設計どおり |
+| V2（2file） | 本体 `src/audio_history/closure.rs` の既存verify共通body抽出、`src/audio_history/backup.rs` のcrate-private snapshot入口。作者は同2本の専用 `cfg(test)`。I7-host/U独立Postと所有返却後だけ着手 | `cargo test --locked --lib audio_history::` の新caseを実在filterで固定し、既存 `cargo test --locked --test audio_history_closure` を回帰。設計§4/6のsnapshot/旧verify一致・全版/trash・strict limits・成功/拒否ledger不変。既存cap/予算/error/reader契約維持 |
+| V3（3file） | 本体 `src/backup/v2.rs`、`src/backup.rs`、独立作者 `tests/audio_history_backup_v2.rs`。V1/V2の固定API・独立Post後、親が差分継続性を確認してdispatch | `cargo test --locked --test audio_history_backup_v2`。設計§5/6のwire2/root一致・全closure過不足・媒体/安全path/各上限・途中変更・ledger不変・engine/通信0。既存 `prepare`/restore/exportのv1専用・history付きv1拒否を維持 |
+
+V1、V2、V3**それぞれ**の正確な指定は designer=`gpt-6-astra/high`、implementer=`gpt-6-astra/high`、test author=`gpt-6-astra/high`、test runner=`gpt-6.1-sol/medium`、reviewer=`gpt-6-astra/high`。固定planner/specも `gpt-6-astra/high`。難易度/危険はV1が中/高（strict wire・未知状態保持）、V2/V3が高/最高（共通reader回帰・外部入力・snapshotの信頼境界）であり、契約/独立oracle/レビューはAstra、固定差分の実行はSolという既定理由を維持する。
+
+U実装中に独立できるV1作業は、**まだmodule宣言されていない `src/backup/v2.rs` への専用cfg(test)の作成だけ**である。確認時点で同fileは不存在、`src/backup.rs` にv2宣言もない。親はdispatch直前にこの前提と所有を再確認する。作者は公開型・codec/stub・module宣言・manifestを作らず、Cargo/format全体実行もしない。未宣言なので未コンパイル/未実行であり、行動REDやPASSと呼ばない。Uのsource/target/EXE/ログ/固定レビュー差分へ触れず、通常補助1役・既存枠を維持する。
+
+codecは設計§2の `pub(super) fn decode_v2_manifest(bytes: &[u8]) -> Result<ManifestV2, String>` と `pub(super) fn encode_v2_manifest(manifest: &ManifestV2) -> Result<Vec<u8>, String>` を使用する。公開omissions型をtest都合で変更しない。署名や型の曖昧さが残れば作者が推測せずdesignerへ返す。実装担当の最小API/module接合後に独立行動REDを取得し、本体→runner→Postへ進む既定順序を各単位で維持する。
+
+全単位で新case名/非0件を `-- --list` で固定し、source/EXE hash、RED→GREEN、後段到達と失敗/未実行を記録する。既存 `tests/audio_history_backup.rs` とbackupのv1 export/prepare/restore、U/I7は変更影響分だけ回帰する。root fmt/diffとI10/Windows全体gateは不変。親のcheckpoint commitには当該完成単位の固定差分だけを含め、**他者テスト・未宣言の作成途中テスト・未完成scaffoldを混ぜない**。子のgit書込は引き続き禁止する。
+
+次の並行handoffは **V1独立作者 / `gpt-6-astra/high`** へ未宣言cfg(test)作成だけである。入力は本追補・設計§2/6・V1 P2再確認PASS、出力は同fileの試験と未実行報告。U/I7の順序と品質gateを維持したまま、親が安全に本体所有を移せる時点で最小APIを別dispatchする。
+
+### I3-E限定追補（2026-12-13）
+
+[design-i3-export.md](design-i3-export.md) SHA-256 `64029856CCBEAFACB9B94FB2071DE8266771A026652486BE007829CE0179F7F8` を照合した。親からE-R限定PASSとE-D/S directory identity修正後の独立再確認PASSを受領した。**V3独立Post・所有返却前はEの本体・テストへ着手しない。** V3完了後、親/designerが完成したAPI・safe bounded reader・内容検証bodyと設計§4を照合し、既存の公開 `verify_v2` がmarker必須のままで `verify_v2_content` を共有できることを確認して開始する。大きな抽出や6本目が必要ならplannerへ再分割を返す。
+
+| 単位・順序 | 確定する限定所有 | 必須受入・検証 |
+| --- | --- | --- |
+| E-R → E-D | `src/audio_history/store.rs` 1本。本体は読取分類共有と `recovery_for_export`、作者は同file専用cfg(test)を先行・逐次所有 | 既存recoverと7状態/12診断同値、33件以上/不正名/破損/列挙不足、Complete/Partial、固定expected head/pending、write-block下読取、全ledger不変、custom head/32件互換。request/payloadを要約へ残さない |
+| E-D → E-S | `src/store.rs` 1本。本体は既存外部guard/identity検査を共有するdirectory token・容量・新規leaf publish、作者は同file専用cfg(test)を逐次所有 | root/alias/link/hardlink/既存dest・侵入leaf拒否、容量不足/取得不能/overflow、directory差替え、write/sync/rename失敗、no-replace publish、既存file置換契約、guard再入/poison/競合 |
+| E-S（V3/E-R/E-Dの独立Post後） | 本体 `src/backup/export_v2.rs`、`src/backup.rs` のmodule/re-export、`src/backup/v2.rs` の内容検証共有、`src/audio_history/backup.rs` のbounded object読取。作者 `tests/audio_history_export_v2.rs`。計5本 | 設計§6 E01–E08。最新disk root＋candidate非履歴snapshot、全版/trash/媒体往復、v1拒否維持、omissions/秘密非出力、identity/各fault/容量・メモリ・guard、公開V3による出力再検証 |
+
+E-R、E-D、E-Sの各単位に designer/implementer/test author/reviewer=`gpt-6-astra/high`、test runner=`gpt-6.1-sol/medium` を明示適用する。planner/specも既定 `gpt-6-astra/high`。難易度/危険はE-Rが高/高（読取分類・全件性・旧契約）、E-D/Sが高/最高（競合するfilesystem・出力確定）であり、設計/実装/独立oracle/レビューをAstra、固定検証実施をSolへ割り当てる既定理由を維持する。
+
+出力は別入口 `export_v2` に限定し、元host保存・復旧・R/Pのrestore権限を追加しない。runtimeは `NotObserved {}` 固定、recoveryは単一external guard下の全件読取と開始/終了head照合であり、head変化/pendingは拒否、列挙不足はPartial、個別診断を含むCompleteと健全性を混同しない。自動repair/cleanup/再base/再始動は0回である。
+
+directory競合は親/root/全子の元identityとhandleを完了まで保持し、作成・書込・読戻し・marker前後に再検査する。同path・同内容の別通常directoryも拒否する。新規leafだけをno-replaceで公開し、identity不一致後の追加書込・marker公開・path指定cleanupを止める。V3と同じ内容検証をmarker前に行い、markerを最後に公開してexact再読＋元identity一致後だけ成功とする。marker不存在/第三bytes/読取不能/結果不明を分け、移動元と差替え先の双方を保持する。旧write-blockを設定/解除しない。
+
+各単位は独立作者→最小API→行動RED→実装→独立runner/Postで逐次所有する。E-R/Dの専用lib caseは作成後に実名/非0件を固定し、E-Sは `cargo test --locked --test audio_history_export_v2`。設計§6 E01–E08の手製ledger、通常directoryと各子差替え、marker前後fault、既存v1/V1–3/closure/guard回帰の変更影響分を必要検証とする。最大fixtureのピーク実測と未計測を区別し、上限保証を推定しない。format/diff、I10/Windows全体gateは維持する。容量/no-replaceのWindows実装APIと実測は内部未決であり、新依存・権限・gate変更なら親へ返す。I6/Cの実観測/停止、R/P復元、電源断/native受入はEの完了に含めない。
+
+次はV3完了後の実体照合、続いて **E-R独立作者 / `gpt-6-astra/high`** への設計§2/6の限定handoffである。V3の固定source/artifactと進行中の他者差分を変更せず、完成単位以外のtest/scaffoldをcommitへ混ぜない。本追補は計画のみでありEのコード・試験実行・進捗チェックは行っていない。
+
 ### I7: I2/3と独立した純粋比較の接合準備
 
 2026-12-13、親からの限定訂正を受領し、[design-i0.md](design-i0.md) §2/7の共有crate責任を再照合した。前記のhost限定3file案を、**I7-core→I7-host** の2単位に訂正する。純比較の正本はpractice-historyであり二hostへ複製しない。親からdesigner/spec担当の確認として、選択済みTrial/Runを入力にpure比較を先行できるとの引継ぎを受領した。I3の保存/復元とI6の選択UIを待たず進められるが、未確定条件を既知の同条件へ混ぜず、出所・理由とともに個別保持する。
 
 - [x] 親が設計・仕様確認と本訂正を独立確認した後、I7-core作者へdispatchする。designerはAH-AC11–13、tests.md AC11-a–d、design.md §10、design-i0.mdと既存DTOに基づく正確な入出力契約をhandoffする。新しい確認解除操作、良否採点、暗黙のRun選択規則は追加しない。
-- [ ] **I7-core（3file）**：実装者は `tools/practice-history/src/compare.rs` と同 `src/lib.rs` のmodule/export接合のみ、独立作者は `tools/practice-history/tests/compare.rs` のみを所有する。既存DTO・validate・manifest/lockは所有外。受入は (1) 既知の同条件と有効な確認だけを系列へ入れ、未確定/不一致/競合を理由・出所付きで個別保持、(2) UTC→保存順→TrialIdの安定順序と0/1/2件・再解析・trashの試行数/初回前回選択、(3) 欠測・単位・保存値を保持し自動良否を作らず、filesystem/UI/通信/時計/ID発行へ依存しない、の3条件である。手書き集合oracleの独立RED→実装→runner→Postを経て固定APIをhostへ渡す。
-- [ ] **I7-host（4file）**：coreの独立PostとAPI固定後、実装者は `src/audio_history/compare.rs`、`src/audio_history.rs` のmodule/export接合、下記限定の `src/audio_history/closure.rs`、独立作者は `tests/audio_history_compare.rs` を所有する。受入は (1) 選択済みTrial/Runと検証済み読取結果をcoreへ正確に投影、(2) 同じ手製fixtureでcore出力と一致し未確定条件・診断/確認出所を失わない、(3) 比較規則を複製せず保存/解析/通信を開始しない、の3条件である。原音再生、graph/table描画、再起動/backup実接続は後続受入へ残す。独立作者→最小API→独立RED→実装→runner→Postを行う。
+- [x] **I7-core（3file）**：実装者は `tools/practice-history/src/compare.rs` と同 `src/lib.rs` のmodule/export接合のみ、独立作者は `tools/practice-history/tests/compare.rs` のみを所有する。既存DTO・validate・manifest/lockは所有外。受入は (1) 既知の同条件と有効な確認だけを系列へ入れ、未確定/不一致/競合を理由・出所付きで個別保持、(2) UTC→保存順→TrialIdの安定順序と0/1/2件・再解析・trashの試行数/初回前回選択、(3) 欠測・単位・保存値を保持し自動良否を作らず、filesystem/UI/通信/時計/ID発行へ依存しない、の3条件である。手書き集合oracleの独立RED→実装→runner→Postを経て固定APIをhostへ渡す。
+- [x] **I7-host（4file）**：coreの独立PostとAPI固定後、実装者は `src/audio_history/compare.rs`、`src/audio_history.rs` のmodule/export接合、下記限定の `src/audio_history/closure.rs`、独立作者は `tests/audio_history_compare.rs` を所有する。受入は (1) 選択済みTrial/Runと検証済み読取結果をcoreへ正確に投影、(2) 同じ手製fixtureでcore出力と一致し未確定条件・診断/確認出所を失わない、(3) 比較規則を複製せず保存/解析/通信を開始しない、の3条件である。原音再生、graph/table描画、再起動/backup実接続は後続受入へ残す。独立作者→最小API→独立RED→実装→runner→Postを行う。
 
 2026-12-13限定所有delta：[compare-design.md](compare-design.md) SHA-256 `A2882BA9C22B775BDBD85E4A262683770BAC6BE25E00446185FDC1E8174BC5B9` に従いhostを4fileへ確定する。core設計Pre PASS、host P2は再確認中との親引継ぎであり、host本体は独立再確認PASS・親受領まで開始しない。closure.rsの所有は `ROOT_CAP` と `ReadSession::{trial, previous, original}` の `pub(super)` 化、およびprivate `session_budget_exhausted` のfalse初期化・観測専用accessor・accountの累積checked_add overflow/max_nodes/total bytes超過の3経路でtrueを記録する箇所だけである。個別cap・局所validate・decode/hash/I/O失敗ではflagを変更せず、reset口・外部公開・既存入口の新しい早期拒否を追加しない。既存HistoryLimits、個別cap、判定順、返却error、read_page/verifyの動作は維持する。個別cap拒否後の次Trial継続と累積予算到達後の停止を独立fixtureで分け、同hash再加算なし・exact上限成功を検証する。overflow経路は到達できない合成fixtureを実測成功とせず静的確認を区別する。
 
