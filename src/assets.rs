@@ -41,7 +41,7 @@ impl AssetRef {
         }
         Ok(())
     }
-    fn filename(&self) -> String {
+    pub(crate) fn filename(&self) -> String {
         format!(
             "{}.{}",
             self.id,

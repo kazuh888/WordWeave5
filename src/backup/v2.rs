@@ -1,16 +1,301 @@
 use crate::{
-    assets::{AssetKind, AssetRef},
-    audio_history::{BlobRef, OperationId, RootRef, Sha256},
+    assets::{sha256, AssetKind, AssetRef, AssetStore},
+    audio_history::{
+        verify_backup_history, BlobRef, HistoryLimits, OperationId, RootRef, Sha256,
+        VerifiedClosure, VerifiedHistorySnapshot,
+    },
+    model::{self, Entry},
+    store::{decode_progress_for_material, Progress},
 };
 use serde::{
     de::{value::MapAccessDeserializer, value::StringDeserializer, MapAccess, SeqAccess, Visitor},
     Deserialize, Deserializer, Serialize,
 };
-use std::{collections::HashSet, fmt, marker::PhantomData};
+use std::{
+    collections::HashSet,
+    fmt, fs,
+    io::Read,
+    marker::PhantomData,
+    path::{Path, PathBuf},
+};
+
+/// Read-only verified backup content. This value grants no restore authority.
+pub struct VerifiedBackupV2 {
+    source: PathBuf,
+    manifest_sha256: String,
+    content: VerifiedV2Content,
+}
+
+pub(super) struct VerifiedV2Content {
+    deck_sha256: String,
+    progress_sha256: String,
+    deck: Vec<Entry>,
+    progress: Progress,
+    history: VerifiedHistorySnapshot,
+    assets: Vec<AssetRef>,
+    omissions: BackupOmissions,
+}
+
+impl VerifiedBackupV2 {
+    pub fn deck(&self) -> &[Entry] {
+        &self.content.deck
+    }
+
+    pub fn progress(&self) -> &Progress {
+        &self.content.progress
+    }
+
+    pub fn history_root(&self) -> Option<&RootRef> {
+        self.content.history.reference()
+    }
+
+    pub fn history_closure(&self) -> &VerifiedClosure {
+        self.content.history.closure()
+    }
+
+    pub fn omissions(&self) -> &BackupOmissions {
+        &self.content.omissions
+    }
+
+    pub fn media_count(&self) -> usize {
+        self.content.assets.len()
+    }
+}
+
+pub fn verify_v2(path: PathBuf) -> Result<VerifiedBackupV2, String> {
+    verify_v2_with_observer(path, |_| {})
+}
+
+fn verify_v2_with_observer<F>(path: PathBuf, before_recheck: F) -> Result<VerifiedBackupV2, String>
+where
+    F: FnOnce(&Path),
+{
+    let source = std::path::absolute(path).map_err(|_| READ_FAILED.to_owned())?;
+    let marker = source.join("learning-backup.json");
+    let manifest_bytes = read_v2_file(&marker, MANIFEST_BYTE_LIMIT as u64)?;
+    let manifest = decode_v2_manifest(&manifest_bytes)?;
+    let content = verify_v2_content_with_recheck(&source, &manifest, || {
+        before_recheck(&source);
+        recheck_v2_file(&marker, MANIFEST_BYTE_LIMIT as u64, &manifest_bytes)
+    })?;
+    let manifest_sha256 = sha256(&manifest_bytes).map_err(|_| READ_FAILED.to_owned())?;
+    Ok(VerifiedBackupV2 {
+        source,
+        manifest_sha256,
+        content,
+    })
+}
 
 const MANIFEST_BYTE_LIMIT: usize = 8_000_000;
 const ITEM_LIMIT: usize = 100_000;
 const INVALID_MANIFEST: &str = "バックアップv2のマニフェストが不正です。";
+const INVALID_CONTENT: &str = "バックアップv2の内容が一致しないか、不正です。";
+const UNSAFE_PATH: &str =
+    "バックアップv2のパスが安全な通常ファイルまたはフォルダーではありません。";
+const READ_FAILED: &str = "バックアップv2のファイルを読み取れません。";
+const LIMIT_EXCEEDED: &str = "バックアップv2のファイルが読取上限を超えています。";
+const SNAPSHOT_CHANGED: &str = "検証中にバックアップv2のファイルが変更されました。";
+
+pub(super) fn verify_v2_content(
+    path: &Path,
+    manifest: &ManifestV2,
+) -> Result<VerifiedV2Content, String> {
+    verify_v2_content_with_recheck(path, manifest, || Ok(()))
+}
+
+fn verify_v2_content_with_recheck<F>(
+    path: &Path,
+    manifest: &ManifestV2,
+    before_metadata_recheck: F,
+) -> Result<VerifiedV2Content, String>
+where
+    F: FnOnce() -> Result<(), String>,
+{
+    validate_manifest(manifest)?;
+    let deck_path = path.join("custom.tsv");
+    let progress_path = path.join("progress.json");
+    let deck_bytes = read_v2_file(&deck_path, crate::commit::DECK_LIMIT)?;
+    let progress_bytes = read_v2_file(&progress_path, crate::commit::PROGRESS_LIMIT)?;
+    let deck_sha256 = sha256(&deck_bytes).map_err(|_| READ_FAILED.to_owned())?;
+    let progress_sha256 = sha256(&progress_bytes).map_err(|_| READ_FAILED.to_owned())?;
+    if deck_sha256 != manifest.deck_sha256.as_str()
+        || progress_sha256 != manifest.progress_sha256.as_str()
+    {
+        return Err(INVALID_CONTENT.to_owned());
+    }
+    let deck_text = std::str::from_utf8(&deck_bytes).map_err(|_| INVALID_CONTENT.to_owned())?;
+    let deck = model::parse_deck(deck_text).map_err(|_| INVALID_CONTENT.to_owned())?;
+    let (wire_version, progress) =
+        decode_progress_for_material(&progress_bytes).map_err(|_| INVALID_CONTENT.to_owned())?;
+    if wire_version != 2 || progress.audio_history != manifest.history.root {
+        return Err(INVALID_CONTENT.to_owned());
+    }
+
+    let store = AssetStore::new(path.to_owned());
+    let mut assets = Vec::with_capacity(manifest.assets.len());
+    let mut declared = HashSet::new();
+    for asset in &manifest.assets {
+        // AssetStore validates format, length and hash. Check every component's
+        // type as well; unrelated undeclared files are not inventoried.
+        let reference = AssetRef {
+            id: asset.id.clone(),
+            kind: asset.kind,
+            bytes: asset.bytes,
+        };
+        let asset_path = path.join("assets").join(reference.filename());
+        check_v2_file(&asset_path, reference.bytes)?;
+        store
+            .read(&reference)
+            .map_err(|_| INVALID_CONTENT.to_owned())?;
+        declared.insert((asset.id.as_str(), asset.kind, asset.bytes));
+        assets.push(reference);
+    }
+    for reference in super::referenced_assets(&progress) {
+        let reference = reference.map_err(|_| INVALID_CONTENT.to_owned())?;
+        if !declared.contains(&(reference.id.as_str(), reference.kind, reference.bytes)) {
+            return Err(INVALID_CONTENT.to_owned());
+        }
+    }
+
+    let total_bytes = manifest
+        .history
+        .objects
+        .iter()
+        .try_fold(0u64, |total, object| {
+            total
+                .checked_add(object.bytes)
+                .ok_or_else(|| LIMIT_EXCEEDED.to_owned())
+        })?;
+    let history = verify_backup_history(
+        path,
+        manifest.history.root.as_ref(),
+        HistoryLimits {
+            max_nodes: ITEM_LIMIT,
+            max_total_bytes: total_bytes.max(1),
+        },
+    )
+    .map_err(|error| {
+        format!(
+            "バックアップv2の音声履歴を検証できません（{:?}）。",
+            error.kind
+        )
+    })?;
+    if history.closure().objects != manifest.history.objects
+        || history.closure().total_bytes != total_bytes
+    {
+        return Err(INVALID_CONTENT.to_owned());
+    }
+
+    // Exactly one observer boundary, after content verification and before any
+    // final metadata reread. The production observer never mutates the source.
+    before_metadata_recheck()?;
+    recheck_v2_file(&deck_path, crate::commit::DECK_LIMIT, &deck_bytes)?;
+    recheck_v2_file(
+        &progress_path,
+        crate::commit::PROGRESS_LIMIT,
+        &progress_bytes,
+    )?;
+    Ok(VerifiedV2Content {
+        deck_sha256,
+        progress_sha256,
+        deck,
+        progress,
+        history,
+        assets,
+        omissions: manifest.omissions.clone(),
+    })
+}
+
+fn check_v2_metadata(metadata: &fs::Metadata, directory: bool) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if metadata.file_attributes() & 0x400 != 0 {
+            return Err(UNSAFE_PATH.to_owned());
+        }
+    }
+    if metadata.file_type().is_symlink()
+        || (directory && !metadata.is_dir())
+        || (!directory && !metadata.is_file())
+    {
+        return Err(UNSAFE_PATH.to_owned());
+    }
+    Ok(())
+}
+
+fn check_v2_directories(path: &Path) -> Result<(), String> {
+    let absolute = std::path::absolute(path).map_err(|_| READ_FAILED.to_owned())?;
+    for ancestor in absolute.ancestors().collect::<Vec<_>>().into_iter().rev() {
+        let metadata = fs::symlink_metadata(ancestor).map_err(|_| READ_FAILED.to_owned())?;
+        check_v2_metadata(&metadata, true)?;
+    }
+    Ok(())
+}
+
+fn check_v2_file(path: &Path, limit: u64) -> Result<(), String> {
+    let parent = path.parent().ok_or_else(|| UNSAFE_PATH.to_owned())?;
+    check_v2_directories(parent)?;
+    let metadata = fs::symlink_metadata(path).map_err(|_| READ_FAILED.to_owned())?;
+    check_v2_metadata(&metadata, false)?;
+    if metadata.len() > limit {
+        return Err(LIMIT_EXCEEDED.to_owned());
+    }
+    Ok(())
+}
+
+fn open_v2_file(path: &Path, limit: u64) -> Result<fs::File, String> {
+    check_v2_file(path, limit)?;
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        // Open a replaced leaf itself rather than following a reparse target.
+        options.custom_flags(0x0020_0000); // FILE_FLAG_OPEN_REPARSE_POINT
+    }
+    let file = options.open(path).map_err(|_| READ_FAILED.to_owned())?;
+    let opened = file.metadata().map_err(|_| READ_FAILED.to_owned())?;
+    check_v2_metadata(&opened, false)?;
+    if opened.len() > limit {
+        return Err(LIMIT_EXCEEDED.to_owned());
+    }
+    check_v2_file(path, limit)?;
+    Ok(file)
+}
+
+fn read_v2_file(path: &Path, limit: u64) -> Result<Vec<u8>, String> {
+    let file = open_v2_file(path, limit)?;
+    let mut bytes = Vec::new();
+    file.take(limit + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| READ_FAILED.to_owned())?;
+    if bytes.len() as u64 > limit {
+        return Err(LIMIT_EXCEEDED.to_owned());
+    }
+    Ok(bytes)
+}
+
+fn recheck_v2_file(path: &Path, limit: u64, expected: &[u8]) -> Result<(), String> {
+    // Compare exact bytes in bounded chunks; do not retain a second large raw.
+    let mut file = open_v2_file(path, limit)?.take(limit + 1);
+    let mut buffer = [0u8; 8192];
+    let mut offset = 0usize;
+    loop {
+        let count = file.read(&mut buffer).map_err(|_| READ_FAILED.to_owned())?;
+        if count == 0 {
+            return if offset == expected.len() {
+                Ok(())
+            } else {
+                Err(SNAPSHOT_CHANGED.to_owned())
+            };
+        }
+        let end = offset + count;
+        if expected.get(offset..end) != Some(&buffer[..count]) {
+            return Err(SNAPSHOT_CHANGED.to_owned());
+        }
+        offset = end;
+    }
+}
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1341,5 +1626,228 @@ mod wire_contract_tests {
         roundtrip(&valid);
         rejected(&invalid, "repeat invalid attempt");
         roundtrip(&valid);
+    }
+}
+
+#[cfg(all(test, windows))]
+mod verification_snapshot_tests {
+    // AH-AC16 / I3-V3 / design-i3-verify-notes §2. Independent minimal bundle;
+    // inject only after validation, immediately before final raw rereads.
+    use super::verify_v2_with_observer;
+    use crate::{assets, model};
+    use serde_json::json;
+    use std::{
+        cell::{Cell, RefCell},
+        collections::BTreeMap,
+        fs,
+        path::{Path, PathBuf},
+        sync::atomic::{AtomicU64, Ordering},
+        time::{SystemTime, UNIX_EPOCH},
+    };
+
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    struct Fixture {
+        base: PathBuf,
+        source: PathBuf,
+    }
+    impl Fixture {
+        fn new() -> Self {
+            let nonce = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            let base = std::env::temp_dir().join(format!(
+                "ww5-v3-snapshot-{}-{nonce}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            fs::create_dir(&base).expect("unique isolated snapshot fixture");
+            let source = base.join("source");
+            fs::create_dir(&source).unwrap();
+            fs::create_dir(base.join("host")).unwrap();
+            // No Storage is open: app.lock is included without Windows OS33.
+            fs::write(base.join("host/app.lock"), b"synthetic lock sentinel").unwrap();
+            fs::write(base.join("host/record"), b"preserve adjacent host").unwrap();
+            let progress=br#"{"version":2,"settings":{},"memories":{},"reviews":[],"suspended":[],"ai_calls":{},"study_seconds":{},"audio_history":null}"#;
+            let _: crate::store::Progress =
+                serde_json::from_slice(progress).expect("typed fixture premise");
+            model::parse_deck(model::BUILTIN_DECK).expect("deck fixture premise");
+            fs::write(source.join("custom.tsv"), model::BUILTIN_DECK).unwrap();
+            fs::write(source.join("progress.json"), progress).unwrap();
+            let manifest = json!({"version":2,"deck_sha256":assets::sha256(model::BUILTIN_DECK.as_bytes()).unwrap(),"progress_sha256":assets::sha256(progress).unwrap(),"assets":[],"history":{"root":null,"objects":[]},"omissions":{"runtime":{"status":"not_observed"},"recovery":{"status":"not_observed"}}});
+            fs::write(
+                source.join("learning-backup.json"),
+                serde_json::to_vec(&manifest).unwrap(),
+            )
+            .unwrap();
+            Self { base, source }
+        }
+    }
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.base);
+        }
+    }
+    fn ledger(base: &Path) -> BTreeMap<PathBuf, Option<Vec<u8>>> {
+        fn visit(base: &Path, dir: &Path, out: &mut BTreeMap<PathBuf, Option<Vec<u8>>>) {
+            for item in fs::read_dir(dir).unwrap() {
+                let path = item.unwrap().path();
+                let meta = fs::symlink_metadata(&path).unwrap();
+                assert!(
+                    !meta.file_type().is_symlink(),
+                    "snapshot fixture contains no links"
+                );
+                let relative = path.strip_prefix(base).unwrap().to_owned();
+                if meta.is_dir() {
+                    out.insert(relative, None);
+                    visit(base, &path, out);
+                } else {
+                    out.insert(relative, Some(fs::read(path).unwrap()));
+                }
+            }
+        }
+        let mut result = BTreeMap::new();
+        visit(base, base, &mut result);
+        result
+    }
+    fn replacing(file: &str) {
+        let fixture = Fixture::new();
+        let before = ledger(&fixture.base);
+        let calls = Cell::new(0);
+        let injected = RefCell::new(None);
+        let result = verify_v2_with_observer(fixture.source.clone(), |source| {
+            calls.set(calls.get() + 1);
+            assert_eq!(source, fixture.source);
+            let path = source.join(file);
+            let original = fs::read(&path).unwrap();
+            let mut altered = original.clone();
+            altered.push(b'\n');
+            // Same decoded value/deck, different exact bytes; do not update hashes.
+            if file == "custom.tsv" {
+                assert_eq!(
+                    model::deck_text(
+                        &model::parse_deck(std::str::from_utf8(&original).unwrap()).unwrap()
+                    ),
+                    model::deck_text(
+                        &model::parse_deck(std::str::from_utf8(&altered).unwrap()).unwrap()
+                    )
+                );
+            } else {
+                assert_eq!(
+                    serde_json::from_slice::<serde_json::Value>(&original).unwrap(),
+                    serde_json::from_slice::<serde_json::Value>(&altered).unwrap()
+                );
+            }
+            fs::write(path, altered).unwrap();
+            *injected.borrow_mut() = Some(ledger(&fixture.base));
+        });
+        assert_eq!(
+            calls.get(),
+            1,
+            "observer must reach the final-recheck boundary exactly once"
+        );
+        let injected = injected
+            .into_inner()
+            .expect("injection must actually execute");
+        assert_ne!(injected, before);
+        assert!(
+            result.is_err(),
+            "exact raw replacement of {file} must be refused"
+        );
+        assert_eq!(
+            ledger(&fixture.base),
+            injected,
+            "validator adds no writes after injection"
+        );
+    }
+    #[test]
+    fn manifest_equivalent_json_replacement_is_refused() {
+        replacing("learning-backup.json");
+    }
+    #[test]
+    fn deck_equivalent_text_replacement_is_refused() {
+        replacing("custom.tsv");
+    }
+    #[test]
+    fn progress_equivalent_json_replacement_is_refused() {
+        replacing("progress.json");
+    }
+    #[test]
+    fn unchanged_snapshot_calls_observer_once_and_preserves_all_bytes() {
+        let fixture = Fixture::new();
+        let before = ledger(&fixture.base);
+        let calls = Cell::new(0);
+        let result = verify_v2_with_observer(fixture.source.clone(), |source| {
+            calls.set(calls.get() + 1);
+            assert_eq!(source, fixture.source);
+            assert_eq!(ledger(&fixture.base), before);
+        });
+        assert_eq!(calls.get(), 1);
+        assert!(result.is_ok());
+        assert_eq!(ledger(&fixture.base), before);
+    }
+    #[test]
+    fn initial_content_damage_refuses_without_invoking_final_recheck_observer() {
+        let fixture = Fixture::new();
+        fs::write(fixture.source.join("progress.json"), b"{}").unwrap();
+        let before = ledger(&fixture.base);
+        let calls = Cell::new(0);
+        let result =
+            verify_v2_with_observer(fixture.source.clone(), |_| calls.set(calls.get() + 1));
+        assert!(result.is_err());
+        assert_eq!(calls.get(), 0);
+        assert_eq!(ledger(&fixture.base), before);
+    }
+
+    #[test]
+    fn seven_asset_kinds_use_exact_handwritten_leaf_names_and_verify_real_files() {
+        use crate::assets::{AssetKind, AssetRef};
+        let fixture = Fixture::new();
+        let asset_directory = fixture.source.join("assets");
+        fs::create_dir(&asset_directory).unwrap();
+        // Extension expectations come from the existing saved-file contract,
+        // never from filename() or AssetStore::put when constructing the files.
+        let cases: [(AssetKind, &str, &[u8]); 7] = [
+            (AssetKind::AudioWav, "wav", b"RIFF\x04\0\0\0WAVE"),
+            (
+                AssetKind::ImagePng,
+                "png",
+                b"\x89PNG\r\n\x1a\nsynthetic png",
+            ),
+            (AssetKind::ImageBmp, "bmp", b"BMsynthetic bmp"),
+            (AssetKind::ImageGif, "gif", b"GIF87asynthetic gif"),
+            (AssetKind::ImageJpeg, "jpg", b"\xff\xd8\xffsynthetic jpeg"),
+            (AssetKind::InkJson, "json", br#"{"strokes":[]}"#),
+            (AssetKind::FileBlob, "bin", b"synthetic detached file"),
+        ];
+        let mut references = Vec::new();
+        for (kind, extension, bytes) in cases {
+            let reference = AssetRef {
+                id: assets::sha256(bytes).unwrap(),
+                kind,
+                bytes: bytes.len() as u64,
+            };
+            reference
+                .validate()
+                .expect("valid handwritten asset reference");
+            let expected_leaf = format!("{}.{extension}", reference.id);
+            fs::write(asset_directory.join(&expected_leaf), bytes).unwrap();
+            assert_eq!(
+                reference.filename(),
+                expected_leaf,
+                "exact leaf for {kind:?}"
+            );
+            references.push(reference);
+        }
+        let marker = fixture.source.join("learning-backup.json");
+        let mut manifest: serde_json::Value =
+            serde_json::from_slice(&fs::read(&marker).unwrap()).unwrap();
+        manifest["assets"] = serde_json::to_value(&references).unwrap();
+        fs::write(marker, serde_json::to_vec(&manifest).unwrap()).unwrap();
+        let before = ledger(&fixture.base);
+        let verified =
+            super::verify_v2(fixture.source.clone()).expect("all seven exact asset leaves");
+        assert_eq!(verified.media_count(), 7);
+        assert_eq!(ledger(&fixture.base), before);
     }
 }

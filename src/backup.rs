@@ -1,6 +1,11 @@
 //! Explicit learning-data backup: deck, progress, source snapshots and all media originals.
 mod v2;
 
+pub use v2::{
+    verify_v2, BackupOmissions, RecoveryCoverage, RecoveryDiagnosticCode, RecoveryNotice,
+    RecoveryNoticeState, RecoveryObservation, RuntimeObservation, VerifiedBackupV2,
+};
+
 use crate::{
     assets::{sha256, AssetRef, AssetStore},
     model::{self, Entry},
@@ -42,6 +47,17 @@ const DEFAULT_LIMITS: Limits = Limits {
 
 pub fn verify_references(root: &Path, progress: &Progress) -> Result<(), String> {
     let store = AssetStore::new(root.to_owned());
+    let mut seen = std::collections::HashSet::new();
+    for reference in referenced_assets(progress) {
+        let reference = reference?;
+        if seen.insert((reference.id.clone(), reference.kind, reference.bytes)) {
+            store.read(reference)?;
+        }
+    }
+    Ok(())
+}
+
+fn referenced_assets(progress: &Progress) -> impl Iterator<Item = Result<&AssetRef, String>> {
     let chats = progress.chats.iter().flat_map(|c| {
         c.draft_attachments
             .iter()
@@ -56,19 +72,15 @@ pub fn verify_references(root: &Path, progress: &Progress) -> Result<(), String>
                 .iter()
                 .flat_map(|s| s.exchange.attachments.iter())
         });
-    let mut seen = std::collections::HashSet::new();
-    for a in chats.chain(sources) {
-        a.validate()?;
-        for r in std::iter::once(&a.original)
-            .chain(a.image.iter())
-            .chain(a.background.iter())
-        {
-            if seen.insert((r.id.clone(), r.kind, r.bytes)) {
-                store.read(r)?;
-            }
-        }
-    }
-    Ok(())
+    chats.chain(sources).flat_map(|attachment| {
+        std::iter::once(attachment.validate().map(|_| &attachment.original)).chain(
+            attachment
+                .image
+                .iter()
+                .chain(attachment.background.iter())
+                .map(Ok),
+        )
+    })
 }
 pub fn export(root: &Path, dest: &Path, deck: &[Entry], progress: &Progress) -> Result<(), String> {
     export_with_limits(root, dest, deck, progress, DEFAULT_LIMITS)
