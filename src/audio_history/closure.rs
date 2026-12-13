@@ -13,7 +13,7 @@ use crate::assets::{AssetKind, AssetRef, AssetStore};
 
 pub(super) const ORIGINAL_CAP: u64 = 6 * 1024 * 1024;
 pub(super) const REPORT_CAP: u64 = 2 * 1024 * 1024;
-const ROOT_CAP: u64 = 8 * 1024 * 1024;
+pub(super) const ROOT_CAP: u64 = 8 * 1024 * 1024;
 const TRIAL_CAP: u64 = 256 * 1024;
 pub(super) const DOCUMENT_CAP: u64 = 12 * 1024 * 1024;
 
@@ -78,6 +78,7 @@ pub(super) struct ReadSession<'r, 's> {
     objects: BTreeMap<Sha256, BlobRef>,
     verified_bytes: BTreeSet<Sha256>,
     total_bytes: u64,
+    session_budget_exhausted: bool,
 }
 
 impl<'r, 's> ReadSession<'r, 's> {
@@ -87,7 +88,12 @@ impl<'r, 's> ReadSession<'r, 's> {
             objects: BTreeMap::new(),
             verified_bytes: BTreeSet::new(),
             total_bytes: 0,
+            session_budget_exhausted: false,
         }
+    }
+
+    pub(super) fn session_budget_exhausted(&self) -> bool {
+        self.session_budget_exhausted
     }
 
     fn account(&mut self, reference: &BlobRef, cap: u64) -> Result<(), HistoryError> {
@@ -101,10 +107,14 @@ impl<'r, 's> ReadSession<'r, 's> {
         let total = self
             .total_bytes
             .checked_add(reference.bytes)
-            .ok_or_else(|| error(HistoryErrorKind::LimitExceeded))?;
+            .ok_or_else(|| {
+                self.session_budget_exhausted = true;
+                error(HistoryErrorKind::LimitExceeded)
+            })?;
         if self.objects.len() >= self.reader.limits.max_nodes
             || total > self.reader.limits.max_total_bytes
         {
+            self.session_budget_exhausted = true;
             return Err(error(HistoryErrorKind::LimitExceeded));
         }
         self.objects
@@ -169,7 +179,7 @@ impl<'r, 's> ReadSession<'r, 's> {
         Ok(document)
     }
 
-    fn original(&mut self, reference: &BlobRef) -> Result<(), HistoryError> {
+    pub(super) fn original(&mut self, reference: &BlobRef) -> Result<(), HistoryError> {
         self.account(reference, ORIGINAL_CAP)?;
         if !self.verified_bytes.contains(&reference.sha256) {
             self.bytes(reference, ORIGINAL_CAP)?;
@@ -177,14 +187,21 @@ impl<'r, 's> ReadSession<'r, 's> {
         Ok(())
     }
 
-    fn trial(&mut self, reference: &BlobRef, id: &TrialId) -> Result<TrialRevision, HistoryError> {
+    pub(super) fn trial(
+        &mut self,
+        reference: &BlobRef,
+        id: &TrialId,
+    ) -> Result<TrialRevision, HistoryError> {
         let trial: TrialRevision = self.document(reference, TRIAL_CAP)?;
         related(&trial.id == id)?;
         check_trial(&trial)?;
         Ok(trial)
     }
 
-    fn previous(&mut self, current: &TrialRevision) -> Result<Option<TrialRevision>, HistoryError> {
+    pub(super) fn previous(
+        &mut self,
+        current: &TrialRevision,
+    ) -> Result<Option<TrialRevision>, HistoryError> {
         let Some(reference) = &current.previous else {
             return Ok(None);
         };
