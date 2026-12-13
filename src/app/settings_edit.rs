@@ -2,6 +2,283 @@
 use super::*;
 use wordweave5::store::Settings;
 
+#[cfg(test)]
+pub(in crate::app) mod i2_history_settings {
+    use super::*;
+    use std::{collections::BTreeMap, fs, path::Path};
+    use wordweave5::audio_history::{BlobRef, HistoryReader, RootRef, Sha256};
+
+    const ROOT_A: &[u8] =
+        br#"{"schema_version":1,"revision":0,"next_save_sequence":1,"trials":{},"receipts":{}}"#;
+    const SHA_A: &str = "ad4eb5ad867a175c2c85b92de9486ce9a68e76af08b36e1a5e44433670f7f7f0";
+    const SHA_B: &str = "7852cc9a55f3f85fdfba7b2edb9ecdf814cf35787df7fe13fd6ac2b85b73af97";
+    const PENDING: &str = "pending-material-commit.json";
+
+    pub(in crate::app) fn history(stale: bool) -> RootRef {
+        RootRef::new(BlobRef {
+            sha256: Sha256::parse(if stale { SHA_B } else { SHA_A }).unwrap(),
+            bytes: 82,
+        })
+    }
+
+    pub(in crate::app) fn value(progress: &Progress) -> serde_json::Value {
+        serde_json::to_value(progress).unwrap()
+    }
+
+    pub(in crate::app) fn tree(dir: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
+        fn walk(base: &Path, dir: &Path, out: &mut BTreeMap<PathBuf, Vec<u8>>) {
+            for entry in fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.file_name().unwrap() == "app.lock" {
+                    continue;
+                }
+                let relative = path.strip_prefix(base).unwrap().to_owned();
+                if path.is_dir() {
+                    out.insert(relative, Vec::new());
+                    walk(base, &path, out);
+                } else {
+                    out.insert(relative, fs::read(path).unwrap());
+                }
+            }
+        }
+        let mut out = BTreeMap::new();
+        walk(dir, dir, &mut out);
+        out
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    pub(in crate::app) enum Refusal {
+        Pending,
+        CorruptRoot,
+    }
+
+    pub(in crate::app) struct Fixture {
+        pub ctx: egui::Context,
+        pub app: WordApp,
+        pub root: PathBuf,
+    }
+
+    impl Fixture {
+        pub fn new(stale_b: bool) -> Self {
+            let (ctx, app, root) = harness_tests::fixture();
+            let mut fixture = Self { ctx, app, root };
+            let dir = fixture.dir();
+            fs::create_dir_all(dir.join("audio-history/assets")).unwrap();
+            fs::write(
+                dir.join(format!("audio-history/assets/{SHA_A}.bin")),
+                ROOT_A,
+            )
+            .unwrap();
+            let mut disk = fixture.app.progress.clone();
+            disk.audio_history = Some(history(false));
+            disk.chats[0].draft = "disk-only draft".into();
+            fs::write(
+                dir.join("progress.json"),
+                serde_json::to_vec(&disk).unwrap(),
+            )
+            .unwrap();
+            fs::write(dir.join("custom.tsv"), model::deck_text(&fixture.app.deck)).unwrap();
+            let closure = HistoryReader::new(fixture.app.storage.as_ref().unwrap())
+                .verify_closure(&history(false))
+                .expect("fixture: handwritten A must be a valid closure");
+            assert_eq!(closure.total_bytes, 82);
+            assert_eq!(closure.objects, vec![history(false).as_blob().clone()]);
+            let app = &mut fixture.app;
+            app.progress.audio_history = stale_b.then(|| history(true));
+            app.progress.settings.topic = "unsaved topic sentinel".into();
+            app.progress.chats[0].draft = "未送信の合成下書き".into();
+            app.progress.chats[0].memo = "合成の会話メモ".into();
+            app.progress
+                .japanese_drafts
+                .insert("i2-sentinel".into(), "未保存の日本語".into());
+            app.progress.study_seconds.insert("2026-01-02".into(), 43);
+            app.progress.ai_calls.insert("2026-01-02".into(), 3);
+            app.progress.material_draft = Some(harness_tests::material_ui_draft(app));
+            app.progress
+                .validate()
+                .expect("fixture: valid unsaved fields");
+            app.dirty = true;
+            app.message = "not saved yet".into();
+            app.last_save = Instant::now() - Duration::from_secs(60);
+            fixture
+        }
+
+        pub fn dir(&self) -> PathBuf {
+            self.root.join("data")
+        }
+
+        pub fn block(&self, refusal: Refusal) {
+            match refusal {
+                Refusal::Pending => fs::write(
+                    self.dir().join(PENDING),
+                    b"synthetic pending: do not recover",
+                )
+                .unwrap(),
+                Refusal::CorruptRoot => fs::write(
+                    self.dir().join(format!("audio-history/assets/{SHA_A}.bin")),
+                    b"corrupt root",
+                )
+                .unwrap(),
+            }
+        }
+
+        pub fn repair(&self, refusal: Refusal) {
+            match refusal {
+                Refusal::Pending => fs::remove_file(self.dir().join(PENDING)).unwrap(),
+                Refusal::CorruptRoot => fs::write(
+                    self.dir().join(format!("audio-history/assets/{SHA_A}.bin")),
+                    ROOT_A,
+                )
+                .unwrap(),
+            }
+        }
+
+        pub fn assert_saved(&self, expected: &Progress) {
+            let mut expected = expected.clone();
+            expected.audio_history = Some(history(false));
+            let disk = self.app.storage.as_ref().unwrap().read_progress().unwrap();
+            assert_eq!(
+                value(&disk),
+                value(&expected),
+                "disk must keep A and the requested nonhistory changes"
+            );
+            assert_eq!(
+                fs::read(self.dir().join(format!("audio-history/assets/{SHA_A}.bin"))).unwrap(),
+                ROOT_A
+            );
+            assert!(!self.app.dirty);
+            assert!(self.app.fatal.is_none());
+            assert_eq!(
+                value(&self.app.progress),
+                value(&expected),
+                "UI must adopt saved A instead of stale None/B"
+            );
+        }
+    }
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            drop(self.app.storage.take());
+            if let Err(error) = fs::remove_dir_all(&self.root) {
+                if std::thread::panicking() {
+                    eprintln!("I2b-S fixture retained at {}: {error}", self.root.display());
+                } else {
+                    panic!("owned fixture cleanup failed: {error}");
+                }
+            }
+        }
+    }
+
+    // Saving settings/colors already credits elapsed study time even on failure.
+    // The expected +7 seconds is independent of credit_time's implementation.
+    pub(in crate::app) fn pending_credit(app: &mut WordApp) -> Progress {
+        app.progress.study_seconds.insert(today(), 20);
+        app.session = Some(Session {
+            review_start: app.progress.reviews.len(),
+            queue: VecDeque::new(),
+            elapsed: Duration::from_secs(11),
+            budget: Duration::from_secs(300),
+            paused: true,
+            completed: 0,
+            credited: 4,
+            introduced: BTreeMap::new(),
+        });
+        let mut expected = app.progress.clone();
+        expected.study_seconds.insert(today(), 27);
+        expected
+    }
+
+    fn edit(f: &mut Fixture) -> Progress {
+        let app = &mut f.app;
+        app.begin_settings_edit();
+        app.settings_editor.draft.minutes = 18;
+        app.settings_editor.draft.font_scale = 1.1;
+        app.preview_settings_zoom(&f.ctx, 1.1);
+        // An unrelated playback preference changed after the editor opened.
+        app.progress.settings.speech_volume = 0.3;
+        let mut expected = app.progress.clone();
+        expected.settings.minutes = 18;
+        expected.settings.font_scale = 1.1;
+        expected
+    }
+
+    fn save_success(stale_b: bool) {
+        let mut f = Fixture::new(stale_b);
+        let expected = edit(&mut f);
+        let old_save = f.app.last_save;
+        f.app.save_settings(&f.ctx).unwrap();
+        assert!(!f.app.settings_changed());
+        assert_eq!(f.app.settings_editor.draft, expected.settings);
+        assert!(f.app.last_save > old_save);
+        f.assert_saved(&expected);
+    }
+
+    fn save_failure(refusal: Refusal) {
+        let mut f = Fixture::new(true);
+        edit(&mut f);
+        let credited = pending_credit(&mut f.app);
+        let draft = f.app.settings_editor.draft.clone();
+        let baseline = f.app.settings_editor.baseline.clone();
+        let zoom = f.ctx.zoom_factor();
+        let old_save = f.app.last_save;
+        let message = f.app.message.clone();
+        f.block(refusal);
+        let before = tree(&f.dir());
+        assert!(f.app.save_settings(&f.ctx).is_err(), "{refusal:?}");
+        assert_eq!(
+            tree(&f.dir()),
+            before,
+            "rejected save must not recover or rewrite disk"
+        );
+        assert_eq!(value(&f.app.progress), value(&credited));
+        assert_eq!(f.app.session.as_ref().unwrap().credited, 11);
+        assert_eq!(f.app.settings_editor.draft, draft);
+        assert_eq!(f.app.settings_editor.baseline, baseline);
+        assert!(f.app.settings_changed() && f.app.dirty);
+        assert_eq!(f.ctx.zoom_factor(), zoom);
+        assert_eq!(f.app.last_save, old_save);
+        assert_eq!(f.app.message, message);
+        f.repair(refusal);
+        let mut expected = credited;
+        expected.settings.minutes = 18;
+        expected.settings.font_scale = 1.1;
+        f.app.save_settings(&f.ctx).unwrap();
+        assert!(!f.app.settings_changed());
+        f.assert_saved(&expected); // Retry must not double-credit the seven seconds.
+    }
+
+    #[test]
+    fn t02_settings_none_adopts_a() {
+        save_success(false);
+    }
+    #[test]
+    fn t02_settings_b_adopts_a() {
+        save_success(true);
+    }
+    #[test]
+    fn t02_settings_pending_retains_draft_and_retries() {
+        save_failure(Refusal::Pending);
+    }
+    #[test]
+    fn t02_settings_corrupt_retains_draft_and_retries() {
+        save_failure(Refusal::CorruptRoot);
+    }
+    #[test]
+    fn t02_settings_cancel_keeps_history_and_nonhistory_unsaved_fields() {
+        let mut f = Fixture::new(true);
+        edit(&mut f);
+        // Normal settings rendering synchronizes external playback preferences.
+        f.app.begin_settings_edit();
+        let before = value(&f.app.progress);
+        let disk = tree(&f.dir());
+        f.app.cancel_settings(&f.ctx);
+        assert!(!f.app.settings_changed());
+        assert_eq!(f.app.settings_editor.draft, f.app.progress.settings);
+        assert_eq!(value(&f.app.progress), before);
+        assert_eq!(tree(&f.dir()), disk);
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(super) enum Destination {
     Page(Page),
@@ -266,10 +543,11 @@ impl WordApp {
             &self.progress.settings,
         );
         next.validate()?;
-        self.storage
+        let next = self
+            .storage
             .as_ref()
             .ok_or("保存先がありません。")?
-            .save(&next)?;
+            .save_progress(&next)?;
         // Commit only after persistence succeeds; retry/cancel retain the draft on failure.
         self.progress = next;
         self.dirty = false;

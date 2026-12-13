@@ -1,6 +1,119 @@
 use super::*;
 use wordweave5::store::{Settings, TintChoice};
 
+#[cfg(test)]
+mod i2_history_settings {
+    use super::*;
+    use crate::app::settings_edit::i2_history_settings::{
+        pending_credit, tree, value, Fixture, Refusal,
+    };
+
+    fn edit(f: &mut Fixture) -> Progress {
+        f.app.begin_color_editor();
+        let editor = f.app.color_editor.as_mut().unwrap();
+        editor.draft.page = TintChoice {
+            rgb: [13, 71, 93],
+            depth: 29,
+        };
+        editor.draft.input = TintChoice {
+            rgb: [191, 17, 61],
+            depth: 42,
+        };
+        editor.page_hex = "#0D475D".into();
+        editor.input_hex = "#BF113D".into();
+        editor.page_depth_text = "29".into();
+        editor.input_depth_text = "42".into();
+        let mut expected = f.app.progress.clone();
+        expected.settings.page_tint = editor.draft.page;
+        expected.settings.input_tint = editor.draft.input;
+        expected
+    }
+
+    fn save_success(stale_b: bool) {
+        let mut f = Fixture::new(stale_b);
+        let expected = edit(&mut f);
+        let old_save = f.app.last_save;
+        f.app.save_color_editor().unwrap();
+        assert!(f.app.color_editor.is_none());
+        assert!(f.app.last_save > old_save);
+        f.assert_saved(&expected);
+    }
+
+    fn save_failure(refusal: Refusal) {
+        let mut f = Fixture::new(true);
+        let colors = edit(&mut f).settings;
+        let credited = pending_credit(&mut f.app);
+        let preview = f.app.effective_tint();
+        let baseline = f.app.color_editor.as_ref().unwrap().baseline;
+        let old_save = f.app.last_save;
+        let message = f.app.message.clone();
+        f.block(refusal);
+        let before = tree(&f.dir());
+        assert!(f.app.save_color_editor().is_err(), "{refusal:?}");
+        assert_eq!(tree(&f.dir()), before);
+        assert_eq!(value(&f.app.progress), value(&credited));
+        assert_eq!(f.app.session.as_ref().unwrap().credited, 11);
+        assert_eq!(f.app.effective_tint(), preview);
+        let editor = f
+            .app
+            .color_editor
+            .as_ref()
+            .expect("failed save keeps editor open");
+        assert_eq!(editor.baseline, baseline);
+        assert_eq!(
+            (
+                &*editor.page_hex,
+                &*editor.input_hex,
+                &*editor.page_depth_text,
+                &*editor.input_depth_text
+            ),
+            ("#0D475D", "#BF113D", "29", "42")
+        );
+        assert!(editor.dirty() && f.app.dirty);
+        assert_eq!(f.app.last_save, old_save);
+        assert_eq!(f.app.message, message);
+        f.repair(refusal);
+        let mut expected = credited;
+        expected.settings.page_tint = colors.page_tint;
+        expected.settings.input_tint = colors.input_tint;
+        f.app.save_color_editor().unwrap();
+        assert!(f.app.color_editor.is_none());
+        f.assert_saved(&expected);
+    }
+
+    #[test]
+    fn t02_color_none_adopts_a() {
+        save_success(false);
+    }
+    #[test]
+    fn t02_color_b_adopts_a() {
+        save_success(true);
+    }
+    #[test]
+    fn t02_color_pending_keeps_preview_and_retries() {
+        save_failure(Refusal::Pending);
+    }
+    #[test]
+    fn t02_color_corrupt_keeps_preview_and_retries() {
+        save_failure(Refusal::CorruptRoot);
+    }
+    #[test]
+    fn t02_color_cancel_keeps_history_and_nonhistory_unsaved_fields() {
+        let mut f = Fixture::new(true);
+        edit(&mut f);
+        let before = value(&f.app.progress);
+        let disk = tree(&f.dir());
+        f.app.cancel_color_editor();
+        assert!(f.app.color_editor.is_none());
+        assert_eq!(
+            f.app.effective_tint(),
+            ColorChoices::from_settings(&f.app.progress.settings)
+        );
+        assert_eq!(value(&f.app.progress), before);
+        assert_eq!(tree(&f.dir()), disk);
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct ColorChoices {
     pub page: TintChoice,
@@ -237,10 +350,11 @@ impl WordApp {
         next.settings.page_tint = draft.page;
         next.settings.input_tint = draft.input;
         next.validate()?;
-        self.storage
+        let next = self
+            .storage
             .as_ref()
             .ok_or("保存先がありません。")?
-            .save(&next)?;
+            .save_progress(&next)?;
         self.progress = next;
         self.dirty = false;
         self.last_save = Instant::now();
