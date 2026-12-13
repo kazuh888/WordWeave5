@@ -4,6 +4,435 @@ use wordweave5::{
     chat::Attachment,
 };
 
+#[cfg(test)]
+mod i2_history_chat {
+    use super::*;
+    use crate::app::settings_edit::i2_history_settings::{tree, value, Fixture, Refusal};
+    use std::{collections::BTreeMap, fs};
+
+    #[derive(Clone, Copy, Debug)]
+    enum Route {
+        Recording,
+        File,
+        Ink,
+        Detach,
+    }
+
+    struct Case {
+        f: Fixture,
+        route: Route,
+        expected: Progress,
+        source: PathBuf,
+        wav: Vec<u8>,
+        ink_files: (Vec<u8>, Vec<u8>, Vec<u8>),
+        expected_assets: BTreeMap<PathBuf, Vec<u8>>,
+    }
+
+    fn wav(sample: i16) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        let mut writer = hound::WavWriter::new(
+            std::io::Cursor::new(&mut bytes),
+            hound::WavSpec {
+                channels: 1,
+                sample_rate: 16_000,
+                bits_per_sample: 16,
+                sample_format: hound::SampleFormat::Int,
+            },
+        )
+        .unwrap();
+        for _ in 0..160 {
+            writer.write_sample(sample).unwrap();
+        }
+        writer.finalize().unwrap();
+        bytes
+    }
+
+    fn reference(kind: AssetKind, bytes: &[u8]) -> AssetRef {
+        AssetRef {
+            id: wordweave5::assets::sha256(bytes).unwrap(),
+            kind,
+            bytes: bytes.len() as u64,
+        }
+    }
+
+    fn expected_asset(
+        assets: &mut BTreeMap<PathBuf, Vec<u8>>,
+        kind: AssetKind,
+        bytes: &[u8],
+    ) -> AssetRef {
+        let reference = reference(kind, bytes);
+        let extension = match kind {
+            AssetKind::AudioWav => "wav",
+            AssetKind::FileBlob => "bin",
+            AssetKind::InkJson => "json",
+            AssetKind::ImagePng => "png",
+            _ => unreachable!("this fixture uses four asset formats"),
+        };
+        assets.insert(
+            PathBuf::from(format!("{}.{}", reference.id, extension)),
+            bytes.to_vec(),
+        );
+        reference
+    }
+
+    fn attachment(original: AssetRef, name: Option<&str>, text: &str) -> Attachment {
+        Attachment {
+            original,
+            image: None,
+            background: None,
+            file_name: name.map(str::to_owned),
+            source_text: text.into(),
+            transcript: None,
+        }
+    }
+
+    impl Case {
+        fn new(stale_b: bool, route: Route) -> Self {
+            let mut f = Fixture::new(stale_b);
+            let store = f.app.asset_store().unwrap();
+            let keep = store
+                .put(AssetKind::FileBlob, b"existing attachment must survive")
+                .expect("fixture: existing file asset");
+            let old_audio = store
+                .put(AssetKind::AudioWav, &wav(0))
+                .expect("fixture: existing audio asset");
+            f.app.progress.chats[0].draft_attachments = vec![
+                attachment(keep, Some("keep.txt"), "keep.txt"),
+                attachment(old_audio, Some("keep.wav"), "keep.wav"),
+            ];
+            // Preserve unrelated pending input while each consumer edits its own field.
+            let wav = wav(9);
+            f.app.unsaved_chat_audio = Some((f.app.progress.chats[0].id.clone(), wav.clone()));
+            f.app.annotation.text = "Synthetic original text kept with the ink.".into();
+            f.app.annotation.freeze(&f.ctx).unwrap();
+            f.app.annotation.strokes = vec![vec![[0.1, 0.2], [0.3, 0.4]]];
+            let ink_files = f.app.annotation.files().unwrap();
+            f.app.chat_media_open = true;
+            f.app.chat_media_table_height = 180.0;
+            let source = f.root.join("synthetic-note.txt");
+            fs::write(&source, b"selected synthetic file\r\nunchanged bytes\0").unwrap();
+            f.app
+                .progress
+                .validate()
+                .expect("fixture: valid attachment candidate");
+            let mut expected = f.app.progress.clone();
+            let mut expected_assets = tree(&f.dir().join("assets"));
+            let attachments = &mut expected.chats[0].draft_attachments;
+            match route {
+                Route::Recording => attachments.push(attachment(
+                    expected_asset(&mut expected_assets, AssetKind::AudioWav, &wav),
+                    None,
+                    "録音（音声本体は文字起こしを選んだ時だけCodexへ送信）",
+                )),
+                Route::File => attachments.push(attachment(
+                    expected_asset(
+                        &mut expected_assets,
+                        AssetKind::FileBlob,
+                        &fs::read(&source).unwrap(),
+                    ),
+                    Some("synthetic-note.txt"),
+                    "synthetic-note.txt",
+                )),
+                Route::Ink => attachments.push(Attachment {
+                    original: expected_asset(
+                        &mut expected_assets,
+                        AssetKind::InkJson,
+                        &ink_files.0,
+                    ),
+                    background: Some(expected_asset(
+                        &mut expected_assets,
+                        AssetKind::ImagePng,
+                        &ink_files.1,
+                    )),
+                    image: Some(expected_asset(
+                        &mut expected_assets,
+                        AssetKind::ImagePng,
+                        &ink_files.2,
+                    )),
+                    source_text: f.app.annotation.text.clone(),
+                    file_name: None,
+                    transcript: None,
+                }),
+                Route::Detach => {
+                    attachments.remove(0);
+                }
+            }
+            Self {
+                f,
+                route,
+                expected,
+                source,
+                wav,
+                ink_files,
+                expected_assets,
+            }
+        }
+
+        fn invoke(&mut self, retry: bool) -> bool {
+            let app = &mut self.f.app;
+            let id = app.progress.chats[0].id.clone();
+            match self.route {
+                Route::Recording if !retry => {
+                    app.save_chat_recording(&id, self.wav.clone());
+                    app.unsaved_chat_audio.is_none()
+                }
+                Route::Recording => {
+                    click(&self.f.ctx, app, "録音の保存を再試行");
+                    app.unsaved_chat_audio.is_none()
+                }
+                Route::File => app.attach_chat_file(&id, &self.source).is_ok(),
+                Route::Ink => {
+                    click(&self.f.ctx, app, "手書き画像をメッセージに添付");
+                    !app.annotation.frozen()
+                }
+                Route::Detach => {
+                    let before = app.progress.chats[0].draft_attachments.len();
+                    click(&self.f.ctx, app, "添付から削除");
+                    app.progress.chats[0].draft_attachments.len() + 1 == before
+                }
+            }
+        }
+
+        fn assert_input(&self, saved: bool) {
+            assert_eq!(
+                fs::read(&self.source).unwrap(),
+                b"selected synthetic file\r\nunchanged bytes\0"
+            );
+            if saved && matches!(self.route, Route::Recording) {
+                assert!(self.f.app.unsaved_chat_audio.is_none());
+            } else {
+                assert_eq!(
+                    self.f.app.unsaved_chat_audio,
+                    Some((self.f.app.progress.chats[0].id.clone(), self.wav.clone()))
+                );
+            }
+            if saved && matches!(self.route, Route::Ink) {
+                assert!(!self.f.app.annotation.frozen());
+                assert!(
+                    self.f.app.annotation.text.is_empty()
+                        && self.f.app.annotation.strokes.is_empty()
+                );
+            } else {
+                assert!(self.f.app.annotation.frozen());
+                assert_eq!(
+                    self.f.app.annotation.text,
+                    "Synthetic original text kept with the ink."
+                );
+                assert_eq!(self.f.app.annotation.files().unwrap(), self.ink_files);
+            }
+            assert!(
+                self.f.app.pending.is_none(),
+                "local attachment must not start a request"
+            );
+        }
+
+        fn assert_saved(&self) {
+            self.assert_input(true);
+            assert_eq!(
+                tree(&self.f.dir().join("assets")),
+                self.expected_assets,
+                "exact original/composite bytes and unrelated existing assets must survive"
+            );
+            self.f.assert_saved(&self.expected);
+        }
+    }
+
+    // Draw only the real media window: no tick/autosave may repair stale history
+    // before the attachment consumer under test gets to persist its candidate.
+    fn draw(ctx: &egui::Context, app: &mut WordApp, events: Vec<egui::Event>) -> egui::FullOutput {
+        ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1600.0, 2000.0),
+                )),
+                events,
+                ..Default::default()
+            },
+            |ctx| app.chat_media_windows(ctx, true),
+        )
+    }
+
+    fn click(ctx: &egui::Context, app: &mut WordApp, label: &str) {
+        fn rect(shape: &egui::epaint::Shape, label: &str) -> Option<egui::Rect> {
+            match shape {
+                egui::epaint::Shape::Text(text) if text.galley.text() == label => {
+                    Some(egui::Rect::from_min_size(text.pos, text.galley.size()))
+                }
+                egui::epaint::Shape::Vec(parts) => {
+                    parts.iter().find_map(|shape| rect(shape, label))
+                }
+                _ => None,
+            }
+        }
+        for _ in 0..3 {
+            draw(ctx, app, vec![]);
+        }
+        assert!(app.chat_media_open && app.fatal.is_none());
+        assert!(app.progress.chats[app.chat_selected].deleted_at.is_none());
+        if label == "手書き画像をメッセージに添付" {
+            assert!(
+                app.annotation.frozen(),
+                "fixture: ink attach requires frozen input"
+            );
+        }
+        let visible = |output: &egui::FullOutput, wanted: &str| {
+            output.shapes.iter().find_map(|shape| {
+                let rect = rect(&shape.shape, wanted)?;
+                shape.clip_rect.contains_rect(rect).then_some(rect.center())
+            })
+        };
+        let mut output = draw(ctx, app, vec![]);
+        let mut pos = visible(&output, label);
+        if pos.is_none() {
+            // The add panel is its own scroll area. Extra retained audio controls
+            // can put the ink action below its viewport even on a tall screen.
+            // Use a real wheel event over that panel, not a direct action flag.
+            let anchor = visible(&output, "添付を追加")
+                .expect("fixture: add-panel scroll anchor must be visible");
+            eprintln!("I2b-C scroll: target={label}, anchor={anchor:?}, open=true, editable=true, frozen={}", app.annotation.frozen());
+            for step in 1..=8 {
+                draw(
+                    ctx,
+                    app,
+                    vec![
+                        egui::Event::PointerMoved(anchor),
+                        egui::Event::MouseWheel {
+                            unit: egui::MouseWheelUnit::Point,
+                            delta: egui::vec2(0.0, -160.0),
+                            modifiers: egui::Modifiers::NONE,
+                        },
+                    ],
+                );
+                for _ in 0..8 {
+                    output = draw(ctx, app, vec![]);
+                }
+                pos = visible(&output, label);
+                if let Some(pos) = pos {
+                    eprintln!("I2b-C scroll: target visible after {step} wheel steps at {pos:?}");
+                    break;
+                }
+            }
+        }
+        let pos =
+            pos.unwrap_or_else(|| panic!("fixture: visible enabled media action missing: {label}"));
+        draw(
+            ctx,
+            app,
+            vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+        draw(
+            ctx,
+            app,
+            vec![egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+    }
+
+    fn success(stale_b: bool, route: Route) {
+        let mut case = Case::new(stale_b, route);
+        let history = tree(&case.f.dir().join("audio-history"));
+        assert!(case.invoke(false), "{route:?}: healthy save must succeed");
+        assert_eq!(tree(&case.f.dir().join("audio-history")), history);
+        case.assert_saved();
+    }
+
+    fn failure(route: Route, refusal: Refusal) {
+        let mut case = Case::new(true, route);
+        let before = value(&case.f.app.progress);
+        let old_save = case.f.app.last_save;
+        case.f.block(refusal);
+        let disk = tree(&case.f.dir());
+        assert!(
+            !case.invoke(false),
+            "{route:?}: rejected metadata save is not success"
+        );
+        assert_eq!(value(&case.f.app.progress), before);
+        assert!(case.f.app.dirty);
+        assert_eq!(case.f.app.last_save, old_save);
+        case.assert_input(false);
+        let after = tree(&case.f.dir());
+        // Earlier immutable asset publication is allowed; metadata and all old bytes are not.
+        for (path, bytes) in &disk {
+            assert_eq!(after.get(path), Some(bytes), "preserve {path:?}");
+        }
+        for path in after.keys().filter(|path| !disk.contains_key(*path)) {
+            assert!(
+                path.starts_with("assets"),
+                "unexpected metadata write: {path:?}"
+            );
+        }
+        assert_eq!(tree(&case.f.dir().join("assets")), case.expected_assets);
+        case.f.repair(refusal);
+        assert!(
+            case.invoke(true),
+            "{route:?}: retry must persist the retained input"
+        );
+        case.assert_saved();
+    }
+
+    #[test]
+    fn t02_recording_none_adopts_a_and_keeps_other_media() {
+        success(false, Route::Recording);
+    }
+    #[test]
+    fn t02_recording_b_adopts_a_and_keeps_other_media() {
+        success(true, Route::Recording);
+    }
+    #[test]
+    fn t02_file_none_adopts_a_and_keeps_other_media() {
+        success(false, Route::File);
+    }
+    #[test]
+    fn t02_file_b_adopts_a_and_keeps_other_media() {
+        success(true, Route::File);
+    }
+    #[test]
+    fn t02_ink_none_adopts_a_and_keeps_other_media() {
+        success(false, Route::Ink);
+    }
+    #[test]
+    fn t02_ink_b_adopts_a_and_keeps_other_media() {
+        success(true, Route::Ink);
+    }
+    #[test]
+    fn t02_detach_none_adopts_a_and_keeps_originals() {
+        success(false, Route::Detach);
+    }
+    #[test]
+    fn t02_detach_b_adopts_a_and_keeps_originals() {
+        success(true, Route::Detach);
+    }
+    #[test]
+    fn t02_recording_pending_keeps_wav_and_retries_via_ui() {
+        failure(Route::Recording, Refusal::Pending);
+    }
+    #[test]
+    fn t02_file_corrupt_keeps_source_and_retries() {
+        failure(Route::File, Refusal::CorruptRoot);
+    }
+    #[test]
+    fn t02_ink_pending_keeps_strokes_background_and_retries() {
+        failure(Route::Ink, Refusal::Pending);
+    }
+    #[test]
+    fn t02_detach_corrupt_keeps_attachment_and_retries() {
+        failure(Route::Detach, Refusal::CorruptRoot);
+    }
+}
+
 const MAX_PREVIEW_CHARS: usize = 100_000;
 const MAX_CHAT_TEXT_BYTES: usize = 32_000;
 
@@ -241,10 +670,11 @@ impl WordApp {
             );
         }
         chat.draft_attachments.push(attachment);
-        self.storage
+        let next = self
+            .storage
             .as_ref()
             .ok_or("保存先がありません。")?
-            .save(&next)?;
+            .save_progress(&next)?;
         self.progress = next;
         self.dirty = false;
         self.last_save = Instant::now();
@@ -1175,9 +1605,9 @@ impl WordApp {
                 .storage
                 .as_ref()
                 .ok_or_else(|| "保存先がありません。".to_string())
-                .and_then(|s| s.save(&next));
+                .and_then(|s| s.save_progress(&next));
             match result {
-                Ok(()) => {
+                Ok(next) => {
                     operation.event(DiagnosticStage::Save, DiagnosticEvent::Detached);
                     self.progress = next;
                     self.dirty = false;

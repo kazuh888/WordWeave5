@@ -1,6 +1,112 @@
 use super::*;
 use wordweave5::chat_action::Operation;
 
+#[cfg(test)]
+mod i2_history_chat {
+    use super::*;
+    use crate::app::settings_edit::i2_history_settings::{tree, value, Fixture, Refusal};
+    use wordweave5::{
+        scheduler::{Grade, Memory},
+        store::Review,
+    };
+
+    fn prepare(stale_b: bool, deleted: bool) -> (Fixture, String, Progress) {
+        let mut f = Fixture::new(stale_b);
+        let id = f.app.deck[0].id.clone();
+        let key = Skill::Recall.key(&id);
+        f.app
+            .progress
+            .memories
+            .insert(key.clone(), Memory::default());
+        f.app.progress.reviews.push(Review {
+            key,
+            at: 123,
+            date: "2026-01-02".into(),
+            grade: Grade::Good,
+            assisted: false,
+            method: "synthetic-preservation".into(),
+            first: true,
+            elapsed_days: 0.0,
+            seconds: 7,
+            self_assessed: true,
+        });
+        f.app.progress.suspended.insert(id.clone());
+        f.app
+            .progress
+            .deleted_entries
+            .insert("other-deleted-entry".into());
+        if !deleted {
+            f.app.progress.deleted_entries.insert(id.clone());
+        }
+        f.app
+            .progress
+            .validate()
+            .expect("fixture: valid learning records");
+        let mut expected = f.app.progress.clone();
+        if deleted {
+            expected.deleted_entries.insert(id.clone());
+        } else {
+            expected.deleted_entries.remove(&id);
+        }
+        (f, id, expected)
+    }
+
+    fn success(stale_b: bool, deleted: bool) {
+        let (mut f, id, expected) = prepare(stale_b, deleted);
+        let old_save = f.app.last_save;
+        let history = tree(&f.dir().join("audio-history"));
+        let deck = model::deck_text(&f.app.deck);
+        assert!(f.app.set_chat_entry_deleted(&id, deleted));
+        assert!(f.app.last_save > old_save);
+        assert_eq!(model::deck_text(&f.app.deck), deck);
+        assert_eq!(tree(&f.dir().join("audio-history")), history);
+        f.assert_saved(&expected);
+    }
+
+    fn failure(deleted: bool, refusal: Refusal) {
+        let (mut f, id, expected) = prepare(true, deleted);
+        let before = value(&f.app.progress);
+        let old_save = f.app.last_save;
+        let selected = f.app.chat_selected;
+        f.block(refusal);
+        let disk = tree(&f.dir());
+        assert!(!f.app.set_chat_entry_deleted(&id, deleted));
+        assert_eq!(value(&f.app.progress), before);
+        assert_eq!(tree(&f.dir()), disk);
+        assert_eq!(f.app.chat_selected, selected);
+        assert_eq!(f.app.last_save, old_save);
+        assert!(f.app.dirty && f.app.message.contains("反映していない"));
+        f.repair(refusal);
+        assert!(f.app.set_chat_entry_deleted(&id, deleted));
+        f.assert_saved(&expected);
+    }
+
+    #[test]
+    fn t02_entry_delete_none_adopts_a_and_keeps_reviews() {
+        success(false, true);
+    }
+    #[test]
+    fn t02_entry_delete_b_adopts_a_and_keeps_reviews() {
+        success(true, true);
+    }
+    #[test]
+    fn t02_entry_restore_none_adopts_a_and_keeps_reviews() {
+        success(false, false);
+    }
+    #[test]
+    fn t02_entry_restore_b_adopts_a_and_keeps_reviews() {
+        success(true, false);
+    }
+    #[test]
+    fn t02_entry_delete_pending_keeps_state_and_retries() {
+        failure(true, Refusal::Pending);
+    }
+    #[test]
+    fn t02_entry_restore_corrupt_keeps_state_and_retries() {
+        failure(false, Refusal::CorruptRoot);
+    }
+}
+
 impl WordApp {
     pub(super) fn chat_page(&mut self, ui: &mut egui::Ui) {
         let input_tint = self.effective_tint().input;
@@ -1046,9 +1152,9 @@ impl WordApp {
             .storage
             .as_ref()
             .ok_or_else(|| "保存先がない。".to_owned())
-            .and_then(|storage| storage.save(&next));
+            .and_then(|storage| storage.save_progress(&next));
         match result {
-            Ok(()) => {
+            Ok(next) => {
                 self.progress = next;
                 self.dirty = false;
                 self.last_save = Instant::now();
