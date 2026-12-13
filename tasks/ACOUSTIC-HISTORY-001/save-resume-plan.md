@@ -205,6 +205,24 @@ P-Vはv1の `[1, deck_hash, progress_hash, assets]` を従来decoderへ渡す互
 
 C/I6のpreview承認画面・停止確認・揮発原音/report・世代/遅延結果失効は未決のままである。Pのseal/tokenを利用者承認やworker停止の証明にせず、Runtime NotObservedを0件/停止済みへ変換しない。自動取消し/破棄/送信/再開の追加はなく、P/I6双方の確定前にCのUIへ新applyを接続しない。次のP handoffはR3 Post・実体照合後の **P-M独立作者 / `gpt-6-astra/high`** であり、現在のR2/R3作業へ先行変更を入れない。本節のみの計画追記であり本体/試験実行・git書込を行わない。
 
+#### P-Iの3段階化（2026-12-14、限定追補）
+
+親からR3 `0654d56` 最終Post、[design-i3-restore-target.md](design-i3-restore-target.md) SHA-256 `22E7E343FC1328C87FFE6E5E907A72DFEB87D80F41D28CE1B7B2A73F0800B549` の詳細設計/限定Pre PASSを受領し、hashを照合した。副作用なし検証→host読取境界→書込/保全は独立した受入境界となるため、下記分割を採用する。既定2fileの総所有・API最終契約・全oracleは変えない。**P-M独立Post・所有返却/実体照合→P-I1→P-I2→P-I3** の順とし、P-M Post前にいずれの本体/試験も作らない。I1は当夜の小さな完了候補であるが、時刻を理由にgateを省略せず、未完了ならそのまま残す。
+
+| 単位 | 本体/独立作者の限定所有・依存 | 独立して閉じる受入と検証 |
+| --- | --- | --- |
+| P-I1 参照とbytes検証 | `src/assets.rs` 1本。実装はvalidate_asset_bytesと既存check_format/hashへの委譲だけ、作者は同file専用cfg(test)。P-M Post後 | reference.validate→長さ一致→既存形式→SHA一致の固定順/拒否、7kind・不正参照/長さ/形式/hash・境界とbytes不変。AssetStore::put/read/inventoryを変更せず、新caseと `cargo test --locked --lib assets::tests::` を確認する |
+| P-I2 host観測と容量 | `src/store.rs` 1本。RestoreTarget/RestoreState、observe_restore_target_under_guard、recheck、available_bytesとそのprivate seamのみ。作者は同fileとWindows adapter内の専用cfg(test)。I1 Post後 | Storage生lockの親/root・元/解決先のidentity、許可directoryの存在/欠損、guard/pending/block/early-trial拒否、恒久失効、実queryとOk/Err後検査、tree不変。新lib case＋影響する外部宛先/gate回帰。directory作成・leaf open/publish・memoryはここでは実装しない |
+| P-I3 native公開とmemory seal | `src/store.rs` 1本。I2のstateに設計済み作成遷移、readonly open/既存leaf再利用、publish_history/media、preserve_memory/recheck_memoryとprivate seamを接合。作者は同file専用cfg(test)。I2 Post後 | 設計§4の既存leaf/新規publish/identity/memory全oracle、通常権限のnative readonly成功・既存同bytes時create/write/rename0、AfterReadの同identity改変Ok/Errをexact再読で拒否、各I/O/observer後検査、no-replace実衝突、memory exact/handle解放/同内容別backups拒否。新lib case＋I2・外部publish・assetsの変更影響回帰 |
+
+P-I1/I2/I3の**それぞれ**で designer/implementer/test author/reviewer=`gpt-6-astra/high`、test runner=`gpt-6.1-sol/medium`、固定planner/spec=`gpt-6-astra/high` を維持する。難易度/危険はI1が中/高（共有検証の拒否契約）、I2が高/高（Storage lock/rootと恒久失効）、I3が高/最高（host内write・同identity内容変更・退避seal）である。小単位化は完了境界の明確化であり、モデル/独立性/品質基準の引下げではない。
+
+既存Preは設計済み入力・検査順・private seamと最終API契約に再利用でき、分割だけの新仕様/全設計レビューは不要である。I2中間段階は未提供のwrite methodを固定Err stubのまま完成扱いせず、未実装method/作成遷移を追加しない。取得/再検査/容量の読み取り専用部分を完成させ、既知欠損→自分の新規作成handleへの遷移、memory seal fieldはI3で同じstateへ加える。共有stateの署名/不変条件が設計から変わる必要があれば、その部分だけdesigner/独立Preへ返す。設計§4のoracleをI1/I2/I3へ作者が対応づけ、最終P-I判定で抜けと未測定を集約する。
+
+各段階とも作者→最小API→独立行動RED→実装→独立runner/Postを維持し、新lib case名/非0件・source/EXE hash・未到達を固定する。親は通常補助1役で同fileを逐次移譲し、各Postで完成差分を閉じる。I2の失効後publish拒否等のwrite接合はI3で検証し、I2成功へ混ぜない。Storage app.lock保持下の祖先/root物理移動を要求せず、末端実差替えと後段全指定slot実比較を区別する。native readonly組合せ・memory後backups実移動等は実測待ちであり、E-Dの過去Postで代替しない。新権限/FS拡張やfixture不成立は親へ返す。
+
+P-I全体の完了とP-H開始は3単位すべてのPost・全oracle集約後だけである。追加するreviewer確認は各境界の新差分に限定し、無関係な全suiteを3回反復しない。既定回帰・fmt/diff・I10/Windows全体gate、P-H/V/Aのquota/不足/容量合計、C/I6の承認/停止/世代境界は維持する。次のhandoffはP-M Post後の **P-I1独立作者 / `gpt-6-astra/high`** へ設計§3のvalidation契約と旧assets回帰を渡すことである。本追補は計画のみであり本体/試験実行・git書込・再委任はない。
+
 ### I7: I2/3と独立した純粋比較の接合準備
 
 2026-12-13、親からの限定訂正を受領し、[design-i0.md](design-i0.md) §2/7の共有crate責任を再照合した。前記のhost限定3file案を、**I7-core→I7-host** の2単位に訂正する。純比較の正本はpractice-historyであり二hostへ複製しない。親からdesigner/spec担当の確認として、選択済みTrial/Runを入力にpure比較を先行できるとの引継ぎを受領した。I3の保存/復元とI6の選択UIを待たず進められるが、未確定条件を既知の同条件へ混ぜず、出所・理由とともに個別保持する。
