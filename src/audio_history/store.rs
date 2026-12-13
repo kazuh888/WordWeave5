@@ -9,7 +9,7 @@ use std::{
 
 use serde::{Deserialize, Serialize};
 
-use crate::store::{acquire_progress_write, ProgressGateError};
+use crate::store::{acquire_progress_write, ExternalExportGuard, ProgressGateError};
 
 use super::closure::{contract_error, related, ReadSession, DOCUMENT_CAP};
 use super::mutation::{conflict, ObjectPlan, PlanOutcome};
@@ -265,6 +265,96 @@ pub struct HistoryWriter<'a> {
     session: Arc<()>,
 }
 
+#[derive(Debug)]
+pub(crate) struct RecoveryExportRecord {
+    pub operation: OperationId,
+    pub state: RecoveryState,
+}
+
+#[derive(Debug)]
+pub(crate) struct RecoveryExportSnapshot {
+    pub complete: bool,
+    pub records: Vec<RecoveryExportRecord>,
+    pub diagnostics: Vec<HistoryError>,
+}
+
+fn recovery_for_export_with<O, F>(
+    storage: &Storage,
+    expected: Option<&RootRef>,
+    _guard: &ExternalExportGuard,
+    enumerate: O,
+    before_final_check: F,
+) -> Result<RecoveryExportSnapshot, HistoryError>
+where
+    O: FnOnce(&Storage) -> Result<(Vec<OperationId>, Vec<HistoryError>), HistoryError>,
+    F: FnOnce(&Storage),
+{
+    export_recovery_guard(storage)?;
+    let head = crate::store::ProgressHistoryHead;
+    let reference = head.read_current(storage)?;
+    conflict(reference.as_ref() == expected)?;
+    let reader = publication_reader(storage)?;
+    let current = read_history_at(&reader, reference)?;
+    let mut snapshot = RecoveryExportSnapshot {
+        complete: false,
+        records: Vec::new(),
+        diagnostics: Vec::new(),
+    };
+    match enumerate(storage) {
+        Ok((operations, diagnostics)) => {
+            snapshot.diagnostics = diagnostics;
+            for operation in operations {
+                let intent = match recovery::read_intent(storage, &operation)
+                    .and_then(|value| value.ok_or_else(|| error(HistoryErrorKind::MissingObject)))
+                {
+                    Ok((intent, _)) => intent,
+                    Err(err) => {
+                        snapshot.diagnostics.push(err);
+                        continue;
+                    }
+                };
+                let state = match classify_with_reader(&reader, &intent, &current) {
+                    Ok((state, _)) => state,
+                    Err(err) => {
+                        let state = if err.kind == HistoryErrorKind::Conflict {
+                            RecoveryState::Conflict
+                        } else {
+                            RecoveryState::Damaged
+                        };
+                        snapshot.diagnostics.push(err);
+                        state
+                    }
+                };
+                snapshot.records.push(RecoveryExportRecord {
+                    operation: intent.operation,
+                    state,
+                });
+            }
+            snapshot.complete = true;
+        }
+        Err(err) => snapshot.diagnostics.push(err),
+    }
+    // Partial enumeration must not hide a changed head or pending commit.
+    before_final_check(storage);
+    export_recovery_guard(storage)?;
+    conflict(head.read_current(storage)?.as_ref() == expected)?;
+    Ok(snapshot)
+}
+
+fn export_recovery_guard(storage: &Storage) -> Result<(), HistoryError> {
+    recovery::guard(storage)?;
+    let pending = crate::commit::pending_checked(&storage.dir).map_err(|err| {
+        error(match err {
+            crate::commit::PendingCheckError::UnsafePath => HistoryErrorKind::UnsafePath,
+            crate::commit::PendingCheckError::Io => HistoryErrorKind::Io,
+        })
+    })?;
+    if pending {
+        return Err(error(HistoryErrorKind::PendingMaterial));
+    }
+    Ok(())
+}
+
 struct CurrentHistory {
     reference: Option<RootRef>,
     document: HistoryRoot,
@@ -272,6 +362,14 @@ struct CurrentHistory {
 }
 
 impl<'a> HistoryWriter<'a> {
+    pub(crate) fn recovery_for_export(
+        storage: &Storage,
+        expected: Option<&RootRef>,
+        guard: &ExternalExportGuard,
+    ) -> Result<RecoveryExportSnapshot, HistoryError> {
+        recovery_for_export_with(storage, expected, guard, recovery::operations, |_| {})
+    }
+
     pub(crate) fn verify_publication_under_guard(
         storage: &Storage,
         published: &PublishedHistory,
@@ -747,48 +845,7 @@ impl<'a> HistoryWriter<'a> {
         intent: &RecoveryIntent,
         current: &CurrentHistory,
     ) -> Result<(RecoveryState, Vec<BlobRef>), HistoryError> {
-        let request = FrozenHistoryRequest::from_exact(intent.mutation_json.clone(), vec![])?;
-        let (_, missing) = self.checked_old_plan(intent, &request)?;
-        if Self::receipt(
-            current,
-            &intent.operation,
-            &intent.request,
-            request.mutation().affected(),
-        )?
-        .is_some()
-        {
-            return Ok((RecoveryState::AlreadyCommitted, missing));
-        }
-        let reader = self.reader(u64::MAX)?;
-        if matches!(
-            mutation::recovery_plan(
-                &reader,
-                current.document.clone(),
-                &intent.operation,
-                &request,
-                true
-            )?,
-            mutation::RecoveryPlanOutcome::Duplicate(_)
-        ) {
-            return Err(error(HistoryErrorKind::Conflict));
-        }
-        let state = if request
-            .mutation()
-            .payload_refs()
-            .iter()
-            .any(|r| missing.contains(r))
-        {
-            if matches!(request.mutation(), HistoryMutation::CreateTrial { .. }) {
-                RecoveryState::OriginalMissing
-            } else {
-                RecoveryState::PayloadMissing
-            }
-        } else if missing.is_empty() {
-            RecoveryState::PublishedUncommitted
-        } else {
-            RecoveryState::AssociationReady
-        };
-        Ok((state, missing))
+        classify_with_reader(&self.reader(u64::MAX)?, intent, current)
     }
 
     fn check_nodes(
@@ -881,6 +938,54 @@ fn publication_reader(storage: &Storage) -> Result<HistoryReader<'_>, HistoryErr
             max_total_bytes: u64::MAX,
         },
     )
+}
+
+fn classify_with_reader(
+    reader: &HistoryReader<'_>,
+    intent: &RecoveryIntent,
+    current: &CurrentHistory,
+) -> Result<(RecoveryState, Vec<BlobRef>), HistoryError> {
+    let request = FrozenHistoryRequest::from_exact(intent.mutation_json.clone(), vec![])?;
+    let (_, missing) = checked_old_plan_with_reader(reader, intent, &request)?;
+    if HistoryWriter::receipt(
+        current,
+        &intent.operation,
+        &intent.request,
+        request.mutation().affected(),
+    )?
+    .is_some()
+    {
+        return Ok((RecoveryState::AlreadyCommitted, missing));
+    }
+    if matches!(
+        mutation::recovery_plan(
+            reader,
+            current.document.clone(),
+            &intent.operation,
+            &request,
+            true
+        )?,
+        mutation::RecoveryPlanOutcome::Duplicate(_)
+    ) {
+        return Err(error(HistoryErrorKind::Conflict));
+    }
+    let state = if request
+        .mutation()
+        .payload_refs()
+        .iter()
+        .any(|r| missing.contains(r))
+    {
+        if matches!(request.mutation(), HistoryMutation::CreateTrial { .. }) {
+            RecoveryState::OriginalMissing
+        } else {
+            RecoveryState::PayloadMissing
+        }
+    } else if missing.is_empty() {
+        RecoveryState::PublishedUncommitted
+    } else {
+        RecoveryState::AssociationReady
+    };
+    Ok((state, missing))
 }
 
 fn read_history_at(
@@ -2278,6 +2383,614 @@ mod i2_publication_authority_tests {
                 next: self.root_ref(),
                 operation: self.operation.clone(),
                 request: digest(self.mutation_json.as_bytes()),
+            }
+        }
+    }
+
+    // AH-AC16 / I3-E-R: independent read-only export recovery oracles.
+    // Reuse only the synthetic schema fixture above; never writer planning.
+    mod i3_export_recovery_tests {
+        use super::*;
+        use crate::store::acquire_external_export;
+        use std::cell::{Cell, RefCell};
+        use std::os::windows::fs::MetadataExt;
+
+        fn ledger(f: &Fixture) -> Ledger {
+            // app.lock is held exclusively (OS 33); prove the metadata of the
+            // zero-length regular file instead of reopening or omitting it.
+            let lock = fs::symlink_metadata(f.storage.dir.join("app.lock")).unwrap();
+            assert!(lock.is_file());
+            assert_eq!(lock.file_attributes() & 0x400, 0);
+            assert_eq!(lock.len(), 0);
+            f.ledger()
+        }
+
+        fn scan(
+            f: &Fixture,
+            expected: Option<&RootRef>,
+        ) -> Result<RecoveryExportSnapshot, HistoryError> {
+            let before = ledger(f);
+            let guard = acquire_external_export().unwrap();
+            let result = HistoryWriter::recovery_for_export(&f.storage, expected, &guard);
+            assert!(ledger(f) == before, "export scan changed the full ledger");
+            result
+        }
+
+        fn records(snapshot: &RecoveryExportSnapshot) -> Vec<(OperationId, RecoveryState)> {
+            snapshot
+                .records
+                .iter()
+                // Exhaustive destructuring also fixes the summary-only shape:
+                // adding request hashes or payload references fails this test's build.
+                .map(|RecoveryExportRecord { operation, state }| (operation.clone(), *state))
+                .collect()
+        }
+
+        fn kinds(snapshot: &RecoveryExportSnapshot) -> Vec<HistoryErrorKind> {
+            snapshot
+                .diagnostics
+                .iter()
+                .map(|error| error.kind)
+                .collect()
+        }
+
+        fn old_view(f: &mut Fixture, head: &dyn CommittedHistoryHead) -> RecoveryView {
+            HistoryWriter::new(&mut f.storage, head, HistoryQuota { limit_bytes: 1 })
+                .unwrap()
+                .recover(None)
+        }
+
+        #[test]
+        fn er01_empty_is_complete_without_creating_history_or_progress() {
+            let f = Fixture::new();
+            for _ in 0..2 {
+                let snapshot = scan(&f, None).unwrap();
+                assert!(snapshot.complete);
+                assert!(snapshot.records.is_empty());
+                assert!(snapshot.diagnostics.is_empty());
+                assert!(!f.history().exists());
+                assert!(!f.storage.dir.join("progress.json").exists());
+            }
+        }
+
+        #[test]
+        fn er02_all_records_cross_32_boundary_and_old_cursor_remains_bounded() {
+            for count in [1, 32, 33, 65] {
+                let mut f = Fixture::new();
+                for n in (1..=count).rev() {
+                    let plan = Plan::create(trial(n), op(n));
+                    f.intent(&plan.operation, &plan.intent());
+                }
+                let expected: Vec<_> = (1..=count)
+                    .map(|n| (op(n), RecoveryState::OriginalMissing))
+                    .collect();
+                let snapshot = scan(&f, None).unwrap();
+                assert!(snapshot.complete);
+                assert_eq!(records(&snapshot), expected);
+                assert!(snapshot.diagnostics.is_empty());
+                let before = ledger(&f);
+                let head = Head(None);
+                let writer =
+                    HistoryWriter::new(&mut f.storage, &head, HistoryQuota { limit_bytes: 1 })
+                        .unwrap();
+                let mut all = Vec::new();
+                let mut cursor = None;
+                loop {
+                    let page = writer.recover(cursor.as_ref());
+                    assert!(page.diagnostics.is_empty());
+                    assert_eq!(page.candidates.len(), (count as usize - all.len()).min(32));
+                    all.extend(
+                        page.candidates
+                            .iter()
+                            .map(|c| (c.operation.clone(), c.state)),
+                    );
+                    assert_eq!(
+                        page.next_after,
+                        (all.len() < count as usize).then(|| op(all.len() as u64))
+                    );
+                    cursor = page.next_after;
+                    if cursor.is_none() {
+                        break;
+                    }
+                }
+                assert_eq!(all, expected);
+                assert!(ledger(&f) == before);
+            }
+        }
+
+        #[test]
+        fn er03_seven_states_match_handwritten_expectations_and_public_recover() {
+            use RecoveryState::*;
+            for state in [
+                OriginalMissing,
+                AssociationReady,
+                PublishedUncommitted,
+                AlreadyCommitted,
+                PayloadMissing,
+                Conflict,
+                Damaged,
+            ] {
+                let mut f = Fixture::new();
+                let plan = if state == PayloadMissing {
+                    advice_plan(&f).1
+                } else {
+                    Plan::create(trial(1), op(1))
+                };
+                f.intent(&plan.operation, &plan.intent());
+                let mut head = plan.base.clone();
+                match state {
+                    OriginalMissing | PayloadMissing => {}
+                    AssociationReady => {
+                        f.put_bytes(&plan.objects[0]);
+                    }
+                    PublishedUncommitted | AlreadyCommitted | Conflict | Damaged => {
+                        f.objects(&plan);
+                        match state {
+                            AlreadyCommitted => head = Some(plan.root_ref()),
+                            Conflict => head = Some(f.seed(&[trial(1)]).1),
+                            Damaged => {
+                                let mut bytes = plan.objects[0].clone();
+                                bytes[0] ^= 1;
+                                fs::write(f.path(&plan.refs()[0]), bytes).unwrap();
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                f.head(head.as_ref());
+                let diagnostics = match state {
+                    Conflict => vec![HistoryErrorKind::Conflict],
+                    Damaged => vec![HistoryErrorKind::DamagedObject],
+                    _ => vec![],
+                };
+                let before = ledger(&f);
+                let public = old_view(&mut f, &ProgressHistoryHead);
+                assert_eq!(public.candidates.len(), 1, "fixture for {state:?}");
+                assert_eq!(public.candidates[0].state, state);
+                assert_eq!(
+                    public
+                        .diagnostics
+                        .iter()
+                        .map(|e| e.kind)
+                        .collect::<Vec<_>>(),
+                    diagnostics
+                );
+                assert!(ledger(&f) == before);
+                for _ in 0..2 {
+                    let snapshot = scan(&f, head.as_ref()).unwrap();
+                    assert!(
+                        snapshot.complete,
+                        "individual damage is not partial enumeration"
+                    );
+                    assert_eq!(records(&snapshot), vec![(op(1), state)]);
+                    assert_eq!(kinds(&snapshot), diagnostics);
+                }
+            }
+        }
+
+        #[test]
+        fn er04_invalid_names_and_intents_keep_healthy_records_and_diagnostic_order() {
+            let mut f = Fixture::new();
+            let healthy = Plan::create(trial(1), op(1));
+            f.intent(&healthy.operation, &healthy.intent());
+            fs::write(f.history().join("recovery/not-an-operation.json"), b"{}").unwrap();
+            fs::write(f.intent_path(&op(2)), b"{broken").unwrap();
+            let mut unsupported = Plan::create(trial(3), op(3)).intent();
+            unsupported["schema_version"] = json!(2);
+            f.intent(&op(3), &unsupported);
+            let mut bad_hash = Plan::create(trial(4), op(4)).intent();
+            bad_hash["request"] = json!(digest(b"not this request"));
+            f.intent(&op(4), &bad_hash);
+            let diagnostics = vec![
+                HistoryErrorKind::InvalidDocument,
+                HistoryErrorKind::InvalidDocument,
+                HistoryErrorKind::UnsupportedVersion,
+                HistoryErrorKind::RelationshipMismatch,
+            ];
+            let before = ledger(&f);
+            let public = old_view(&mut f, &ProgressHistoryHead);
+            assert_eq!(public.candidates.len(), 1);
+            assert_eq!(
+                public
+                    .diagnostics
+                    .iter()
+                    .map(|e| e.kind)
+                    .collect::<Vec<_>>(),
+                diagnostics
+            );
+            assert!(ledger(&f) == before);
+            let snapshot = scan(&f, None).unwrap();
+            assert!(snapshot.complete);
+            assert_eq!(
+                records(&snapshot),
+                vec![(op(1), RecoveryState::OriginalMissing)]
+            );
+            assert_eq!(kinds(&snapshot), diagnostics);
+        }
+
+        #[test]
+        fn er05_invalid_intent_leaf_size_and_missing_base_preserve_diagnostics() {
+            for mode in 0..3 {
+                let f = Fixture::new();
+                let plan = f.seeded_plan();
+                let expected = match mode {
+                    0 => {
+                        fs::write(
+                            f.intent_path(&plan.operation),
+                            vec![b' '; recovery::INTENT_CAP + 1],
+                        )
+                        .unwrap();
+                        HistoryErrorKind::LimitExceeded
+                    }
+                    1 => {
+                        fs::remove_file(f.intent_path(&plan.operation)).unwrap();
+                        fs::create_dir(f.intent_path(&plan.operation)).unwrap();
+                        HistoryErrorKind::UnsafePath
+                    }
+                    _ => {
+                        // Keep the current disk head empty so the absent *intent
+                        // base* is an individual classification failure.
+                        f.head(None);
+                        fs::remove_file(f.path(plan.base.as_ref().unwrap().as_blob())).unwrap();
+                        HistoryErrorKind::MissingObject
+                    }
+                };
+                let head = if mode == 2 { None } else { plan.base.as_ref() };
+                let snapshot = scan(&f, head).unwrap();
+                assert!(snapshot.complete);
+                assert_eq!(kinds(&snapshot), vec![expected]);
+                assert_eq!(
+                    records(&snapshot),
+                    if mode == 2 {
+                        vec![(op(1), RecoveryState::Damaged)]
+                    } else {
+                        vec![]
+                    }
+                );
+            }
+        }
+
+        #[test]
+        fn er06_real_read_denial_is_diagnosed_then_same_fixture_is_retryable() {
+            for deny_intent in [true, false] {
+                let f = Fixture::new();
+                let plan = f.seeded_plan();
+                let path = if deny_intent {
+                    f.intent_path(&op(1))
+                } else {
+                    f.path(&plan.refs()[0])
+                };
+                let before = ledger(&f);
+                let held = OpenOptions::new()
+                    .read(true)
+                    .share_mode(0)
+                    .open(&path)
+                    .unwrap();
+                assert_eq!(
+                    fs::read(&path).unwrap_err().raw_os_error(),
+                    Some(32),
+                    "fixture denial"
+                );
+                let guard = acquire_external_export().unwrap();
+                let result =
+                    HistoryWriter::recovery_for_export(&f.storage, plan.base.as_ref(), &guard);
+                drop(held);
+                assert!(ledger(&f) == before);
+                let snapshot = result.unwrap();
+                assert!(snapshot.complete);
+                assert_eq!(kinds(&snapshot), vec![HistoryErrorKind::Io]);
+                assert_eq!(
+                    records(&snapshot),
+                    if deny_intent {
+                        vec![]
+                    } else {
+                        vec![(op(1), RecoveryState::Damaged)]
+                    }
+                );
+                drop(guard);
+                let retry = scan(&f, plan.base.as_ref()).unwrap();
+                assert!(retry.complete);
+                assert_eq!(
+                    records(&retry),
+                    vec![(op(1), RecoveryState::PublishedUncommitted)]
+                );
+                assert!(retry.diagnostics.is_empty());
+            }
+        }
+
+        #[test]
+        fn er07_expected_head_pending_and_unreadable_progress_refuse_without_rebase() {
+            for mode in 0..7 {
+                let f = Fixture::new();
+                let plan = f.seeded_plan();
+                let expected = match mode {
+                    0 => {
+                        f.head(None);
+                        HistoryErrorKind::Conflict
+                    }
+                    1 => {
+                        f.head(Some(&plan.root_ref()));
+                        HistoryErrorKind::Conflict
+                    }
+                    2 => {
+                        fs::write(f.storage.dir.join("progress.json"), b"{broken").unwrap();
+                        HistoryErrorKind::InvalidDocument
+                    }
+                    3 => {
+                        // Retain every required field so decoding reaches the
+                        // unsupported-version check, as in the s03 head oracle.
+                        let path = f.storage.dir.join("progress.json");
+                        let raw = fs::read_to_string(&path).unwrap();
+                        assert_eq!(raw.matches("\"version\":2").count(), 1);
+                        assert_eq!(
+                            ProgressHistoryHead.read_current(&f.storage).unwrap(),
+                            plan.base
+                        );
+                        fs::write(path, raw.replace("\"version\":2", "\"version\":999")).unwrap();
+                        HistoryErrorKind::UnsupportedVersion
+                    }
+                    4 => {
+                        fs::write(
+                            f.storage.dir.join("pending-material-commit.json"),
+                            b"pending sentinel",
+                        )
+                        .unwrap();
+                        HistoryErrorKind::PendingMaterial
+                    }
+                    5 => {
+                        fs::create_dir(f.storage.dir.join("pending-material-commit.json")).unwrap();
+                        HistoryErrorKind::UnsafePath
+                    }
+                    _ => HistoryErrorKind::Conflict,
+                };
+                let expected_root = if mode == 6 { None } else { plan.base.as_ref() };
+                let result = scan(&f, expected_root);
+                assert_eq!(
+                    result.err().expect("must refuse snapshot").kind,
+                    expected,
+                    "mode {mode}"
+                );
+                assert!(
+                    acquire_progress_write().is_ok(),
+                    "read refusal must not write-block"
+                );
+            }
+        }
+
+        #[test]
+        fn er08_custom_head_is_retained_by_old_recover_but_export_uses_disk() {
+            let mut f = Fixture::new();
+            let plan = Plan::create(trial(1), op(1));
+            f.install(&plan);
+            f.head(None);
+            let before = ledger(&f);
+            let public = old_view(&mut f, &Head(Some(plan.root_ref())));
+            assert_eq!(public.candidates[0].state, RecoveryState::AlreadyCommitted);
+            assert!(public.diagnostics.is_empty());
+            assert!(ledger(&f) == before);
+            let snapshot = scan(&f, None).unwrap();
+            assert!(snapshot.complete);
+            assert_eq!(
+                records(&snapshot),
+                vec![(op(1), RecoveryState::PublishedUncommitted)]
+            );
+            assert!(snapshot.diagnostics.is_empty());
+            assert_eq!(
+                scan(&f, Some(&plan.root_ref())).err().unwrap().kind,
+                HistoryErrorKind::Conflict
+            );
+        }
+
+        #[test]
+        fn er09_write_block_allows_held_external_guard_scan_without_unblocking() {
+            const CASE: &str = "audio_history::store::i2_publication_authority_tests::i3_export_recovery_tests::er09_write_block_allows_held_external_guard_scan_without_unblocking";
+            isolated(CASE, || {
+                let f = Fixture::new();
+                let plan = f.seeded_plan();
+                let before = ledger(&f);
+                let write = acquire_progress_write().unwrap();
+                write.block_writes();
+                drop(write);
+                assert_eq!(
+                    acquire_progress_write().unwrap_err(),
+                    ProgressGateError::WriteBlocked
+                );
+                for _ in 0..2 {
+                    let guard = acquire_external_export().unwrap();
+                    assert_eq!(
+                        acquire_external_export().unwrap_err(),
+                        ProgressGateError::Reentrant
+                    );
+                    let snapshot =
+                        HistoryWriter::recovery_for_export(&f.storage, plan.base.as_ref(), &guard)
+                            .unwrap();
+                    assert!(snapshot.complete);
+                    assert_eq!(
+                        records(&snapshot),
+                        vec![(op(1), RecoveryState::PublishedUncommitted)]
+                    );
+                    assert!(snapshot.diagnostics.is_empty());
+                    assert!(ledger(&f) == before);
+                    drop(guard);
+                    assert_eq!(
+                        acquire_progress_write().unwrap_err(),
+                        ProgressGateError::WriteBlocked
+                    );
+                }
+            });
+        }
+
+        #[test]
+        fn er10_enumeration_errors_are_partial_and_preserve_all_12_diagnostic_kinds() {
+            // These are injected enumeration outcomes, not claims of real OS
+            // denial or of physically reaching the 100,001-entry boundary.
+            use HistoryErrorKind::*;
+            for kind in [
+                InvalidDocument,
+                UnsupportedVersion,
+                MissingObject,
+                DamagedObject,
+                RelationshipMismatch,
+                LimitExceeded,
+                UnsafePath,
+                Io,
+                Conflict,
+                Busy,
+                PendingMaterial,
+                QuotaExceeded,
+            ] {
+                let f = Fixture::new();
+                let plan = f.seeded_plan();
+                let before = ledger(&f);
+                let enumeration_calls = Cell::new(0);
+                let final_calls = Cell::new(0);
+                let guard = acquire_external_export().unwrap();
+                let snapshot = recovery_for_export_with(
+                    &f.storage,
+                    plan.base.as_ref(),
+                    &guard,
+                    |storage| {
+                        enumeration_calls.set(enumeration_calls.get() + 1);
+                        // A real record exists, but an unsuccessful whole
+                        // enumeration provides no authority to invent a prefix.
+                        assert_eq!(recovery::operations(storage).unwrap().0, vec![op(1)]);
+                        Err(error(kind))
+                    },
+                    |_| final_calls.set(final_calls.get() + 1),
+                )
+                .unwrap();
+                assert_eq!(enumeration_calls.get(), 1);
+                assert_eq!(final_calls.get(), 1);
+                assert!(!snapshot.complete);
+                assert!(snapshot.records.is_empty());
+                assert_eq!(kinds(&snapshot), vec![kind]);
+                assert!(ledger(&f) == before);
+            }
+        }
+
+        #[test]
+        fn er11_final_head_and_pending_are_rechecked_for_complete_and_partial_scans() {
+            for partial in [false, true] {
+                for change in 0..3 {
+                    let f = Fixture::new();
+                    let plan = f.seeded_plan();
+                    let before = ledger(&f);
+                    let injected = RefCell::new(None);
+                    let enumeration_calls = Cell::new(0);
+                    let final_calls = Cell::new(0);
+                    let guard = acquire_external_export().unwrap();
+                    let result = recovery_for_export_with(
+                        &f.storage,
+                        plan.base.as_ref(),
+                        &guard,
+                        |storage| {
+                            enumeration_calls.set(enumeration_calls.get() + 1);
+                            if partial {
+                                Err(error(HistoryErrorKind::Io))
+                            } else {
+                                recovery::operations(storage)
+                            }
+                        },
+                        |storage| {
+                            final_calls.set(final_calls.get() + 1);
+                            match change {
+                                0 => {}
+                                1 => f.head(Some(&plan.root_ref())),
+                                _ => fs::write(
+                                    storage.dir.join("pending-material-commit.json"),
+                                    b"injected pending sentinel",
+                                )
+                                .unwrap(),
+                            }
+                            *injected.borrow_mut() = Some(ledger(&f));
+                        },
+                    );
+                    assert_eq!(enumeration_calls.get(), 1);
+                    assert_eq!(final_calls.get(), 1);
+                    assert_eq!(
+                        ledger(&f),
+                        injected.into_inner().unwrap(),
+                        "no writes after observer's fixture change"
+                    );
+                    if change == 0 {
+                        assert!(ledger(&f) == before);
+                        let snapshot = result.unwrap();
+                        assert_eq!(snapshot.complete, !partial);
+                        assert_eq!(
+                            records(&snapshot),
+                            if partial {
+                                vec![]
+                            } else {
+                                vec![(op(1), RecoveryState::PublishedUncommitted)]
+                            }
+                        );
+                        assert_eq!(
+                            kinds(&snapshot),
+                            if partial {
+                                vec![HistoryErrorKind::Io]
+                            } else {
+                                vec![]
+                            }
+                        );
+                    } else {
+                        assert_ne!(ledger(&f), before, "fixture change reached final check");
+                        assert_eq!(
+                            result
+                                .err()
+                                .expect("final inconsistency must reject even Partial")
+                                .kind,
+                            if change == 1 {
+                                HistoryErrorKind::Conflict
+                            } else {
+                                HistoryErrorKind::PendingMaterial
+                            }
+                        );
+                    }
+                    drop(guard);
+                    assert!(acquire_progress_write().is_ok());
+                }
+            }
+        }
+
+        #[test]
+        fn er12_entry_refusals_never_reach_enumeration_or_final_observer() {
+            for pending in [false, true] {
+                let f = Fixture::new();
+                let plan = f.seeded_plan();
+                if pending {
+                    fs::write(
+                        f.storage.dir.join("pending-material-commit.json"),
+                        b"existing pending",
+                    )
+                    .unwrap();
+                } else {
+                    f.head(Some(&plan.root_ref()));
+                }
+                let before = ledger(&f);
+                let enumeration_calls = Cell::new(0);
+                let final_calls = Cell::new(0);
+                let guard = acquire_external_export().unwrap();
+                let result = recovery_for_export_with(
+                    &f.storage,
+                    plan.base.as_ref(),
+                    &guard,
+                    |storage| {
+                        enumeration_calls.set(enumeration_calls.get() + 1);
+                        recovery::operations(storage)
+                    },
+                    |_| final_calls.set(final_calls.get() + 1),
+                );
+                assert_eq!(
+                    result.err().expect("entry must reject").kind,
+                    if pending {
+                        HistoryErrorKind::PendingMaterial
+                    } else {
+                        HistoryErrorKind::Conflict
+                    }
+                );
+                assert_eq!(enumeration_calls.get(), 0);
+                assert_eq!(final_calls.get(), 0);
+                assert!(ledger(&f) == before);
             }
         }
     }
