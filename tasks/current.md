@@ -1,10 +1,24 @@
 # 現在のタスク要約
 
-更新：2026-12-12。これは再開用の索引である。旧経過・完全SHA・コマンド・承認原文は下表の正本を必要時だけ参照する。
+更新日 2026-12-13
 
-## 目標と現在の範囲
+## 本体開発の再開候補　ACOUSTIC-HISTORY-001
 
-ACOUSTIC-HISTORY-001：原音・固定例文・音響解析・Qwen助言を保存し、同条件の履歴をグラフ・表・再生で比較する。WordWeave5と単独音読ツールは共通ライブラリを利用する。現在はET3の安全な試用EXE提供に向けた検証中であり、機能全体・試用提供とも未完了である。
+原音・固定例文・音響解析・Qwenの助言を保存し、同じ条件の音読履歴をグラフ・表・再生で比較できるようにする。WordWeave5と単独音読ツールで共通ライブラリを使う。
+
+[実装計画](ACOUSTIC-HISTORY-001/implementation.md)の次の未完了工程は次の2件である。いずれも未着手である。
+
+1. **I2b-S**　設定・配色・会話の保存箇所4つで、保存処理が返した状態を画面に反映する。画面の履歴情報が古い場合と保存失敗時を分け、再読込み後の一致、下書きやプレビューの保持を確かめる。
+2. **I2b-C**　同じ処理をチャット結果・録音・手書き注釈に適用し、保存できなかった内容と元の媒体が失われないことを確かめる。
+
+[早期試用版の提供（ET3）](ACOUSTIC-HISTORY-001/early-trial-plan.md)は未完了である。全体試験、Windows実機での分離確認、提供前レビューの条件を維持する。
+
+## PSScriptAnalyzerの調査終了
+
+利用者の指示により調査を終了した。[終了記録](PSSA-CLOSEOUT-001/README.md)の通り、分割解析の採用範囲は固定2入力に限る。元の内部例外の原因と反復安定性は未確定である。過去の再開手順や実行枠は引き継がない。
+
+<details>
+<summary>終了した調査の経緯と当時の判断</summary>
 
 次版Collectorと固定Assertionsの2入力に限定した[採用記録とテストの保存版](PSSA-PRESERVE-001/README.md)を維持する。[反復検査の候補](PSSA-REPEAT-001/results.md)は独立回帰22件成功、実検証AがCollectorのBaseで9秒に達し不成立、Bは未実行である。[明示読込み版](PSSA-EXPLICIT-001/results.md)は既存22件・新8件とPowerShellの合成試験に成功した。正式AはCollectorCopyのBaseで入力9秒に達し、完了通知0、結果2ファイル欠測。独立事後確認済み。Bは未実行、反復受入は未達である。元の33件は6群の合成動作ケースであり、旧実行手順の参照が未接合である。33件・実OS ENV01・製品試用・Rust保存OS5は再開していない。
 
@@ -24,6 +38,8 @@ ACOUSTIC-HISTORY-001：原音・固定例文・音響解析・Qwen助言を保�
 1. 原証拠保存は完了。設計7ED8371B…の14箇所だけを是正した新Test（CAP/typed-output-7c98c831-f8e8-42d3-91b9-60b54c1d11a2、688FED51…/97363bytes）は独立code Pre PASS、逆適用AB7E全bytes/BOM一致。3配列式の空/1/65入力の別9回帰もPASS、CAP対象実行0である。
 2. canonical新B727443AE…／R259BAEA7…（cmd1BDBAFED…）は独立binding Pre PASS。復元patch02C62D34…は新9節と旧alias3件の全bytes/SHA一致、独立復元Pre PASS。親freeze60043B77…を作成済みである。
 3. identity新slotも一回exit2/PASS5/C06FAIL/14NotRun/analyzer0/retry0で停止・消費済み。参照4値はmemory=context true/context=初保持 false/初保持=statePrimary true/初保持=resultPrimary true、追加欠測0。独立Post・原証拠復元Pre確認済み、全観測は既欠測2でPartial。固定oracleはfixture入力同一性を要求し未達、受信後保持へ読み替える期待修正は未承認で後続解除不可。比較基準見直しの設計・レビューについて利用者判断を求める。新実行・期待変更は行わない。
+
+</details>
 
 ## 主要な決定・制約
 
