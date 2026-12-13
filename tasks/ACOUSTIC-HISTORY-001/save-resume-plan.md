@@ -97,11 +97,13 @@ V開始前にomissions等のwire詳細を「診断要約のみ・実行権限な
 | --- | --- | --- |
 | V1（2file） | 本体 `src/backup/v2.rs`、`src/backup.rs` のmodule宣言のみ。作者は前者の専用 `cfg(test)` だけを先に所有。本体/cfg(test)を逐次移譲 | `cargo test --locked --lib backup::v2::`。設計§2/6の手書きraw・8MB/件数/strict field・両NotObserved正規往復/余分/重複拒否。公開omissions型・codec可視性は設計どおり |
 | V2（3file） | 本体 `src/audio_history/closure.rs` の既存verify共通body抽出、`src/audio_history/backup.rs` のcrate-private snapshot入口、`src/audio_history.rs` の下記crate内再公開だけ。作者は前2本の専用 `cfg(test)`。I7-host/U独立Postと所有返却後だけ着手 | `cargo test --locked --lib audio_history::` の新caseを実在filterで固定し、既存 `cargo test --locked --test audio_history_closure` を回帰。設計§4/6のsnapshot/旧verify一致・全版/trash・strict limits・成功/拒否ledger不変。既存cap/予算/error/reader契約維持 |
-| V3（3file） | 本体 `src/backup/v2.rs`、`src/backup.rs`。独立作者は `tests/audio_history_backup_v2.rs` と `src/backup/v2.rs` 末尾のV3専用 `cfg(test)` だけを先行所有。本体・V1試験と逐次移譲する。V1/V2の固定API・独立Post後、親が差分継続性を確認してdispatch | `cargo test --locked --test audio_history_backup_v2` と `cargo test --locked --lib backup::v2::` のV3専用実在filter。設計§5/6のwire2/root一致・全closure過不足・媒体/安全path/各上限・途中変更・ledger不変・engine/通信0。既存 `prepare`/restore/exportのv1専用・history付きv1拒否を維持 |
+| V3（4file） | 本体 `src/backup/v2.rs`、`src/backup.rs`、`src/assets.rs` の既存filenameのcrate内可視性だけ。独立作者は `tests/audio_history_backup_v2.rs` と `src/backup/v2.rs` 末尾のV3専用 `cfg(test)` だけを先行所有。本体・V1試験と逐次移譲する。V1/V2の固定API・独立Post後、親が差分継続性を確認してdispatch | `cargo test --locked --test audio_history_backup_v2` と `cargo test --locked --lib backup::v2::` のV3専用実在filter、下記assets回帰。設計§5/6のwire2/root一致・全closure過不足・媒体/安全path/各上限・途中変更・ledger不変・engine/通信0。既存 `prepare`/restore/exportのv1専用・history付きv1拒否を維持 |
 
 V1、V2、V3**それぞれ**の正確な指定は designer=`gpt-6-astra/high`、implementer=`gpt-6-astra/high`、test author=`gpt-6-astra/high`、test runner=`gpt-6.1-sol/medium`、reviewer=`gpt-6-astra/high`。固定planner/specも `gpt-6-astra/high`。難易度/危険はV1が中/高（strict wire・未知状態保持）、V2/V3が高/最高（共通reader回帰・外部入力・snapshotの信頼境界）であり、契約/独立oracle/レビューはAstra、固定差分の実行はSolという既定理由を維持する。
 
-V2→V3所有補足：U独立Post済み `5f42ee0` を親から受領した。現 `audio_history::backup` はprivateであり、V2が定義をpub(crate)にするだけでは兄弟 `backup::v2` から参照できない。V2実装者へ `src/audio_history.rs` の `pub(crate) use backup::{verify_backup_history, VerifiedHistorySnapshot};` だけを追加所有として割り当てる。module全体の公開、snapshot field/constructorの公開、writer権限、既存Uのpub re-export変更は含めない。V2は計3file、V3は計3fileのままである。V2の独立Postで可視性を確認し、V3本体のcrate内呼出しコンパイルで接合を確認する。外部integration testのためにpubへ拡大しない。
+V2→V3所有補足：U独立Post済み `5f42ee0` を親から受領した。現 `audio_history::backup` はprivateであり、V2が定義をpub(crate)にするだけでは兄弟 `backup::v2` から参照できない。V2実装者へ `src/audio_history.rs` の `pub(crate) use backup::{verify_backup_history, VerifiedHistorySnapshot};` だけを追加所有として割り当てる。module全体の公開、snapshot field/constructorの公開、writer権限、既存Uのpub re-export変更は含めない。V2は計3fileであり、V3は後記filename共有で計4fileとする。V2の独立Postで可視性を確認し、V3本体のcrate内呼出しコンパイルで接合を確認する。外部integration testのためにpubへ拡大しない。
+
+V3 asset leaf共有の限定判断：現物のV3独自matchは `AssetRef::filename` の7拡張子と重複するため、V3実装者へ第4file `src/assets.rs` の `fn filename(&self) -> String` を **`pub(crate)` にするだけ**の所有を追加する。body・7種の出力・既存呼出し・asset形式/上限/保存値は不変であり、V3のmatchを同関数呼出しへ置換する。E-Sもこの正本を利用できるが、Eの開始条件/所有は変更しない。filenameは検証済みAssetRefからleafを得る関数であり、validate・祖先/leaf安全検査・hash/bytes/format検査の代用ではない。独立作者は既存V3専用cfg(test)内で7種の手書きexact leafを照合し、runnerは `cargo test --locked --lib assets::tests::` と変更影響のV3回帰を実施する。reviewerはassets.rs差分が可視性だけであること、両経路のleaf一致と旧検査順/拒否を確認する。新helper/body変更・公開範囲拡大が必要ならdesigner/必要なPreへ戻す。モデル・独立性・全体gateは不変である。
 
 V3の途中差替えはthread競合やsleepの偶然に頼らず、設計§5の捕捉→最終raw再読間など、実処理と同じ検証bodyの確定点にprivateな試験seamを設けて同期的に注入する。正確なprivate署名・挿入位置・productionではno-opとなる経路をdesignerへ限定確認し、既存Preに未含のbody抽出/順序変更がある場合は独立Preの再確認を受けてからその部分を実装する。公開fault口・新trait・global可変hook・検証省略・test専用の別検証bodyは認めない。作者はV1独立Postと所有返却後にV3専用末尾cfg(test)/integrationだけを先に作り、seam/API不在は未実行として残し、実装者の最小seam接合後に独立REDを得る。試験はmanifest/deck/progress差替えの拒否と無差替え正例を分け、注入自身の変更と検証処理の追加書込0を別ledgerで確認する。V1本体/既存oracle・進行中の固定差分は触らず、通常のRED→実装→runner/Post・実在件数/hash・全既定gateを維持する。
 
@@ -132,6 +134,24 @@ directory競合は親/root/全子の元identityとhandleを完了まで保持し
 各単位は独立作者→最小API→行動RED→実装→独立runner/Postで逐次所有する。E-R/Dの専用lib caseは作成後に実名/非0件を固定し、E-Sは `cargo test --locked --test audio_history_export_v2`。設計§6 E01–E08の手製ledger、通常directoryと各子差替え、marker前後fault、既存v1/V1–3/closure/guard回帰の変更影響分を必要検証とする。最大fixtureのピーク実測と未計測を区別し、上限保証を推定しない。format/diff、I10/Windows全体gateは維持する。容量/no-replaceのWindows実装APIと実測は内部未決であり、新依存・権限・gate変更なら親へ返す。I6/Cの実観測/停止、R/P復元、電源断/native受入はEの完了に含めない。
 
 次はV3完了後の実体照合、続いて **E-R独立作者 / `gpt-6-astra/high`** への設計§2/6の限定handoffである。V3の固定source/artifactと進行中の他者差分を変更せず、完成単位以外のtest/scaffoldをcommitへ混ぜない。本追補は計画のみでありEのコード・試験実行・進捗チェックは行っていない。
+
+### I3-R1–3限定追補（2026-12-13）
+
+親から基準HEAD `4c92659` のU/V1/V2独立Post、[design-i3-restore-intent.md](design-i3-restore-intent.md) SHA-256 `18B39D3F8E098BBAFE6C0D2C3092A9BACF185718129A0F796A8C9F78A3D4D45F` の旧無印配列互換P2訂正・fault Ok/Err後検査に関する限定Pre再確認でR1/2/3合格を受領し、設計hashを照合した。**Rコード/試験着手はV3独立Post・所有返却後**とする。Eのdispatchを優先し、通常補助1役のまま親がR開始順を確定する。EとRのmain所有は別でも、既存U/V2 API・実行中build/runner/reviewer対象を変更せず、共有箇所の変更が必要なら逐次化・限定再割当へ戻す。
+
+| 単位・依存 | 確定所有 | 受入・検証 |
+| --- | --- | --- |
+| R1 → R2 | 本体 `src/commit/history_restore.rs`、`src/commit.rs` のmodule宣言だけ。作者は新module専用cfg(test)。2fileを逐次所有 | 設計§3/4/7のstrict専用wire・混成拒否・旧reader拒否、U/V2による採用/merge/no-op再計算、偽next/receipt/closure・上限、読取ledger不変。新module lib caseを実在filterで固定 |
+| R2（R1 Post後）→ R3 | 本体 `src/commit.rs`、`src/commit/history_restore.rs`。作者は新module専用cfg(test)と `tests/audio_history_restore_intent.rs`。計3file、旧normal oracleは所有外 | 旧/専用dispatch、4旧新状態、移行・既存fault順/回数、archive/unknown、early-trial専用拒否。`cargo test --locked --test audio_history_restore_intent` と新module lib case、影響する既存material recovery/save・gate・early-trial回帰 |
+| R3（R2 Post後） | 本体 `src/commit/history_restore.rs` と `src/commit.rs` の設計§2の3項目だけのcrate-private再公開。作者は新module専用cfg(test)。2fileを逐次所有 | RestoreBaseの同Storage/同guard束縛、stale root/非履歴exact/検証済みNone、pending/CAS競合、発行結果不明、実保存Progress返却、再入/poison/block/並行writer。新module lib caseとR2の変更影響分 |
+
+R1、R2、R3各単位の指定は designer/implementer/test author/reviewer=`gpt-6-astra/high`、test runner=`gpt-6.1-sol/medium`。planner/specも `gpt-6-astra/high`。難易度/危険は各高/最高であり、復元権限・旧wire互換・effect後の未知状態を扱う設計/実装/独立oracle/レビューはAstra、固定証拠の実施はSolという既定割当を維持する。公開書込口、tokenのClone/Deserialize/公開field、任意path constructor、guard再取得、新fault variant/global hook/reset APIを増やさない。V3/backup.rs/store.rs/audio_history本体はR所有外である。
+
+受入の重点は二つである。第一に、旧無印4field objectと既存位置配列を旧decoder/通常materialのroot同一検査へ渡す互換を保持し、新envelopeだけのstrict配列拒否を旧版へ拡張しない。旧new wire1のexact replay、archive元raw、旧None→Some/A→None/別B拒否、既存checkpoint順/回数の期待値を書き換えない。第二に、専用effect後はfault/M/write/後処理のErrを早期返却する前にmetadata/pending exactと必要な専用権限/closureを確認する。設計§5/7の各境界で破損後Ok・破損後Err・無破損Err・無破損Okを独立化し、unknown/write-blockと既知未完了・finish実確認成功を区別する。注入到達・object破損・呼出回数・pending/archiveと段階別ledgerを証拠にし、先行退避/既実行archiveを消去せず、注入変更と本体副作用を混同しない。rollback/repair/追加書込なしも確認する。
+
+各単位は承認署名で独立作者→副作用なし最小stub→実在非0件の独立行動RED→本体→独立runner/Postとする。compile不成立/未到達をRED/PASSとせず、source/EXE hash・失敗/未実行を記録する。書込/unknownは既存隔離子processで合成fixtureだけを使用し、全file/dir ledger・exact bytesを固定する。fmt/diff・既定I10/Windows全体test/releaseは維持し、関連変更のない成功suiteを反復しない。完成単位以外のtest/scaffoldをcheckpoint commitに混ぜず、子のgit書込は禁止のままである。
+
+残る未決はP/Cのpreview承認・容量・memory退避・controller停止/世代失効であり、Rのtoken/完了結果はこれらの証明にならない。専用UI接続・自動取消し/再試行/送信は追加しない。既定helperで実装できずR所有外の変更が必要になった場合だけ、根拠付きでdesigner/planner・必要な独立Preへ戻す。次のR handoffは開始条件成立とE優先の親調整後に **R1独立作者 / `gpt-6-astra/high`** へ設計§3/4/7・限定Pre・U/V2固定APIを渡すことである。進捗チェックは親が行い、本追補ではruntime・コード・試験を変更/実行していない。
 
 ### I7: I2/3と独立した純粋比較の接合準備
 
