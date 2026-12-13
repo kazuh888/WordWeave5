@@ -6,7 +6,7 @@
 
 ACOUSTIC-HISTORY-001：原音・固定例文・音響解析・Qwen助言を保存し、同条件の履歴をグラフ・表・再生で比較する。WordWeave5と単独音読ツールは共通ライブラリを利用する。現在はET3の安全な試用EXE提供に向けた検証中であり、機能全体・試用提供とも未完了である。
 
-次版Collectorと固定Assertionsの2入力に限定した[採用記録とテストの保存版](PSSA-PRESERVE-001/README.md)を維持する。[反復検査の候補](PSSA-REPEAT-001/results.md)は独立回帰22件成功、実検証AがCollectorのBaseで9秒に達し不成立、Bは未実行である。次の判断は調査用コピーで中間時刻を取得する別枠1回の可否である。元の33件は6群の合成動作ケースであり、旧実行手順の参照が未接合である。33件・実OS ENV01・製品試用・Rust保存OS5は再開していない。
+次版Collectorと固定Assertionsの2入力に限定した[採用記録とテストの保存版](PSSA-PRESERVE-001/README.md)を維持する。[反復検査の候補](PSSA-REPEAT-001/results.md)は独立回帰22件成功、実検証AがCollectorのBaseで9秒に達し不成立、Bは未実行である。[明示読込み版](PSSA-EXPLICIT-001/results.md)は既存22件・新8件とPowerShellの合成試験に成功した。正式AはCollectorCopyのBaseで入力9秒に達し、完了通知0、結果2ファイル欠測。独立事後確認済み。Bは未実行、反復受入は未達である。元の33件は6群の合成動作ケースであり、旧実行手順の参照が未接合である。33件・実OS ENV01・製品試用・Rust保存OS5は再開していない。
 
 ## 保全前の経緯と未解決事項
 

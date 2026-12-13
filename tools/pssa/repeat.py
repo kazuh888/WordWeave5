@@ -22,7 +22,7 @@ except PermissionError:
 TOOLS = Path(__file__).absolute().parent
 PRESERVED = TOOLS.parents[1] / "tasks" / "PSSA-PRESERVE-001"
 INVENTORY = "9EC82496ADA1C9F1AF52EDA739FED07964F576FAFA116ADF99D0A470BE6F1335"
-PROGRAMS = ("repeat.py", "bindings.py", "render.py", "supervise.py")
+PROGRAMS = ("repeat.py", "bindings.py", "render.py", "supervise.py", "management.py")
 LEGACY_IDS = frozenset((
     "full-a full-b split-a split-b correction-01 correction-02 formal formal-r1 formal-r2 "
     "limited next profile profile-only serial-a serial-b serial-full-a serial-full-b serial-real"
@@ -218,8 +218,8 @@ def dispatch(root, arg, command):
     if arg.action in ("prepare", "review"):
         return subprocess.run(command, check=False).returncode
     result = subprocess.run(command, check=False, capture_output=True)
-    if result.returncode == 4:
-        return 4
+    if result.returncode in (4, 5):
+        return result.returncode
     if result.returncode or result.stderr:
         sys.stderr.buffer.write(result.stderr or result.stdout)
         return result.returncode or 2

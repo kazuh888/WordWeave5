@@ -2,6 +2,8 @@
 
 from pathlib import Path
 
+import management
+
 BASE_SHA = "B4D615EAF72BCB716D244A1FD4DCABA9E79CB585F0B1EB6567EA40065ABA339E"
 TEMPLATE = "stage3-formal-r2/official.py"
 
@@ -44,6 +46,7 @@ AREA = HERE.parent / "stage3" / KEY
 MANIFEST = AREA / "manifest.json"
 RUN = AREA / "run-01"
 ADDITIONAL = {paths!r}
+MANAGEMENT = {management.PINS!r}
 ''' + once(command, "    import scan\n", "    import reference\n") + f'''
 def binding():
     seen, cache = set(), set()
@@ -54,6 +57,21 @@ def binding():
     for name in ADDITIONAL:
         require(name not in pins, "overlapping dependencies")
         pins[name] = g.pin(Path(name), seen, cache)
+    require(cfg["modulePathHash"] == {management.MODULE_PATH_HASH!r}, "Management module search binding")
+    for relative, expected in MANAGEMENT.items():
+        path = g.HOST.parent / relative
+        name = str(path)
+        require(name not in pins, "overlapping Management dependency")
+        pins[name] = g.pin(path, seen, cache)
+        require(pins[name] == expected, "Management dependency drift")
+    sibling = (g.HOST.parent / {management.MANIFEST!r}).with_name({management.ASSEMBLY!r})
+    try:
+        sibling.lstat()
+    except FileNotFoundError:
+        pass
+    else:
+        raise ValueError("unexpected Management DLL beside manifest")
+    require(len(pins) == 141, "current dependencies")
     cfg.update(runId=ID, root=str(AREA), stopAt=g.STOP_AT,
                argv=command(KEY, "SHA256", "id", "inputQPC", "batchQPC"))
     return cfg

@@ -1,0 +1,164 @@
+{
+  "schemaVersion": 1,
+  "summaryOnly": true,
+  "accepted": false,
+  "processTimesFrom": "claim",
+  "frequency": 10000000,
+  "A": {
+    "id": "explicit-001-a",
+    "accepted": false,
+    "sha256": "9340243E67AFB1F30F5E8E3F050E54923B177A0BC56D3F9705FA86DB0FE15A4F",
+    "processes": {
+      "record": {
+        "exit": 2,
+        "enrolled": true,
+        "active": 0,
+        "eof": [
+          true,
+          true
+        ],
+        "terminated": 0,
+        "processes": 12,
+        "reason": null,
+        "peak": 166592512,
+        "limit": 536870912,
+        "startMs": 223.7434,
+        "endMs": 10497.9849
+      },
+      "report": {
+        "exit": 2,
+        "enrolled": true,
+        "active": 0,
+        "eof": [
+          true,
+          true
+        ],
+        "terminated": 0,
+        "processes": 10,
+        "reason": null,
+        "peak": 152555520,
+        "limit": 536870912,
+        "startMs": 405.9443,
+        "endMs": 10455.7481
+      },
+      "launch": {
+        "exit": 1,
+        "enrolled": true,
+        "active": 0,
+        "eof": [
+          true,
+          true
+        ],
+        "terminated": 0,
+        "processes": 8,
+        "reason": null,
+        "peak": 138485760,
+        "limit": 536870912,
+        "startMs": 514.1303,
+        "endMs": 10406.2703
+      },
+      "verify": {
+        "exit": 1,
+        "enrolled": true,
+        "active": 0,
+        "eof": [
+          true,
+          true
+        ],
+        "terminated": 0,
+        "processes": 6,
+        "reason": null,
+        "peak": 121942016,
+        "limit": 536870912,
+        "startMs": 793.3726,
+        "endMs": 10338.9001
+      },
+      "controller": {
+        "exit": 2,
+        "enrolled": true,
+        "active": 0,
+        "eof": [
+          true,
+          true
+        ],
+        "terminated": 0,
+        "processes": 4,
+        "reason": null,
+        "peak": 106807296,
+        "limit": 536870912,
+        "startMs": 973.7104,
+        "endMs": 10237.4034
+      },
+      "CollectorCopy": {
+        "exit": 2,
+        "enrolled": true,
+        "active": 0,
+        "eof": [
+          true,
+          true
+        ],
+        "terminated": 0,
+        "processes": 2,
+        "reason": "deadline",
+        "peak": 90279936,
+        "limit": 536870912,
+        "protocolError": null,
+        "startMs": 1214.1616,
+        "endMs": 10158.899,
+        "received": [],
+        "permits": 0
+      }
+    },
+    "proof": {
+      "finish.json": "54A9241C890BA8FAD9A15B8FFF0C05B8FE50165F8D6396077B46F341D933BB8E",
+      "terminal.json": "C578A44290DC56FCD7B8079D32680FA813CF852EAE0BF3DCA9F7EED623E49AEF",
+      "witness.json": "474F6280E06FDA5E0219D95B4E9BE4D0B87DD24DD67CB039B16643509E35F9A4",
+      "launch.json": "3796172025EE94CB9082D76C4172780F502D85AB53C11AF415B0A0544B19151B",
+      "outer.json": "EC4A378FBB4096E3032794CAD91304472E7AA55F09A34D61203B7B54B5919579",
+      "CollectorCopy.process.json": "4CF3A2D1657BFF5C32D91A6DBC12D7FE97DBE2BC797025889E8F55098096B461",
+      "claim.json": "7D897561DA00EA75F0C53C412227E01641ACA37D9E333EAB390CD90F822938CE",
+      "collection.json": "BFF9191D0CBD4AD2529C216A98691E5B00740648A1D4F425E77DCA477171D18C",
+      "reserved.json": "E6DCD3374932F225198DAB54CFB2521617E42875A4482AE84D278C19AA6BAC1A"
+    },
+    "complete": false,
+    "firstFailure": {
+      "message": "input deadline",
+      "type": "ValueError"
+    },
+    "missing": [
+      "CollectorCopy-Base/raw.json",
+      "CollectorCopy-Base/result.json"
+    ],
+    "notRun": [
+      "CollectorCopy-Help",
+      "CollectorCopy-Reserved",
+      "AssertionsCopy-Base",
+      "AssertionsCopy-Help",
+      "AssertionsCopy-Reserved"
+    ],
+    "planned": [
+      "CollectorCopy-Base",
+      "CollectorCopy-Help",
+      "CollectorCopy-Reserved",
+      "AssertionsCopy-Base",
+      "AssertionsCopy-Help",
+      "AssertionsCopy-Reserved"
+    ],
+    "reserved": [
+      "CollectorCopy-Base"
+    ],
+    "completedInputs": 0,
+    "completedInputDiagnosticCount": 0,
+    "diagnostics": null,
+    "executionErrors": null,
+    "afterInputMs": {
+      "pwshStart": 76.4335,
+      "reaped": 9021.1709
+    }
+  },
+  "B": {
+    "id": "explicit-001-b",
+    "sha256": "B285C9EBAE1D40AC3002FEB19D54081489F3CA77F1FB1F03D09656846064F758",
+    "status": "NotRun"
+  }
+}

@@ -4,6 +4,8 @@ from datetime import datetime
 from pathlib import Path
 import re
 
+import management
+
 
 _SOURCES = {
     "stage3-next/gate.py": "runtime/gate.py",
@@ -30,6 +32,30 @@ def _replace_once(data: bytes, old: bytes, new: bytes, name: str) -> bytes:
     if data.count(old) != 1:
         raise ValueError(f"{name}: expected exactly one replacement span")
     return data.replace(old, new, 1)
+
+
+def _propagate_exit_five(data: bytes, name: str) -> bytes:
+    denied = (
+        b"                code = _winapi.GetExitCodeProcess(process)\n"
+        b"                if code == 4:\n"
+        b'                    raise PermissionError("child reported access denial")\n'
+    )
+    if data.count(denied) != 2:
+        raise ValueError(f"{name}: expected two child exit checks")
+    data = data.replace(denied, denied + b"                if code == 5:\n                    raise SystemExit(5)\n")
+    cleanup = (
+        b"            if not process or finished or (isinstance(exc, PermissionError) and enrolled):\n"
+        b"                return\n"
+        b"            if enrolled:\n"
+    )
+    return _replace_once(
+        data, cleanup,
+        cleanup.removesuffix(b"            if enrolled:\n")
+        + b"            if enrolled and isinstance(exc, SystemExit) and exc.code == 5:\n"
+        b"                return\n"
+        b"            if enrolled:\n",
+        f"{name} exit cleanup",
+    )
 
 
 def render(files: dict[str, bytes], baseline: Path, key: str, until: str) -> dict[str, bytes]:
@@ -89,10 +115,14 @@ def render(files: dict[str, bytes], baseline: Path, key: str, until: str) -> dic
         b'require(len(sys.argv) > 1 and g.valid_hash(sys.argv[-1]), "manifest SHA256")\n'
         b'SHA = sys.argv[-1]', "record CLI SHA")
 
+    for name in ("runtime/job.py", "runtime/job_serial.py"):
+        out[name] = _propagate_exit_five(out[name], name)
+
     ps = "runtime/Invoke-Serial.ps1"
     out[ps] = _replace_once(out[ps], b"$Name -ceq 'formal-r2'",
                             f"$Name -ceq '{key}'".encode(), "PowerShell name")
     out[ps] = _replace_once(out[ps], b"$Config['runId'] -ceq 'PV2-formal-r2'",
                             f"$Config['runId'] -ceq 'PV2-{key}'".encode(),
                             "PowerShell run id")
+    out[ps] = management.instrument(out[ps])
     return out
