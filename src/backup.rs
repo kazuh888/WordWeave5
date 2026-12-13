@@ -1,5 +1,8 @@
 //! Explicit learning-data backup: deck, progress, source snapshots and all media originals.
+mod export_v2;
 mod v2;
+
+pub use export_v2::{export_v2, ExportV2Report};
 
 pub use v2::{
     verify_v2, BackupOmissions, RecoveryCoverage, RecoveryDiagnosticCode, RecoveryNotice,

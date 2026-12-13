@@ -175,6 +175,20 @@ impl<'a> HistoryReader<'a> {
     }
 }
 
+pub(crate) fn read_backup_object(
+    source: &std::path::Path,
+    reference: &BlobRef,
+) -> Result<Vec<u8>, HistoryError> {
+    let reader = HistoryReader::for_root(
+        source,
+        HistoryLimits {
+            max_nodes: 1,
+            max_total_bytes: closure::DOCUMENT_CAP,
+        },
+    )?;
+    ReadSession::new(&reader).bytes(reference, closure::DOCUMENT_CAP)
+}
+
 pub fn hash_reference(text: &str) -> Result<Sha256, HistoryError> {
     hash_bytes(text.as_bytes())
 }

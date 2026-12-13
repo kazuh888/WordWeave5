@@ -275,7 +275,7 @@ fn read_v2_file(path: &Path, limit: u64) -> Result<Vec<u8>, String> {
     Ok(bytes)
 }
 
-fn recheck_v2_file(path: &Path, limit: u64, expected: &[u8]) -> Result<(), String> {
+pub(super) fn recheck_v2_file(path: &Path, limit: u64, expected: &[u8]) -> Result<(), String> {
     // Compare exact bytes in bounded chunks; do not retain a second large raw.
     let mut file = open_v2_file(path, limit)?.take(limit + 1);
     let mut buffer = [0u8; 8192];
