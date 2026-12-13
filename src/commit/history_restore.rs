@@ -1,13 +1,249 @@
-use super::{Intent, Limits};
+use super::{
+    material_metadata_matches, pending_checked, read_recovery_bytes,
+    recover_with_limits_and_faults_under_guard, recovery_error_message, recovery_incomplete,
+    recovery_unknown, Intent, Limits, PendingCheckError, DEFAULT_LIMITS, PENDING,
+};
 use crate::audio_history::{
     plan_history_union, verify_backup_history, BlobRef, ContractError, ContractErrorCode,
     HistoryError, HistoryErrorKind, HistoryLimits, RootRef, Sha256, UnionRoot,
+};
+use crate::store::{
+    atomic_write, decode_progress_for_material, preserve_v1_before_v2_under_guard,
+    NoProgressFaults, Progress, ProgressCheckpoint, ProgressFaults, ProgressGateError,
+    ProgressWriteGuard, Storage,
 };
 use serde::{
     de::{value::MapAccessDeserializer, IgnoredAny, MapAccess, Visitor},
     Deserialize, Deserializer, Serialize,
 };
 use std::{fmt, io, marker::PhantomData, path::Path};
+
+pub(crate) struct RestoreBase<'s, 'g> {
+    storage: &'s Storage,
+    guard: &'g ProgressWriteGuard,
+    old_deck: Option<String>,
+    old_progress: Option<String>,
+    root: Option<RootRef>,
+    // A shared reference to a MutexGuard can be Send even though the guard is
+    // not. Keep both the token and references to it on the capturing thread.
+    _thread_bound: PhantomData<std::rc::Rc<()>>,
+}
+
+impl RestoreBase<'_, '_> {
+    pub(crate) fn history_root(&self) -> Option<&RootRef> {
+        self.root.as_ref()
+    }
+
+    fn recheck_before_publication(&self, limits: Limits) -> Result<(), String> {
+        self.guard
+            .ensure_writable()
+            .map_err(ProgressGateError::message)?;
+        if pending_checked(&self.storage.dir).map_err(PendingCheckError::message)? {
+            return Err("保存途中の教材更新があります。復旧後に再確認してください。".into());
+        }
+        if !material_metadata_matches(
+            &self.storage.dir,
+            limits,
+            self.old_deck.as_deref().map(str::as_bytes),
+            self.old_progress.as_deref().map(str::as_bytes),
+        )
+        .map_err(recovery_error_message)?
+        {
+            return Err("復元前に元ファイルが変化しました。再確認してください。".into());
+        }
+        Ok(())
+    }
+}
+
+pub(crate) fn capture_restore_base_under_guard<'s, 'g>(
+    storage: &'s Storage,
+    guard: &'g ProgressWriteGuard,
+) -> Result<RestoreBase<'s, 'g>, String> {
+    capture_restore_base_with_limits(storage, guard, DEFAULT_LIMITS)
+}
+
+fn capture_restore_base_with_limits<'s, 'g>(
+    storage: &'s Storage,
+    guard: &'g ProgressWriteGuard,
+    limits: Limits,
+) -> Result<RestoreBase<'s, 'g>, String> {
+    guard
+        .ensure_writable()
+        .map_err(ProgressGateError::message)?;
+    if pending_checked(&storage.dir).map_err(PendingCheckError::message)? {
+        return Err("保存途中の教材更新があります。復旧後に再確認してください。".into());
+    }
+    let old_deck = read_recovery_bytes(&storage.dir.join("custom.tsv"), limits.deck)
+        .map_err(recovery_error_message)?
+        .map(String::from_utf8)
+        .transpose()
+        .map_err(|_| "旧教材の文字コードが不正です。元ファイルは変更していません。")?;
+    let old_progress = read_recovery_bytes(&storage.dir.join("progress.json"), limits.progress)
+        .map_err(recovery_error_message)?
+        .map(String::from_utf8)
+        .transpose()
+        .map_err(|_| "旧学習記録の文字コードが不正です。元ファイルは変更していません。")?;
+    let root = old_progress
+        .as_deref()
+        .map(|raw| decode_progress_for_material(raw.as_bytes()).map(|(_, p)| p.audio_history))
+        .transpose()
+        .map_err(recovery_error_message)?
+        .flatten();
+    verify_backup_history(
+        &storage.dir,
+        root.as_ref(),
+        HistoryLimits {
+            max_nodes: 100_000,
+            max_total_bytes: u64::MAX,
+        },
+    )
+    .map_err(recovery_error_message)?;
+    Ok(RestoreBase {
+        storage,
+        guard,
+        old_deck,
+        old_progress,
+        root,
+        _thread_bound: PhantomData,
+    })
+}
+
+pub(crate) fn save_history_restore_under_guard(
+    base: &RestoreBase<'_, '_>,
+    deck: &str,
+    candidate: &Progress,
+    incoming: Option<&RootRef>,
+) -> Result<Progress, String> {
+    save_history_restore_with_publisher(
+        base,
+        deck,
+        candidate,
+        incoming,
+        DEFAULT_LIMITS,
+        &NoProgressFaults,
+        atomic_write,
+    )
+}
+
+fn save_history_restore_with_publisher<P>(
+    base: &RestoreBase<'_, '_>,
+    deck: &str,
+    candidate: &Progress,
+    incoming: Option<&RootRef>,
+    limits: Limits,
+    faults: &dyn ProgressFaults,
+    publish_intent: P,
+) -> Result<Progress, String>
+where
+    P: FnOnce(&Path, &[u8]) -> Result<(), String>,
+{
+    if cfg!(feature = "early-trial") {
+        return Err("音声履歴の復元は早期試用では実行できません。".into());
+    }
+    base.recheck_before_publication(limits)?;
+    let root = &base.storage.dir;
+    let guard = base.guard;
+    let progress = serialize_restore_progress(candidate, limits.progress)?;
+    let transaction = RestoreTransactionRef {
+        old_deck: base.old_deck.as_deref(),
+        old_progress: base.old_progress.as_deref(),
+        deck,
+        progress: &progress,
+    };
+    let proof = RestoreProof {
+        base: base.root.clone(),
+        incoming: incoming.cloned(),
+        next: candidate.audio_history.clone(),
+    };
+    check_transaction_limits(transaction, limits)?;
+    validate_restore_authority_ref(root, transaction, &proof).map_err(recovery_error_message)?;
+    let bytes = encode_restore_pending_ref(transaction, &proof, limits)
+        .map_err(|_| "復元記録を保存上限内で作成できません。元ファイルは変更していません。")?;
+
+    // M can retain a verified backup even when it fails. Before publication,
+    // reread the original snapshot and authority without creating a new block.
+    let migration = preserve_v1_before_v2_under_guard(
+        root,
+        transaction.old_progress.map(str::as_bytes),
+        2,
+        limits.progress,
+        guard,
+        faults,
+    );
+    if let Err(error) = migration {
+        base.recheck_before_publication(limits)?;
+        validate_restore_authority_ref(root, transaction, &proof)
+            .map_err(recovery_error_message)?;
+        return Err(error.message());
+    }
+    let before = faults.check(ProgressCheckpoint::BeforeMaterialIntent);
+    base.recheck_before_publication(limits)?;
+    validate_restore_authority_ref(root, transaction, &proof).map_err(recovery_error_message)?;
+    before.map_err(|_| recovery_incomplete())?;
+
+    let pending_path = root.join(PENDING);
+    let _publication = publish_intent(&pending_path, &bytes);
+    let after = faults.check(ProgressCheckpoint::AfterMaterialIntent);
+    let published = (|| {
+        let actual = read_recovery_bytes(&pending_path, limits.intent)?;
+        let old_matches = material_metadata_matches(
+            root,
+            limits,
+            transaction.old_deck.map(str::as_bytes),
+            transaction.old_progress.map(str::as_bytes),
+        )?;
+        Ok::<_, HistoryError>((actual, old_matches))
+    })();
+    match published {
+        Ok((Some(actual), true)) if actual == bytes => {}
+        Ok((None, true)) => return Err(recovery_incomplete()),
+        _ => return Err(recovery_unknown(guard)),
+    }
+    validate_restore_authority_ref(root, transaction, &proof)
+        .map_err(|_| recovery_unknown(guard))?;
+    after.map_err(|_| recovery_incomplete())?;
+    // The replay reads the original envelope itself. Do not retain a second
+    // potentially 350 MB buffer through the shared recovery loop.
+    drop(bytes);
+    recover_with_limits_and_faults_under_guard(root, limits, guard, faults)?;
+
+    // A missing pending file alone is not completion. Return a fresh decode of
+    // the actual new Progress, only after both exact metadata and closure checks.
+    let finished = (|| {
+        if read_recovery_bytes(&pending_path, limits.intent)?.is_some() {
+            return Err(history_error(HistoryErrorKind::Conflict));
+        }
+        let actual_deck = read_recovery_bytes(&root.join("custom.tsv"), limits.deck)?;
+        if actual_deck.as_deref() != Some(transaction.deck.as_bytes()) {
+            return Err(history_error(HistoryErrorKind::Conflict));
+        }
+        drop(actual_deck);
+        let actual_progress = read_recovery_bytes(&root.join("progress.json"), limits.progress)?
+            .ok_or_else(|| history_error(HistoryErrorKind::MissingObject))?;
+        if actual_progress.as_slice() != transaction.progress.as_bytes() {
+            return Err(history_error(HistoryErrorKind::Conflict));
+        }
+        validate_restore_authority_ref(root, transaction, &proof)?;
+        decode_progress_for_material(&actual_progress).map(|(_, saved)| saved)
+    })();
+    finished.map_err(|_| recovery_unknown(guard))
+}
+
+fn serialize_restore_progress(candidate: &Progress, limit: u64) -> Result<String, String> {
+    if candidate.version != 2 {
+        return Err("復元する学習記録のデータ版に対応していません。".into());
+    }
+    let mut writer = LimitedWriter {
+        bytes: Vec::new(),
+        limit,
+    };
+    // Structural validation follows via the strict Progress reader. Bounding
+    // serialization first avoids unbounded serialization of caller-owned data.
+    serde_json::to_writer_pretty(&mut writer, candidate)
+        .map_err(|_| "復元する学習記録を保存上限内で作成できません。".to_owned())?;
+    String::from_utf8(writer.bytes)
+        .map_err(|_| "復元する学習記録の文字コードが不正です。".to_owned())
+}
 
 pub(super) enum DecodedPending {
     Material(Intent),
@@ -189,8 +425,29 @@ pub(super) fn decode_pending(bytes: &[u8]) -> Result<DecodedPending, String> {
 struct RestoreEnvelopeRef<'a> {
     version: u32,
     kind: &'static str,
-    transaction: &'a Intent,
+    transaction: RestoreTransactionRef<'a>,
     history: RestoreHistoryRef<'a>,
+}
+
+// Borrowed metadata is shared by the existing R1 entry points and R3. A token
+// keeps its exact originals; constructing an envelope does not clone them.
+#[derive(Clone, Copy, Serialize)]
+struct RestoreTransactionRef<'a> {
+    old_deck: Option<&'a str>,
+    old_progress: Option<&'a str>,
+    deck: &'a str,
+    progress: &'a str,
+}
+
+impl<'a> From<&'a Intent> for RestoreTransactionRef<'a> {
+    fn from(intent: &'a Intent) -> Self {
+        Self {
+            old_deck: intent.old_deck.as_deref(),
+            old_progress: intent.old_progress.as_deref(),
+            deck: &intent.deck,
+            progress: &intent.progress,
+        }
+    }
 }
 
 #[derive(Serialize)]
@@ -233,16 +490,32 @@ fn encode_restore_pending(
     proof: &RestoreProof,
     limits: Limits,
 ) -> Result<Vec<u8>, String> {
+    encode_restore_pending_ref(transaction.into(), proof, limits)
+}
+
+fn check_transaction_limits(
+    transaction: RestoreTransactionRef<'_>,
+    limits: Limits,
+) -> Result<(), String> {
     for (value, cap) in [
-        (Some(transaction.deck.as_str()), limits.deck),
-        (transaction.old_deck.as_deref(), limits.deck),
-        (Some(transaction.progress.as_str()), limits.progress),
-        (transaction.old_progress.as_deref(), limits.progress),
+        (Some(transaction.deck), limits.deck),
+        (transaction.old_deck, limits.deck),
+        (Some(transaction.progress), limits.progress),
+        (transaction.old_progress, limits.progress),
     ] {
         if value.is_some_and(|value| value.len() as u64 > cap) {
-            return Err("History restore transaction exceeds field byte limit".into());
+            return Err("復元する教材・学習記録が保存上限を超えています。".into());
         }
     }
+    Ok(())
+}
+
+fn encode_restore_pending_ref(
+    transaction: RestoreTransactionRef<'_>,
+    proof: &RestoreProof,
+    limits: Limits,
+) -> Result<Vec<u8>, String> {
+    check_transaction_limits(transaction, limits)?;
     for reference in [&proof.base, &proof.incoming, &proof.next]
         .into_iter()
         .flatten()
@@ -286,21 +559,27 @@ pub(super) fn validate_restore_authority(
     transaction: &Intent,
     proof: &RestoreProof,
 ) -> Result<(), HistoryError> {
-    crate::model::parse_deck(&transaction.deck)
+    validate_restore_authority_ref(root, transaction.into(), proof)
+}
+
+fn validate_restore_authority_ref(
+    root: &Path,
+    transaction: RestoreTransactionRef<'_>,
+    proof: &RestoreProof,
+) -> Result<(), HistoryError> {
+    crate::model::parse_deck(transaction.deck)
         .map_err(|_| history_error(HistoryErrorKind::InvalidDocument))?;
-    let (wire, next) = crate::store::decode_progress_for_material(transaction.progress.as_bytes())?;
+    let (wire, next_root) = decode_progress_for_material(transaction.progress.as_bytes())
+        .map(|(wire, progress)| (wire, progress.audio_history))?;
     if wire != 2 {
         return Err(history_error(HistoryErrorKind::UnsupportedVersion));
     }
-    let old = transaction
+    let old_root = transaction
         .old_progress
-        .as_deref()
-        .map(|raw| crate::store::decode_progress_for_material(raw.as_bytes()))
-        .transpose()?;
-    let old_root = old
-        .as_ref()
-        .and_then(|(_, progress)| progress.audio_history.as_ref());
-    if old_root != proof.base.as_ref() || next.audio_history.as_ref() != proof.next.as_ref() {
+        .map(|raw| decode_progress_for_material(raw.as_bytes()).map(|(_, p)| p.audio_history))
+        .transpose()?
+        .flatten();
+    if old_root.as_ref() != proof.base.as_ref() || next_root.as_ref() != proof.next.as_ref() {
         return Err(history_error(HistoryErrorKind::RelationshipMismatch));
     }
     for reference in [&proof.base, &proof.incoming, &proof.next]
@@ -3725,5 +4004,1424 @@ mod i3_r2_tests {
                 writable();
             },
         );
+    }
+
+    // AH-AC15/16, I3-R3: real capture tokens and publication evidence under one guard.
+    #[cfg(test)]
+    mod i3_r3_tests {
+        use super::*;
+        #[cfg(not(feature = "early-trial"))]
+        use crate::store::ProgressGateError;
+        use crate::store::{NoProgressFaults, Progress};
+        #[cfg(not(feature = "early-trial"))]
+        use std::cell::Cell;
+
+        fn scenario(name: &str, count: usize, body: impl Fn(usize)) {
+            isolated(&format!("i3_r3_tests::{name}"), count, |index| {
+                // The reused child collector forwards R2-prefixed diagnostic lines.
+                eprintln!("R2 R3 case={name} index={index} author-fixture-start");
+                body(index);
+                eprintln!("R2 R3 case={name} index={index} independent-oracles-complete");
+            });
+        }
+        fn clean(migrate: bool) -> F {
+            let f = F::new(migrate, 0);
+            fs::remove_file(f.file(PENDING)).expect("FIXTURE_FAILURE remove seeded pending");
+            f
+        }
+        fn proposed(f: &F) -> Progress {
+            let p: Progress = serde_json::from_str(&f.next).expect("FIXTURE_FAILURE candidate");
+            p.validate().expect("FIXTURE_FAILURE candidate validation");
+            p
+        }
+        #[cfg(not(feature = "early-trial"))]
+        fn expected_raw(f: &F, candidate: &Progress) -> Vec<u8> {
+            // Handwritten envelope layout, not the production encoder or union planner.
+            // Old bytes come from the fixture's independently fixed snapshot.
+            let old_deck = match fs::read(f.file("custom.tsv")) {
+                Ok(bytes) => {
+                    Some(String::from_utf8(bytes).expect("FIXTURE_FAILURE old deck UTF-8"))
+                }
+                Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+                Err(error) => panic!("FIXTURE_FAILURE cannot read old deck: {error}"),
+            };
+            format!("{{\"version\":2,\"kind\":\"history_restore\",\"transaction\":{{\"old_deck\":{},\"old_progress\":{},\"deck\":{},\"progress\":{}}},\"history\":{{\"base\":{},\"incoming\":{},\"next\":{}}}}}",
+                serde_json::to_string(&old_deck).unwrap(), serde_json::to_string(&f.old).unwrap(), q(&f.deck),
+                q(&serde_json::to_string_pretty(candidate).unwrap()), serde_json::to_string(&f.proof.base).unwrap(),
+                serde_json::to_string(&f.proof.incoming).unwrap(), serde_json::to_string(&candidate.audio_history).unwrap()).into_bytes()
+        }
+        #[cfg(not(feature = "early-trial"))]
+        fn finished(f: &F, candidate: &Progress, raw: &[u8], mut expected: Ledger) {
+            expected.insert(
+                "host/custom.tsv".into(),
+                Entry::File(f.deck.as_bytes().to_vec()),
+            );
+            let saved = serde_json::to_vec_pretty(candidate).unwrap();
+            expected.insert("host/progress.json".into(), Entry::File(saved.clone()));
+            expected.remove(Path::new("host/pending-material-commit.json"));
+            expected.insert("host/backups".into(), Entry::Directory);
+            if f.migrate {
+                f.migrated(&mut expected);
+            }
+            let archives = f.archives();
+            assert_eq!(
+                archives.len(),
+                1,
+                "one exact published envelope is archived"
+            );
+            assert_eq!(fs::read(&archives[0]).unwrap(), raw);
+            expected.insert(
+                archives[0].strip_prefix(&f.temp.0).unwrap().into(),
+                Entry::File(raw.to_vec()),
+            );
+            assert_eq!(
+                f.ledger(),
+                expected,
+                "no repairs, new history objects, or neighboring writes"
+            );
+            let actual: Progress =
+                serde_json::from_slice(&fs::read(f.file("progress.json")).unwrap()).unwrap();
+            assert_eq!(serde_json::to_vec_pretty(&actual).unwrap(), saved);
+        }
+        #[cfg(not(feature = "early-trial"))]
+        fn points(migrate: bool) -> Vec<CP> {
+            let mut v = vec![];
+            if migrate {
+                v.extend([CP::BeforeMigrationBackup, CP::AfterMigrationBackup]);
+            }
+            v.extend([CP::BeforeMaterialIntent, CP::AfterMaterialIntent]);
+            // Replay verifies the original v1 backup again; these are distinct calls.
+            if migrate {
+                v.extend([CP::BeforeMigrationBackup, CP::AfterMigrationBackup]);
+            }
+            v.extend([
+                CP::BeforeDeck,
+                CP::AfterDeck,
+                CP::BeforeMaterialProgress,
+                CP::AfterMaterialProgress,
+                CP::BeforeMaterialFinish,
+                CP::AfterMaterialFinish,
+            ]);
+            v
+        }
+
+        #[cfg(not(feature = "early-trial"))]
+        #[test]
+        fn r301_capture_is_read_only_and_none_requires_actual_absence() {
+            scenario(
+                "r301_capture_is_read_only_and_none_requires_actual_absence",
+                5,
+                |mode| {
+                    let mut f = clean(mode == 1);
+                    match mode {
+                        2 | 4 => {
+                            fs::remove_file(f.file("progress.json")).unwrap();
+                            f.old = None;
+                            f.proof.base = None;
+                        }
+                        3 => {
+                            f.old = Some(progress(None, "root absent"));
+                            f.proof.base = None;
+                            fs::write(f.file("progress.json"), f.old.as_ref().unwrap()).unwrap();
+                        }
+                        _ => {}
+                    }
+                    if mode == 4 {
+                        fs::remove_file(f.file("custom.tsv")).unwrap();
+                    }
+                    let before = f.ledger();
+                    let guard = acquire_progress_write().unwrap();
+                    let base = if mode == 0 {
+                        capture_restore_base_with_limits(
+                            &f.storage,
+                            &guard,
+                            Limits {
+                                deck: OLD_DECK.len() as u64,
+                                progress: f.old.as_ref().unwrap().len() as u64,
+                                intent: DEFAULT_LIMITS.intent,
+                            },
+                        )
+                    } else {
+                        capture_restore_base_under_guard(&f.storage, &guard)
+                    }
+                    .expect("capture valid real host, including exact byte caps");
+                    assert_eq!(base.history_root(), f.proof.base.as_ref());
+                    assert_eq!(f.ledger(), before);
+                    assert_eq!(
+                        acquire_progress_write().map(drop),
+                        Err(ProgressGateError::Reentrant)
+                    );
+                    drop(base);
+                    drop(guard);
+                    writable();
+                },
+            );
+        }
+
+        #[cfg(not(feature = "early-trial"))]
+        #[test]
+        fn r302_capture_rejects_pending_bad_metadata_and_unverified_closure() {
+            scenario(
+                "r302_capture_rejects_pending_bad_metadata_and_unverified_closure",
+                15,
+                |mode| {
+                    let f = clean(false);
+                    let mut limits = DEFAULT_LIMITS;
+                    match mode {
+                        0 => fs::write(f.file(PENDING), &f.raw).unwrap(),
+                        1 => fs::write(f.file(PENDING), b"bad pending").unwrap(),
+                        2 => fs::create_dir(f.file(PENDING)).unwrap(),
+                        3 => fs::write(f.file("custom.tsv"), [0xff]).unwrap(),
+                        4 => {
+                            fs::remove_file(f.file("custom.tsv")).unwrap();
+                            fs::create_dir(f.file("custom.tsv")).unwrap();
+                        }
+                        5 => limits.deck = OLD_DECK.len() as u64 - 1,
+                        6 => fs::write(f.file("progress.json"), [0xff]).unwrap(),
+                        7 => fs::write(f.file("progress.json"), b"{\"version\":2}").unwrap(),
+                        8 => {
+                            fs::remove_file(f.file("progress.json")).unwrap();
+                            fs::create_dir(f.file("progress.json")).unwrap();
+                        }
+                        9 => limits.progress = f.old.as_ref().unwrap().len() as u64 - 1,
+                        10 => {
+                            fs::remove_file(f.object(f.proof.base.as_ref().unwrap().as_blob()))
+                                .unwrap();
+                        }
+                        11 => {
+                            f.corrupt(0);
+                        }
+                        12 => {
+                            fs::remove_file(f.object(&f.original)).unwrap();
+                        }
+                        13 => fs::write(f.file("progress.json"), b"null").unwrap(),
+                        _ => fs::write(f.file("progress.json"), b"").unwrap(),
+                    }
+                    let before = f.ledger();
+                    let guard = acquire_progress_write().unwrap();
+                    assert!(
+                        capture_restore_base_with_limits(&f.storage, &guard, limits).is_err(),
+                        "capture mode={mode}"
+                    );
+                    assert_eq!(
+                        f.ledger(),
+                        before,
+                        "capture must not recover, normalize or repair"
+                    );
+                    drop(guard);
+                    writable();
+                },
+            );
+        }
+
+        #[cfg(not(feature = "early-trial"))]
+        #[test]
+        fn r303_capture_save_preserves_union_nonhistory_and_exact_archive() {
+            scenario(
+                "r303_capture_save_preserves_union_nonhistory_and_exact_archive",
+                6,
+                |mode| {
+                    let mut f = clean(mode == 1);
+                    if mode == 2 || mode == 5 {
+                        fs::remove_file(f.file("progress.json")).unwrap();
+                        f.old = None;
+                        f.proof.base = None;
+                        f.proof.next = f.proof.incoming.clone();
+                    }
+                    if mode == 3 {
+                        f.proof.incoming = None;
+                        f.proof.next = f.proof.base.clone();
+                    }
+                    if mode == 4 {
+                        f.old = Some(progress(None, "old without history"));
+                        fs::write(f.file("progress.json"), f.old.as_ref().unwrap()).unwrap();
+                        f.proof.base = None;
+                        f.proof.incoming = None;
+                        f.proof.next = None;
+                    }
+                    if mode == 5 {
+                        fs::remove_file(f.file("custom.tsv")).unwrap();
+                    }
+                    let mut candidate = proposed(&f);
+                    candidate.audio_history = f.proof.next.clone();
+                    candidate
+                        .japanese_drafts
+                        .insert("R3".into(), "保持\n\"日本語\\escape\u{1}".into());
+                    let raw = expected_raw(&f, &candidate);
+                    let before = f.ledger();
+                    let guard = acquire_progress_write().unwrap();
+                    let base = capture_restore_base_under_guard(&f.storage, &guard).unwrap();
+                    let result = save_history_restore_under_guard(
+                        &base,
+                        &f.deck,
+                        &candidate,
+                        f.proof.incoming.as_ref(),
+                    )
+                    .unwrap();
+                    assert_eq!(
+                        serde_json::to_vec_pretty(&result).unwrap(),
+                        serde_json::to_vec_pretty(&candidate).unwrap()
+                    );
+                    finished(&f, &candidate, &raw, before.clone());
+                    assert!(
+                        save_history_restore_under_guard(
+                            &base,
+                            &f.deck,
+                            &candidate,
+                            f.proof.incoming.as_ref()
+                        )
+                        .is_err(),
+                        "old token cannot rebase after success"
+                    );
+                    finished(&f, &candidate, &raw, before);
+                    drop(base);
+                    drop(guard);
+                    writable();
+                },
+            );
+        }
+
+        #[cfg(not(feature = "early-trial"))]
+        #[test]
+        fn r304_save_rejects_exact_cas_drift_and_pending_without_rebase() {
+            scenario(
+                "r304_save_rejects_exact_cas_drift_and_pending_without_rebase",
+                10,
+                |mode| {
+                    let mut f = clean(false);
+                    if mode == 8 {
+                        fs::remove_file(f.file("progress.json")).unwrap();
+                        f.old = None;
+                        f.proof.base = None;
+                    }
+                    if mode == 9 {
+                        fs::remove_file(f.file("custom.tsv")).unwrap();
+                    }
+                    let mut candidate = proposed(&f);
+                    if mode == 8 {
+                        // Keep authority valid for the captured missing base so
+                        // only the newly appeared old Progress causes refusal.
+                        candidate.audio_history = f.proof.incoming.clone();
+                    }
+                    let guard = acquire_progress_write().unwrap();
+                    let base = capture_restore_base_under_guard(&f.storage, &guard).unwrap();
+                    match mode {
+                        0 => fs::write(
+                            f.file("progress.json"),
+                            progress(f.proof.base.as_ref(), "changed nonhistory"),
+                        )
+                        .unwrap(),
+                        1 => fs::write(
+                            f.file("progress.json"),
+                            format!("{}\n", f.old.as_ref().unwrap()),
+                        )
+                        .unwrap(),
+                        2 => fs::write(
+                            f.file("progress.json"),
+                            progress(f.proof.incoming.as_ref(), "changed root"),
+                        )
+                        .unwrap(),
+                        3 => fs::remove_file(f.file("progress.json")).unwrap(),
+                        4 => fs::write(f.file("custom.tsv"), "changed old deck").unwrap(),
+                        5 => fs::remove_file(f.file("custom.tsv")).unwrap(),
+                        6 => fs::write(f.file(PENDING), &f.raw).unwrap(),
+                        7 => fs::create_dir(f.file(PENDING)).unwrap(),
+                        8 => {
+                            fs::write(f.file("progress.json"), progress(None, "appeared")).unwrap()
+                        }
+                        _ => fs::write(f.file("custom.tsv"), b"").unwrap(),
+                    }
+                    let injected = f.ledger();
+                    let called = Cell::new(0);
+                    let hook = Hook(|_| {
+                        called.set(called.get() + 1);
+                        Ok(())
+                    });
+                    let result = save_history_restore_with_publisher(
+                        &base,
+                        &f.deck,
+                        &candidate,
+                        f.proof.incoming.as_ref(),
+                        DEFAULT_LIMITS,
+                        &hook,
+                        |_, _| panic!("publication after failed CAS"),
+                    );
+                    assert!(result.is_err());
+                    assert_eq!(called.get(), 0);
+                    assert_eq!(f.ledger(), injected);
+                    assert!(guard.ensure_writable().is_ok());
+                    drop(base);
+                    drop(guard);
+                    writable();
+                },
+            );
+        }
+
+        #[cfg(not(feature = "early-trial"))]
+        #[test]
+        fn r305_save_validates_candidate_authority_and_local_objects_before_effects() {
+            scenario(
+                "r305_save_validates_candidate_authority_and_local_objects_before_effects",
+                9,
+                |mode| {
+                    let f = clean(false);
+                    let mut candidate = proposed(&f);
+                    let guard = acquire_progress_write().unwrap();
+                    let base = capture_restore_base_under_guard(&f.storage, &guard).unwrap();
+                    let mut deck = f.deck.as_str();
+                    let mut incoming = f.proof.incoming.as_ref();
+                    match mode {
+                        0 => candidate.settings.speech_volume = 2.0,
+                        1 => deck = "not a valid deck",
+                        2 => candidate.audio_history = f.proof.base.clone(),
+                        3 => candidate.audio_history = None,
+                        4 => incoming = None,
+                        5 => {
+                            f.corrupt(0);
+                        }
+                        6 => {
+                            f.corrupt(1);
+                        }
+                        7 => {
+                            fs::remove_file(f.object(f.proof.next.as_ref().unwrap().as_blob()))
+                                .unwrap();
+                        }
+                        _ => {
+                            f.corrupt(3);
+                        }
+                    }
+                    let injected = f.ledger();
+                    let count = Cell::new(0);
+                    let hook = Hook(|_| {
+                        count.set(count.get() + 1);
+                        Ok(())
+                    });
+                    assert!(save_history_restore_with_publisher(
+                        &base,
+                        deck,
+                        &candidate,
+                        incoming,
+                        DEFAULT_LIMITS,
+                        &hook,
+                        |_, _| panic!("invalid candidate reached publisher")
+                    )
+                    .is_err());
+                    assert_eq!(count.get(), 0);
+                    assert_eq!(f.ledger(), injected);
+                    drop(base);
+                    drop(guard);
+                    writable();
+                },
+            );
+        }
+
+        #[cfg(not(feature = "early-trial"))]
+        #[test]
+        fn r306_exact_utf8_field_and_escaped_envelope_limits_precede_migration() {
+            scenario(
+                "r306_exact_utf8_field_and_escaped_envelope_limits_precede_migration",
+                10,
+                |mode| {
+                    let field = mode / 2;
+                    let over = mode % 2 == 1;
+                    let mut f = clean(true);
+                    let mut candidate = proposed(&f);
+                    candidate
+                        .japanese_drafts
+                        .insert("limit".into(), "日本\n\"\\\u{1}".repeat(40));
+                    if field == 0 {
+                        fs::write(f.file("custom.tsv"), "旧\"\n".repeat(f.deck.len())).unwrap();
+                    }
+                    if field == 2 {
+                        let mut old = f.old.clone().unwrap();
+                        old.push_str(
+                            &" ".repeat(serde_json::to_vec_pretty(&candidate).unwrap().len() + 1),
+                        );
+                        fs::write(f.file("progress.json"), &old).unwrap();
+                        f.old = Some(old);
+                    }
+                    let raw = expected_raw(&f, &candidate);
+                    let old_deck = fs::read(f.file("custom.tsv")).unwrap().len() as u64;
+                    let old_progress = f.old.as_ref().unwrap().len() as u64;
+                    let new_progress = serde_json::to_vec_pretty(&candidate).unwrap().len() as u64;
+                    let mut limits = DEFAULT_LIMITS;
+                    let cap = match field {
+                        0 => old_deck,
+                        1 => f.deck.len() as u64,
+                        2 => old_progress,
+                        3 => new_progress,
+                        _ => raw.len() as u64,
+                    } - u64::from(over);
+                    match field {
+                        0 | 1 => limits.deck = cap,
+                        2 | 3 => limits.progress = cap,
+                        _ => limits.intent = cap,
+                    }
+                    let before = f.ledger();
+                    let guard = acquire_progress_write().unwrap();
+                    // Capture has its own bounds; the test isolates save's old/new checks.
+                    let base = capture_restore_base_under_guard(&f.storage, &guard).unwrap();
+                    let seen = RefCell::new(vec![]);
+                    let hook = Hook(|p| {
+                        seen.borrow_mut().push(p);
+                        Ok(())
+                    });
+                    let published = Cell::new(0);
+                    let result = save_history_restore_with_publisher(
+                        &base,
+                        &f.deck,
+                        &candidate,
+                        f.proof.incoming.as_ref(),
+                        limits,
+                        &hook,
+                        |p, b| {
+                            published.set(published.get() + 1);
+                            assert_eq!(b, raw);
+                            atomic_write(p, b)
+                        },
+                    );
+                    if over {
+                        assert!(result.is_err());
+                        assert_eq!(published.get(), 0);
+                        assert!(seen.borrow().is_empty());
+                        assert_eq!(f.ledger(), before);
+                    } else {
+                        assert!(result.is_ok());
+                        assert_eq!(published.get(), 1);
+                        assert_eq!(*seen.borrow(), points(true));
+                        finished(&f, &candidate, &raw, before);
+                    }
+                    drop(base);
+                    drop(guard);
+                    writable();
+                },
+            );
+        }
+
+        #[cfg(not(feature = "early-trial"))]
+        #[test]
+        fn r307_before_intent_rechecks_cas_pending_closure_and_guard() {
+            scenario(
+                "r307_before_intent_rechecks_cas_pending_closure_and_guard",
+                14,
+                |mode| {
+                    let mutation = mode % 7;
+                    let migrate = mode >= 7;
+                    let mut f = clean(migrate);
+                    let candidate = proposed(&f);
+                    let guard = acquire_progress_write().unwrap();
+                    let base = capture_restore_base_under_guard(&f.storage, &guard).unwrap();
+                    let seen = RefCell::new(vec![]);
+                    let injected = RefCell::new(None);
+                    let hook =
+                        Hook(|p| {
+                            seen.borrow_mut().push(p);
+                            if p == CP::BeforeMaterialIntent {
+                                match mutation {
+                                    0 => fs::write(
+                                        f.file("progress.json"),
+                                        format!("{}\n", f.old.as_ref().unwrap()),
+                                    )
+                                    .unwrap(),
+                                    1 => fs::write(f.file("custom.tsv"), b"author changed deck")
+                                        .unwrap(),
+                                    2 => fs::write(f.file(PENDING), b"author competing pending")
+                                        .unwrap(),
+                                    3 => {
+                                        f.corrupt(1);
+                                    }
+                                    4 => {
+                                        f.corrupt(2);
+                                    }
+                                    5 => guard.block_writes(),
+                                    _ => {}
+                                }
+                                *injected.borrow_mut() = Some(f.ledger());
+                                if mutation == 6 {
+                                    return Err(ProgressFaultError::Io);
+                                }
+                            }
+                            Ok(())
+                        });
+                    assert!(save_history_restore_with_publisher(
+                        &base,
+                        &f.deck,
+                        &candidate,
+                        f.proof.incoming.as_ref(),
+                        DEFAULT_LIMITS,
+                        &hook,
+                        |_, _| panic!("changed prepublication snapshot reached publisher")
+                    )
+                    .is_err());
+                    let all = points(migrate);
+                    let end = all
+                        .iter()
+                        .position(|p| *p == CP::BeforeMaterialIntent)
+                        .unwrap()
+                        + 1;
+                    assert_eq!(*seen.borrow(), all[..end]);
+                    assert_eq!(
+                        f.ledger(),
+                        injected
+                            .borrow()
+                            .clone()
+                            .expect("BeforeMaterialIntent reached")
+                    );
+                    if migrate {
+                        assert_eq!(
+                            fs::read(f.temp.0.join(f.migration_rel())).unwrap(),
+                            f.old.as_ref().unwrap().as_bytes()
+                        );
+                    }
+                    drop(hook);
+                    drop(base);
+                    drop(guard);
+                    if mutation == 5 {
+                        blocked(&mut f);
+                    } else {
+                        writable();
+                    }
+                },
+            );
+        }
+
+        #[cfg(not(feature = "early-trial"))]
+        #[test]
+        fn r308_publisher_status_is_checked_against_actual_pending_and_old_bytes() {
+            scenario(
+                "r308_publisher_status_is_checked_against_actual_pending_and_old_bytes",
+                16,
+                |mode| {
+                    let action = mode / 2;
+                    let fail = mode % 2 == 1;
+                    let mut f = clean(false);
+                    let candidate = proposed(&f);
+                    let raw = expected_raw(&f, &candidate);
+                    let before = f.ledger();
+                    let guard = acquire_progress_write().unwrap();
+                    let base = capture_restore_base_under_guard(&f.storage, &guard).unwrap();
+                    let events = RefCell::new(vec![]);
+                    let injected = RefCell::new(None);
+                    let calls = Cell::new(0);
+                    let hook = Hook(|p| {
+                        events.borrow_mut().push(p);
+                        Ok(())
+                    });
+                    let result = save_history_restore_with_publisher(
+                        &base,
+                        &f.deck,
+                        &candidate,
+                        f.proof.incoming.as_ref(),
+                        DEFAULT_LIMITS,
+                        &hook,
+                        |p, b| {
+                            calls.set(calls.get() + 1);
+                            assert_eq!(p, f.file(PENDING));
+                            assert_eq!(b, raw);
+                            match action {
+                                0 => {}
+                                1 => atomic_write(p, b).unwrap(),
+                                2 => fs::write(p, b"third pending").unwrap(),
+                                3 => fs::create_dir(p).unwrap(),
+                                4 => {
+                                    atomic_write(p, b).unwrap();
+                                    fs::write(f.file("custom.tsv"), b"third deck").unwrap();
+                                }
+                                5 => {
+                                    atomic_write(p, b).unwrap();
+                                    fs::remove_file(f.file("progress.json")).unwrap();
+                                }
+                                6 => {
+                                    atomic_write(p, b).unwrap();
+                                    fs::write(f.file("custom.tsv"), &f.deck).unwrap();
+                                }
+                                _ => {
+                                    atomic_write(p, b).unwrap();
+                                    fs::write(
+                                        f.file("progress.json"),
+                                        serde_json::to_vec_pretty(&candidate).unwrap(),
+                                    )
+                                    .unwrap();
+                                }
+                            }
+                            *injected.borrow_mut() = Some(f.ledger());
+                            if fail {
+                                Err("author publisher Err".into())
+                            } else {
+                                Ok(())
+                            }
+                        },
+                    );
+                    assert_eq!(calls.get(), 1);
+                    assert!(
+                        events.borrow().contains(&CP::AfterMaterialIntent),
+                        "After runs even publisher Err"
+                    );
+                    if action == 1 {
+                        assert!(result.is_ok());
+                        assert_eq!(*events.borrow(), points(false));
+                        finished(&f, &candidate, &raw, before);
+                    } else {
+                        assert!(result.is_err());
+                        assert_eq!(
+                            *events.borrow(),
+                            [CP::BeforeMaterialIntent, CP::AfterMaterialIntent]
+                        );
+                        assert_eq!(f.ledger(), injected.borrow().clone().unwrap());
+                    }
+                    drop(hook);
+                    drop(base);
+                    drop(guard);
+                    if action >= 2 {
+                        blocked(&mut f);
+                    } else {
+                        writable();
+                    }
+                },
+            );
+        }
+
+        #[cfg(not(feature = "early-trial"))]
+        #[test]
+        fn r309_after_intent_rechecks_all_closures_before_fault_result() {
+            scenario(
+                "r309_after_intent_rechecks_all_closures_before_fault_result",
+                24,
+                |mode| {
+                    // clean Ok/Err and each of base/incoming/next/original corruption
+                    // Ok/Err; plus absent publication controls, with publisher Ok/Err.
+                    let variant = mode / 2;
+                    let publish_err = mode % 2 == 1;
+                    let fail = variant % 2 == 1;
+                    let target = variant / 2;
+                    let mut f = clean(false);
+                    let candidate = proposed(&f);
+                    let raw = expected_raw(&f, &candidate);
+                    let before = f.ledger();
+                    let guard = acquire_progress_write().unwrap();
+                    let base = capture_restore_base_under_guard(&f.storage, &guard).unwrap();
+                    let events = RefCell::new(vec![]);
+                    let injected = RefCell::new(None);
+                    let hook = Hook(|p| {
+                        events.borrow_mut().push(p);
+                        if p == CP::AfterMaterialIntent {
+                            if (1..=4).contains(&target) {
+                                f.corrupt(target - 1);
+                            }
+                            *injected.borrow_mut() = Some(f.ledger());
+                            if fail {
+                                return Err(ProgressFaultError::Io);
+                            }
+                        }
+                        Ok(())
+                    });
+                    let result = save_history_restore_with_publisher(
+                        &base,
+                        &f.deck,
+                        &candidate,
+                        f.proof.incoming.as_ref(),
+                        DEFAULT_LIMITS,
+                        &hook,
+                        |p, b| {
+                            assert_eq!(b, raw);
+                            if target != 5 {
+                                atomic_write(p, b).unwrap();
+                            }
+                            if publish_err {
+                                Err("author post-publication Err".into())
+                            } else {
+                                Ok(())
+                            }
+                        },
+                    );
+                    if target == 0 && !fail {
+                        assert!(result.is_ok());
+                        assert_eq!(*events.borrow(), points(false));
+                        finished(&f, &candidate, &raw, before.clone());
+                    } else {
+                        assert!(result.is_err());
+                        assert_eq!(
+                            *events.borrow(),
+                            [CP::BeforeMaterialIntent, CP::AfterMaterialIntent]
+                        );
+                        assert_eq!(
+                            f.ledger(),
+                            injected
+                                .borrow()
+                                .clone()
+                                .expect("AfterMaterialIntent reached")
+                        );
+                    }
+                    drop(hook);
+                    if (1..=4).contains(&target) {
+                        let held = f.ledger();
+                        assert!(save_history_restore_with_publisher(
+                            &base,
+                            &f.deck,
+                            &candidate,
+                            f.proof.incoming.as_ref(),
+                            DEFAULT_LIMITS,
+                            &NoProgressFaults,
+                            |_, _| panic!("blocked token reused")
+                        )
+                        .is_err());
+                        assert_eq!(f.ledger(), held);
+                    }
+                    drop(base);
+                    drop(guard);
+                    if (1..=4).contains(&target) {
+                        blocked(&mut f);
+                    } else {
+                        writable();
+                        if target == 0 && fail {
+                            f.recover().unwrap();
+                            finished(&f, &candidate, &raw, before);
+                        }
+                    }
+                },
+            );
+        }
+
+        #[cfg(not(feature = "early-trial"))]
+        #[test]
+        fn r310_save_fault_order_distinguishes_migration_retry_and_real_completion() {
+            scenario(
+                "r310_save_fault_order_distinguishes_migration_retry_and_real_completion",
+                20,
+                |mode| {
+                    let migrate = mode >= 8;
+                    let index = if migrate { mode - 8 } else { mode };
+                    let f = clean(migrate);
+                    let candidate = proposed(&f);
+                    let raw = expected_raw(&f, &candidate);
+                    let before = f.ledger();
+                    let guard = acquire_progress_write().unwrap();
+                    let base = capture_restore_base_under_guard(&f.storage, &guard).unwrap();
+                    let seen = RefCell::new(vec![]);
+                    let at = RefCell::new(None);
+                    let publication = Cell::new(0);
+                    let hook = Hook(|p| {
+                        seen.borrow_mut().push(p);
+                        if seen.borrow().len() == index + 1 {
+                            *at.borrow_mut() = Some(f.ledger());
+                            return Err(ProgressFaultError::Io);
+                        }
+                        Ok(())
+                    });
+                    let result = save_history_restore_with_publisher(
+                        &base,
+                        &f.deck,
+                        &candidate,
+                        f.proof.incoming.as_ref(),
+                        DEFAULT_LIMITS,
+                        &hook,
+                        |p, b| {
+                            publication.set(publication.get() + 1);
+                            assert_eq!(b, raw);
+                            atomic_write(p, b)
+                        },
+                    );
+                    let full = points(migrate);
+                    assert_eq!(*seen.borrow(), full[..=index]);
+                    assert_eq!(
+                        f.ledger(),
+                        at.borrow().clone().expect("selected fault reached")
+                    );
+                    let intent_index = if migrate { 2 } else { 0 };
+                    assert_eq!(publication.get(), usize::from(index > intent_index));
+                    if index == full.len() - 1 {
+                        assert!(result.is_ok());
+                        finished(&f, &candidate, &raw, before.clone());
+                    } else {
+                        assert!(result.is_err());
+                    }
+                    drop(hook);
+                    drop(base);
+                    drop(guard);
+                    writable();
+                    if index > intent_index && index != full.len() - 1 {
+                        f.recover().unwrap();
+                        finished(&f, &candidate, &raw, before);
+                    } else if index <= intent_index {
+                        assert!(!f.file(PENDING).exists());
+                        let retry_before = f.ledger();
+                        let guard = acquire_progress_write().unwrap();
+                        let base = capture_restore_base_under_guard(&f.storage, &guard).unwrap();
+                        save_history_restore_under_guard(
+                            &base,
+                            &f.deck,
+                            &candidate,
+                            f.proof.incoming.as_ref(),
+                        )
+                        .unwrap();
+                        finished(&f, &candidate, &raw, retry_before);
+                    }
+                },
+            );
+        }
+
+        #[cfg(not(feature = "early-trial"))]
+        #[test]
+        fn r311_migration_backup_conflict_is_prepublication_refusal() {
+            scenario(
+                "r311_migration_backup_conflict_is_prepublication_refusal",
+                3,
+                |mode| {
+                    let f = clean(true);
+                    let candidate = proposed(&f);
+                    fs::create_dir(f.file("backups")).unwrap();
+                    let path = f.temp.0.join(f.migration_rel());
+                    match mode {
+                        0 => fs::write(&path, b"third old bytes").unwrap(),
+                        1 => fs::create_dir(&path).unwrap(),
+                        _ => fs::write(&path, f.old.as_ref().unwrap()).unwrap(),
+                    }
+                    let before = f.ledger();
+                    let raw = expected_raw(&f, &candidate);
+                    let guard = acquire_progress_write().unwrap();
+                    let base = capture_restore_base_under_guard(&f.storage, &guard).unwrap();
+                    let calls = Cell::new(0);
+                    let result = save_history_restore_with_publisher(
+                        &base,
+                        &f.deck,
+                        &candidate,
+                        f.proof.incoming.as_ref(),
+                        DEFAULT_LIMITS,
+                        &NoProgressFaults,
+                        |p, b| {
+                            calls.set(calls.get() + 1);
+                            atomic_write(p, b)
+                        },
+                    );
+                    if mode == 2 {
+                        assert!(result.is_ok());
+                        assert_eq!(calls.get(), 1);
+                        finished(&f, &candidate, &raw, before);
+                    } else {
+                        assert!(result.is_err());
+                        assert_eq!(calls.get(), 0);
+                        assert_eq!(f.ledger(), before);
+                    }
+                    drop(base);
+                    drop(guard);
+                    writable();
+                },
+            );
+        }
+
+        #[cfg(not(feature = "early-trial"))]
+        #[test]
+        fn r312_published_pending_blocks_writers_without_process_block() {
+            scenario(
+                "r312_published_pending_blocks_writers_without_process_block",
+                1,
+                |_| {
+                    let mut f = clean(false);
+                    let candidate = proposed(&f);
+                    let raw = expected_raw(&f, &candidate);
+                    let before = f.ledger();
+                    let guard = acquire_progress_write().unwrap();
+                    let base = capture_restore_base_under_guard(&f.storage, &guard).unwrap();
+                    let hook = Hook(|p| {
+                        if p == CP::AfterMaterialIntent {
+                            Err(ProgressFaultError::Io)
+                        } else {
+                            Ok(())
+                        }
+                    });
+                    assert!(save_history_restore_with_publisher(
+                        &base,
+                        &f.deck,
+                        &candidate,
+                        f.proof.incoming.as_ref(),
+                        DEFAULT_LIMITS,
+                        &hook,
+                        atomic_write
+                    )
+                    .is_err());
+                    drop(base);
+                    drop(guard);
+                    writable();
+                    let pending = f.ledger();
+                    assert_eq!(fs::read(f.file(PENDING)).unwrap(), raw);
+                    assert!(f.storage.save_progress(&candidate).is_err());
+                    assert!(commit::save_progress(f.path(), &f.deck, &candidate).is_err());
+                    let guard = acquire_progress_write().unwrap();
+                    assert!(capture_restore_base_under_guard(&f.storage, &guard).is_err());
+                    drop(guard);
+                    let request = FrozenHistoryRequest::new(
+                        HistoryMutation::SetTrash {
+                            target: TrialTarget {
+                                id: id(1),
+                                expected: f.trial.clone(),
+                            },
+                            trashed_at: None,
+                        },
+                        vec![],
+                    )
+                    .unwrap();
+                    let mut writer = HistoryWriter::new(
+                        &mut f.storage,
+                        &ProgressHistoryHead,
+                        HistoryQuota::v1(),
+                    )
+                    .unwrap();
+                    assert!(writer
+                        .prepare(
+                            OperationId::parse("22222222-2222-4222-8222-000000000003").unwrap(),
+                            None,
+                            &request
+                        )
+                        .is_err());
+                    drop(writer);
+                    assert_eq!(f.ledger(), pending);
+                    writable();
+                    f.recover().unwrap();
+                    finished(&f, &candidate, &raw, before);
+                    writable();
+                },
+            );
+        }
+
+        #[cfg(not(feature = "early-trial"))]
+        #[test]
+        fn r313_one_guard_excludes_same_host_writer_through_capture_and_save() {
+            scenario(
+                "r313_one_guard_excludes_same_host_writer_through_capture_and_save",
+                1,
+                |_| {
+                    use std::sync::mpsc;
+                    let f = clean(false);
+                    let candidate = proposed(&f);
+                    let raw = expected_raw(&f, &candidate);
+                    let before = f.ledger();
+                    let guard = acquire_progress_write().unwrap();
+                    let base = capture_restore_base_under_guard(&f.storage, &guard).unwrap();
+                    assert_eq!(
+                        acquire_progress_write().map(drop),
+                        Err(ProgressGateError::Reentrant)
+                    );
+                    assert!(commit::save_progress(f.path(), &f.deck, &candidate).is_err());
+                    let path = f.path().to_owned();
+                    let deck = f.deck.clone();
+                    let next = candidate.clone();
+                    let (entered_tx, entered_rx) = mpsc::channel();
+                    let (done_tx, done_rx) = mpsc::channel();
+                    let other = thread::spawn(move || {
+                        entered_tx.send(()).unwrap();
+                        let result = commit::save_progress(&path, &deck, &next);
+                        done_tx.send(result).unwrap();
+                    });
+                    entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+                    assert!(matches!(
+                        done_rx.recv_timeout(Duration::from_millis(100)),
+                        Err(mpsc::RecvTimeoutError::Timeout)
+                    ));
+                    save_history_restore_under_guard(
+                        &base,
+                        &f.deck,
+                        &candidate,
+                        f.proof.incoming.as_ref(),
+                    )
+                    .unwrap();
+                    finished(&f, &candidate, &raw, before);
+                    assert!(matches!(done_rx.try_recv(), Err(mpsc::TryRecvError::Empty)));
+                    drop(base);
+                    drop(guard);
+                    let saved = done_rx
+                        .recv_timeout(Duration::from_secs(5))
+                        .unwrap()
+                        .unwrap();
+                    other.join().unwrap();
+                    assert_eq!(saved.audio_history, candidate.audio_history);
+                    writable();
+                },
+            );
+        }
+
+        #[cfg(not(feature = "early-trial"))]
+        #[test]
+        fn r314_capture_and_existing_token_obey_block_and_poison_gates() {
+            scenario(
+                "r314_capture_and_existing_token_obey_block_and_poison_gates",
+                2,
+                |mode| {
+                    let mut f = clean(false);
+                    let candidate = proposed(&f);
+                    let before = f.ledger();
+                    if mode == 0 {
+                        let guard = acquire_progress_write().unwrap();
+                        let base = capture_restore_base_under_guard(&f.storage, &guard).unwrap();
+                        guard.block_writes();
+                        assert!(capture_restore_base_under_guard(&f.storage, &guard).is_err());
+                        assert!(save_history_restore_with_publisher(
+                            &base,
+                            &f.deck,
+                            &candidate,
+                            f.proof.incoming.as_ref(),
+                            DEFAULT_LIMITS,
+                            &NoProgressFaults,
+                            |_, _| panic!("write-block bypass")
+                        )
+                        .is_err());
+                        assert_eq!(f.ledger(), before);
+                        drop(base);
+                        drop(guard);
+                        blocked(&mut f);
+                    } else {
+                        assert!(thread::spawn(|| {
+                            let _guard = acquire_progress_write().unwrap();
+                            panic!("author intentionally poisons isolated gate");
+                        })
+                        .join()
+                        .is_err());
+                        assert_eq!(
+                            acquire_progress_write().map(drop),
+                            Err(ProgressGateError::Poisoned)
+                        );
+                        assert!(f.storage.save_progress(&candidate).is_err());
+                        assert!(commit::save_progress(f.path(), &f.deck, &candidate).is_err());
+                        assert_eq!(f.ledger(), before);
+                    }
+                },
+            );
+        }
+
+        #[cfg(feature = "early-trial")]
+        #[test]
+        fn r315_early_trial_rejects_save_even_when_every_history_root_is_none() {
+            scenario(
+                "r315_early_trial_rejects_save_even_when_every_history_root_is_none",
+                4,
+                |mode| {
+                    let mut f = clean(mode >= 2);
+                    if mode < 2 {
+                        f.old = Some(progress(None, "early no history"));
+                        fs::write(f.file("progress.json"), f.old.as_ref().unwrap()).unwrap();
+                    }
+                    let mut candidate = proposed(&f);
+                    candidate.audio_history = None;
+                    let before = f.ledger();
+                    let guard = acquire_progress_write().unwrap();
+                    let base = capture_restore_base_under_guard(&f.storage, &guard)
+                        .expect("root-free capture is read-only");
+                    assert!(base.history_root().is_none());
+                    if mode % 2 == 0 {
+                        assert!(
+                            save_history_restore_under_guard(&base, &f.deck, &candidate, None)
+                                .is_err()
+                        );
+                    } else {
+                        assert!(save_history_restore_with_publisher(
+                            &base,
+                            &f.deck,
+                            &candidate,
+                            None,
+                            DEFAULT_LIMITS,
+                            &NoProgressFaults,
+                            |_, _| panic!("early trial publication")
+                        )
+                        .is_err());
+                    }
+                    assert_eq!(f.ledger(), before);
+                    drop(base);
+                    drop(guard);
+                    writable();
+                },
+            );
+        }
+
+        #[cfg(feature = "early-trial")]
+        #[test]
+        fn r316_early_trial_capture_does_not_recover_pending() {
+            scenario(
+                "r316_early_trial_capture_does_not_recover_pending",
+                2,
+                |mode| {
+                    let mut f = clean(false);
+                    f.old = Some(progress(None, "early pending"));
+                    fs::write(f.file("progress.json"), f.old.as_ref().unwrap()).unwrap();
+                    fs::write(
+                        f.file(PENDING),
+                        if mode == 0 { f.raw.as_slice() } else { b"bad" },
+                    )
+                    .unwrap();
+                    let before = f.ledger();
+                    let guard = acquire_progress_write().unwrap();
+                    assert!(capture_restore_base_under_guard(&f.storage, &guard).is_err());
+                    assert_eq!(f.ledger(), before);
+                    drop(guard);
+                    writable();
+                },
+            );
+        }
+
+        #[cfg(not(feature = "early-trial"))]
+        #[test]
+        fn r317_token_uses_captured_host_and_never_borrows_another_hosts_closure() {
+            scenario(
+                "r317_token_uses_captured_host_and_never_borrows_another_hosts_closure",
+                1,
+                |_| {
+                    let f = clean(false);
+                    let mut candidate = proposed(&f);
+                    // A real second Storage has no local history objects. Objects in the
+                    // first host cannot authorize incoming roots for this captured host.
+                    candidate.audio_history = f.proof.incoming.clone();
+                    let before = f.ledger();
+                    let guard = acquire_progress_write().unwrap();
+                    let base = capture_restore_base_under_guard(&f.other, &guard).unwrap();
+                    assert!(base.history_root().is_none());
+                    assert!(save_history_restore_with_publisher(
+                        &base,
+                        &f.deck,
+                        &candidate,
+                        f.proof.incoming.as_ref(),
+                        DEFAULT_LIMITS,
+                        &NoProgressFaults,
+                        |_, _| panic!("foreign closure accepted")
+                    )
+                    .is_err());
+                    assert_eq!(f.ledger(), before);
+                    drop(base);
+                    drop(guard);
+                    writable();
+                },
+            );
+        }
+
+        #[cfg(not(feature = "early-trial"))]
+        #[test]
+        fn r318_after_intent_snapshot_is_reread_even_when_fault_returns_err() {
+            scenario(
+                "r318_after_intent_snapshot_is_reread_even_when_fault_returns_err",
+                12,
+                |mode| {
+                    let action = mode / 2;
+                    let fail = mode % 2 == 1;
+                    let mut f = clean(false);
+                    let candidate = proposed(&f);
+                    let guard = acquire_progress_write().unwrap();
+                    let base = capture_restore_base_under_guard(&f.storage, &guard).unwrap();
+                    let injected = RefCell::new(None);
+                    let events = RefCell::new(vec![]);
+                    let hook = Hook(|p| {
+                        events.borrow_mut().push(p);
+                        if p == CP::AfterMaterialIntent {
+                            match action {
+                                // No pending plus exact old/old is the explicit unpublished
+                                // observation in section 5, irrespective of callback status.
+                                0 => fs::remove_file(f.file(PENDING)).unwrap(),
+                                1 => fs::write(f.file(PENDING), b"third pending after fault")
+                                    .unwrap(),
+                                2 => {
+                                    fs::remove_file(f.file(PENDING)).unwrap();
+                                    fs::create_dir(f.file(PENDING)).unwrap();
+                                }
+                                3 => fs::write(f.file("custom.tsv"), &f.deck).unwrap(),
+                                4 => fs::write(
+                                    f.file("progress.json"),
+                                    serde_json::to_vec_pretty(&candidate).unwrap(),
+                                )
+                                .unwrap(),
+                                _ => fs::write(
+                                    f.file("progress.json"),
+                                    b"third progress after fault",
+                                )
+                                .unwrap(),
+                            }
+                            *injected.borrow_mut() = Some(f.ledger());
+                            if fail {
+                                return Err(ProgressFaultError::Io);
+                            }
+                        }
+                        Ok(())
+                    });
+                    assert!(save_history_restore_with_publisher(
+                        &base,
+                        &f.deck,
+                        &candidate,
+                        f.proof.incoming.as_ref(),
+                        DEFAULT_LIMITS,
+                        &hook,
+                        atomic_write
+                    )
+                    .is_err());
+                    assert_eq!(
+                        *events.borrow(),
+                        [CP::BeforeMaterialIntent, CP::AfterMaterialIntent]
+                    );
+                    assert_eq!(
+                        f.ledger(),
+                        injected.borrow().clone().expect("author mutation reached")
+                    );
+                    drop(hook);
+                    drop(base);
+                    drop(guard);
+                    if action == 0 {
+                        writable();
+                    } else {
+                        blocked(&mut f);
+                    }
+                },
+            );
+        }
+
+        #[cfg(not(feature = "early-trial"))]
+        #[test]
+        fn r319_migration_fault_corruption_never_publishes_or_rolls_back() {
+            scenario(
+                "r319_migration_fault_corruption_never_publishes_or_rolls_back",
+                4,
+                |mode| {
+                    let point = if mode / 2 == 0 {
+                        CP::BeforeMigrationBackup
+                    } else {
+                        CP::AfterMigrationBackup
+                    };
+                    let fail = mode % 2 == 1;
+                    let f = clean(true);
+                    let candidate = proposed(&f);
+                    let guard = acquire_progress_write().unwrap();
+                    let base = capture_restore_base_under_guard(&f.storage, &guard).unwrap();
+                    let injected = RefCell::new(None);
+                    let events = RefCell::new(vec![]);
+                    let hook = Hook(|p| {
+                        events.borrow_mut().push(p);
+                        if p == point {
+                            assert!(
+                                injected.borrow().is_none(),
+                                "only initial migration reached"
+                            );
+                            f.corrupt(3);
+                            *injected.borrow_mut() = Some(f.ledger());
+                            if fail {
+                                return Err(ProgressFaultError::Io);
+                            }
+                        }
+                        Ok(())
+                    });
+                    assert!(save_history_restore_with_publisher(
+                        &base,
+                        &f.deck,
+                        &candidate,
+                        f.proof.incoming.as_ref(),
+                        DEFAULT_LIMITS,
+                        &hook,
+                        |_, _| panic!("corrupt closure passed migration recheck")
+                    )
+                    .is_err());
+                    let mut expected = injected
+                        .borrow()
+                        .clone()
+                        .expect("migration injection reached");
+                    if !fail && point == CP::BeforeMigrationBackup {
+                        f.migrated(&mut expected);
+                    }
+                    assert_eq!(f.ledger(), expected);
+                    assert!(!f.file(PENDING).exists());
+                    let expected_points = if fail {
+                        if point == CP::BeforeMigrationBackup {
+                            vec![CP::BeforeMigrationBackup]
+                        } else {
+                            vec![CP::BeforeMigrationBackup, CP::AfterMigrationBackup]
+                        }
+                    } else {
+                        vec![
+                            CP::BeforeMigrationBackup,
+                            CP::AfterMigrationBackup,
+                            CP::BeforeMaterialIntent,
+                        ]
+                    };
+                    assert_eq!(*events.borrow(), expected_points);
+                    drop(hook);
+                    drop(base);
+                    drop(guard);
+                    writable();
+                },
+            );
+        }
+
+        #[cfg(not(feature = "early-trial"))]
+        #[test]
+        fn r320_read_denial_is_not_none_before_capture_or_after_publication() {
+            scenario(
+                "r320_read_denial_is_not_none_before_capture_or_after_publication",
+                5,
+                |mode| {
+                    let mut f = clean(false);
+                    let candidate = proposed(&f);
+                    let before = f.ledger();
+                    let guard = acquire_progress_write().unwrap();
+                    if mode < 2 {
+                        let name = if mode == 0 {
+                            "custom.tsv"
+                        } else {
+                            "progress.json"
+                        };
+                        let held = fs::OpenOptions::new()
+                            .read(true)
+                            .share_mode(0)
+                            .open(f.file(name))
+                            .expect("FIXTURE_FAILURE deny sharing");
+                        assert!(
+                            fs::read(f.file(name)).is_err(),
+                            "FIXTURE_FAILURE lock must deny read"
+                        );
+                        assert!(capture_restore_base_under_guard(&f.storage, &guard).is_err());
+                        drop(held);
+                        assert_eq!(f.ledger(), before);
+                        drop(guard);
+                        writable();
+                    } else {
+                        let base = capture_restore_base_under_guard(&f.storage, &guard).unwrap();
+                        let raw = expected_raw(&f, &candidate);
+                        let held = RefCell::new(None);
+                        let reached = Cell::new(0);
+                        let hook = Hook(|p| {
+                            if p == CP::AfterMaterialIntent {
+                                reached.set(reached.get() + 1);
+                                let name = match mode {
+                                    2 => PENDING,
+                                    3 => "custom.tsv",
+                                    _ => "progress.json",
+                                };
+                                let file = fs::OpenOptions::new()
+                                    .read(true)
+                                    .share_mode(0)
+                                    .open(f.file(name))
+                                    .expect("FIXTURE_FAILURE effect read denial");
+                                assert!(
+                                    fs::read(f.file(name)).is_err(),
+                                    "FIXTURE_FAILURE sharing lock inactive"
+                                );
+                                *held.borrow_mut() = Some(file);
+                            }
+                            Ok(())
+                        });
+                        assert!(save_history_restore_with_publisher(
+                            &base,
+                            &f.deck,
+                            &candidate,
+                            f.proof.incoming.as_ref(),
+                            DEFAULT_LIMITS,
+                            &hook,
+                            atomic_write
+                        )
+                        .is_err());
+                        assert_eq!(reached.get(), 1);
+                        drop(hook);
+                        drop(held.borrow_mut().take());
+                        let mut expected = before;
+                        expected
+                            .insert("host/pending-material-commit.json".into(), Entry::File(raw));
+                        assert_eq!(f.ledger(), expected);
+                        drop(base);
+                        drop(guard);
+                        blocked(&mut f);
+                    }
+                },
+            );
+        }
     }
 }
