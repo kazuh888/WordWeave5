@@ -223,6 +223,66 @@ P-I1/I2/I3の**それぞれ**で designer/implementer/test author/reviewer=`gpt-
 
 P-I全体の完了とP-H開始は3単位すべてのPost・全oracle集約後だけである。追加するreviewer確認は各境界の新差分に限定し、無関係な全suiteを3回反復しない。既定回帰・fmt/diff・I10/Windows全体gate、P-H/V/Aのquota/不足/容量合計、C/I6の承認/停止/世代境界は維持する。次のhandoffはP-M Post後の **P-I1独立作者 / `gpt-6-astra/high`** へ設計§3のvalidation契約と旧assets回帰を渡すことである。本追補は計画のみであり本体/試験実行・git書込・再委任はない。
 
+#### P-Hの5file限定所有（2026-12-14、再Pre前の計画追補）
+
+基準HEAD `f6532c6`。暫定判断を「既定3fileを保ち、Preのblocking P2二件に必要な共有走査だけ追加する」と置き、既存仕様AH-AC14–16、[P-H設計](design-i3-restore-history-plan.md) §2–4、現物のReadSession/inventoryと生成箇所を照合した。設計SHA-256 `74EFBF966FD81A1CA7142415377B35D274D9A80AD50F1A4C61DCFCF5136CA83A` は指定値と一致した。外部仕様の変更はなく新規執筆は非該当である。**P-Hを下記5fileの一つの受入単位へ精緻化する。これは所有の計画判断であり、P2解消の独立再Pre PASSでも実装開始許可でもない。** 旧3file記載は本追補の範囲だけ更新し、未完了計画を残す。
+
+| file | 本体の限定所有 | 独立作者の限定所有 |
+| --- | --- | --- |
+| `src/audio_history/backup.rs` | 設計§2/3のcrate限定plan/diffとprivate計数helper、V2 snapshotへのprivate役割bool接合だけ | 末尾専用 `i3_restore_plan_tests`。H01–05/07/08の実入口と手製算術oracle |
+| `src/audio_history.rs` | 設計済みplan/diff/入口のcrate限定再公開だけ | なし |
+| `src/audio_history/closure.rs` | §3aの同一verify body抽出、既存verify_snapshot wrapper維持、ReadSessionのprivate役割追跡とaccount成功時の記録だけ | 末尾専用cfg(test)。役割bool、同hash再参照、既存wrapper結果同値のH07 |
+| `src/audio_history/recovery.rs` | §3aの既存走査からInventory.entries/assets_presentを返す変更とENTRY_CAPのpub(super)化だけ。早期/通常returnを含む | 末尾専用cfg(test)。実走査のentry/安全なassets存在、history不在、既存retainedのH08 |
+| `tests/audio_history_restore_plan.rs` | なし | H06の公開U/reader接合前提だけ。private計画到達の代替にしない |
+
+別tree walk、別JSON参照走査、test専用計算body、新しい外部public façadeを作らず、既存二走査の観測値だけを共有する最小案である。現物のInventory/VerifiedHistorySnapshot生成箇所は上記所有内に収まる。既存上限・error・検査順・bytes検証・session_budget_exhausted・旧reader/compare/writer/recovery契約は維持する。共有構造変更による他file修正が必要になれば、その場で広げずplannerへ返す。本体/cfg(test)は同fileのため作者→実装者を逐次移譲し、他者差分を戻さない。
+
+P-Hのdesigner=`gpt-6-astra/high`、implementer=`gpt-6-astra/high`、test author=`gpt-6-astra/high`、test runner=`gpt-6.1-sol/medium`、reviewer=`gpt-6-astra/high`、固定planner/external-spec author=`gpt-6-astra/high` を維持する。親提供の現呼出可能一覧で両exact model/effortが対応済みである。難易度/危険は高/高であり、共有readerとinventoryへの影響、二種の件数上限、rootの役割重複を扱うため、契約・本体・独立oracle・レビューをAstra、固定差分の検証実施をSolへ割り当てる。モデル名から品質を推定しない。親モデル、役別skill、独立性、既定品質gateは変更しない。起動値と実行metadataを区別し、役/モデル/skill不在なら停止する。
+
+**受入は次の3条件である。**
+
+1. H01–06：既定union/全版/trash/receipt・retained quota・strict拒否を満たし、計画の成功/拒否ともsource/target bytesとdirectory集合を保つ。追加作成・cleanup・intent・保存/解析/通信は0である。
+2. H07：合成nextのdistinct closureを元rootの文書役割とpayload役割を区別して計数する。各snapshotでroot文書専用参照を除いてからunionし、共有payload、他方の元root bytes参照、receiptのみ合成、同hash異lengthを扱う。100,000を許可、100,001/overflowをstaging前に拒否し、既存単独snapshot上限を弱めない。
+3. H08：実inventoryのfile/dir・work/temp/recovery/未参照objectを保持し、missing distinct leafと必要なassets directory一つだけを投影する。history起点は0、temp→leafは一枠である。100,000を許可、100,001/overflowを最初の作成前に拒否する。private算術境界と小規模実走査を区別し、実100,000file/実disk-fullの実測へ読み替えない。
+
+P2二件は上記設計で是正する予定であり、独立再Preが未完了の間はblockingのままである。主なリスクはroot役割の除去でpayload参照まで落とす過少計数、inventoryへ新規directoryを足し忘れる過少計数、共通account変更で既存比較の予算動作を変えることである。手製境界・実小fixture・既存回帰の三者を分離して確認する。P-Aでstaging直前の新inventoryから同じ計画を再計算し、P-Iのstage後検証/Rの最終CAS・closureを維持することが前提である。このP-H所有はP-A/P-Iの変更権限を含まない。
+
+- [ ] 親が本限定所有を受領し、指定設計と追補を独立reviewerへ渡して**限定再Pre**を得る。対象はP2二件と共有走査delta、5file内の実現性・受入到達であり、旧Pre不合格を上書きしない。
+- [ ] **P-I1/I2/I3全Post・全oracle集約・所有返却→完成API接合確認**を満たす。現在の親引継ぎはP-I1完了、P-I2進行中である。再Pre PASSだけでP-H作者/本体/試験を開始しない。
+- [ ] 両gate後、独立作者→最小未実装API→非0件行動RED→実装→独立runner→Postと進む。H06だけのGREEN、compile失敗、未到達をP-H受入へ数えない。source/EXE hash、ケース実在名/件数、失敗/ignored/未実行を固定する。
+
+required verificationは `cargo test --locked --test audio_history_restore_plan` と `cargo test --locked --lib audio_history::backup::i3_restore_plan_tests`、closure/recoveryの新専用lib filterである。後者2本のmodule名は作者が作成後 `-- --list` で非0件・実在名を確定する。回帰は `audio_history_union`、`audio_history_closure`、`audio_history_compare`、`audio_history_recovery` の各既存integration target、および `cargo test --locked --lib audio_history::backup::i3_v2_snapshot_tests` を対象とし、reader予算とinventory利用側の変更影響を確認する。fmt/diff、独立Pre/Post、既定I10、Windows全体 `cargo test --all-targets --locked` / `cargo build --release --locked --bin wordweave5` は維持し、無関係な全suiteをこの計画工程で実行しない。
+
+対象外はstore/assetsのP-I作業、P-V/A observer署名・挿入位置の確定、C/I6のUI/停止/世代/揮発情報、追加writer・自動修復/削除・実学習データ・依存/設定/品質基準変更・git書込/公開である。未決は限定再Pre、P-I全Postとの完成API接合、作成後の新lib filter名である。次のhandoffは親の承認後の **独立reviewer / `gpt-6-astra/high` によるP-H限定再Pre** である。実装・作者dispatchは前記両gate後だけとする。
+
+本plannerの完了境界は本追補と文書差分/参照照合までであり、コード編集・試験実行・git書込・委譲は行わない。AGENTS/開発体制/KPI、planning Skill全文と参照DoDを読了し、開始時statusで既存store.rs、current、計測文書、未追跡作業を確認した。usage開始/終了counter・週枠・実行model/effort metadataは未取得、親子包含関係も未確認である。計測文書は所有外のため欠測を親へ返し、消費量を推定しない。
+
+#### P-I3 check_mediaとP-V/A接合の限定追補（2026-12-14）
+
+親からP-H限定再Pre PASSを受領した。これは前節の再Pre未決だけを解消し、P-I全Post待ちを解除しない。[P-V/A接合設計](design-i3-restore-preview.md) SHA-256 `9DC009C066658EFBA84B61F1FE8EF0A5053E69175476D584E1CFA7ED94E2BEB2` は指定値と一致した。暫定案を「check_mediaを既定P-I3のreadonly共有へ収め、P-V/Aのfile数・仕様・gateを維持する」と置き、既存AH-AC14–16/P設計/P-I設計へ照合して以下に精緻化する。外部仕様の新規執筆は非該当である。本追補の所有は本書の本節だけであり、進行中P-I2の本体/試験/固定差分へ割り込まない。
+
+**P-I3の追加所有は `src/store.rs` 内だけ**である。`RestoreTarget::check_media(&self, reference: &AssetRef, expected: &[u8]) -> Result<bool, String>` をcrate限定で追加し、publish_mediaの入力検証と保持parentからのreadonly leaf検証を共有する。trueは既存exact一致、falseは安全に確認した欠損、その他はErrであり、future publish権限を返さない。recheck→既存validate_asset_bytes→通常leaf/links=1/identity/長さ/exact EOF→Err時もrecheckを維持し、既知欠損assetsも同tokenで確認する。directory作成/write/temp/cleanupは0である。AfterReadの後段exact再読と失効条件は既存P-I3設計を共有し、別reader/任意path入口を作らない。作者は同fileおよび内包Windows adapterの専用cfg(test)だけを逐次所有する。既存P-I3一file、P-V五file、P-A三fileの総数は変えない。
+
+check_mediaの追加受入は、(1) 正常exact再利用と安全なdirectory/leaf欠損の区別、(2) 同長破損・型違い・hardlink・読取不能・AfterRead改変Ok/Err・identity失効の拒否、(3) 全分岐のtree不変とcreate/write/rename/cleanup0である。native正常到達はP-I3の新専用lib caseで実測し、AssetStore既存試験で代替しない。P-I2、既存readonly/publish/memory、assets/外部宛先の影響回帰を維持する。新file・外部public getter・権限/FS対応変更が必要ならplannerへ戻す。
+
+**P-Vの中間完成状態も受入対象**とする。private SourceFormatとpreview有無でlegacy本体より先にdispatchし、P-V段階ではv1/Noneだけ既存経路へ、v1/Someとv2/None・Someは副作用前Errとする。P-A完成後にSomeだけ新applyへ接続する。incoming=Noneをv2拒否の抜け道にせず、既存v1位置配列・公開field・media_count・legacy保存順の互換を保つ。SourceSeal/公開fields/current/旧metadata照合、guardをUI待機へ保持しないこと、同じbounded serializerの共有を設計§2どおり固定し、TSV同値だけでEntry全field不変を証明しない。
+
+**P-V/Aの観測seamは設計§4のprivate署名を採用予定**とする。`prepare_with_observer`、`preview_with_hooks<O,Q>`、`apply_with_hooks<O,Q,C>` とPrepared/PreviewReady/BeforeStage/各AfterHistory・AfterMedia/BeforeMemory/AfterMemory/BeforeCommitの限定点だけを `src/backup/restore_prepare.rs` 内に持つ。observer Result保持→同token再検査→段階別seal後検査→Result反映をOk/Err両方で確認する。Qは実available_bytes成功後だけ受け、Q後もrecheck、取得Errから成功を作らない。Cは呼出し0/1と候補を観測して実Rへ転送し、偽Progress成功や最終検査後の新注入点を作らない。check_mediaのnative検証はI3、計画時のPresent/Missing・distinct(id,kind)/異length拒否・disk上限/不足/overflowはV、staging前再照合と最終R接合はAへ分担する。v1 manifest外参照を勝手に取込へ追加しない。共有helper/seamは独立Pre後だけ着手する。
+
+**P-A実R中断fixtureは設計§5の自然なOS衝突案を条件付きで採用する。** 独立作者がpreview前から既存custom.tsvをWindows readonly handle/share_mode(FILE_SHARE_READ)で保持する隔離fixtureと、同内容lockなし正常対照を固定する。P-Aのstaging/memory完了→実R一回→専用pending発行→最初のmetadata置換失敗→旧deck/progress保持・pending exact残存を独立oracleで確認し、handle/Storage終了後の別process復旧までをP-Aの受入とする。通常読取/CAS成功を含め実到達を記録し、preflight停止・pending不在・fixture不成立は未到達である。P-M/旧metadataの読取と衝突handleが両立するかは未実測であり、限定Preで順序を確認してもruntime成功とはしない。archive名予測/sleep競合・R本体の追加fault口・新権限で救済しない。成立しなければ既存R成功だけでAを閉じず、追加接合をdesigner/planner/独立Preへ返す。
+
+P-A作者の所有は既定 `tests/audio_history_restore.rs` とrestore_prepare.rs専用cfg(test)、本体所有はrestore_prepare.rs/backup.rsだけである。子process試験入口も同試験file内に収め、別production fileを増やさない。Rの詳細checkpoint/第三状態/unknownは既存R試験、P-Aは上記実R到達/中断/別process復旧を担当し、証拠を相互代替しない。staging前は全ledger不変、開始後は既存metadata/rootと追加object/temp/memory残存、intent後はRの既定責任を区別する。AfterMemory/BeforeCommitの同内容別backups差替えOk/Err・無変更Err/Okの既定oracleも残す。
+
+P-I3、P-V、P-Aの各単位でdesigner/implementer/test author/reviewer=`gpt-6-astra/high`、test runner=`gpt-6.1-sol/medium`、固定planner/external-spec author=`gpt-6-astra/high` を明示する。親提供の対応可能一覧を継続し、指定値と実行metadataを区別する。難易度/危険は各高/最高である。保持handleとreadonly共有、preview後競合、実pending復旧の損失境界にAstraの設計・実装・独立oracle・レビューを割り当て、固定差分の実施をSolへ渡す既定理由を維持する。親モデル・skill・独立役・品質gateを変えず、不在を暗黙fallbackしない。
+
+- [ ] 親が本所有判断を受領し、**check_mediaの追加設計とP-V/A接合・実中断fixtureを限定独立Pre**へ渡す。P-H再Pre PASSをこの新deltaの承認へ流用しない。
+- [ ] P-I3は**P-I2独立Post・所有返却・完成API照合＋check_media限定Pre**後だけ開始する。P-VはP-M/P-I全体/P-H Post・所有返却・完成API接合＋P-V限定Pre後、P-AはP-V Post・接合＋P-A限定Pre後である。設計/計画だけの先行は本体/試験開始許可ではない。
+- [ ] 各作者→最小API→非0件行動RED→本体→独立runner/Postを維持する。check_mediaはstore専用lib、Vは `cargo test --locked --test audio_history_restore_prepare`、Aは `cargo test --locked --test audio_history_restore` と各private lib filterを作成後に実在名/件数で固定する。V/Aの未実装Errを最終完成へ数えない。
+
+required verificationは新caseに加え、I3は前述のP-I回帰、V/Aは既存v1/V3/E bytes・P-M/P-H・Rの変更影響回帰である。R接合は `cargo test --locked --test audio_history_restore_intent` と既存commit private caseを含む。source/試験EXE hash、observer/R/後検査の到達、RED→GREEN、失敗/ignored/未実行を固定し、Q注入と実disk不足を分ける。既定fmt/diff、独立Pre/Post、I10/Windows全体test/releaseを維持する。公開UI接続、C/I6の承認/停止/世代/揮発情報、実学習データ/外部送信、新依存/設定/権限/公開は対象外である。
+
+未決は新deltaの限定Pre、P-I2以降の完了gate、readonly handle下での実R中断到達、新caseの実在filterである。次のhandoffは親承認後の **independent reviewer / `gpt-6-astra/high` による本deltaの限定Pre** であり、現在のP-I2編集を止めたり変更したりしない。本追補は計画/参照/文書検査のみであり、コード/試験実行・git操作・委譲は行わない。usage開始/終了counter・週枠・runtime metadataは引き続き未取得であり、親へ欠測として返す。
+
 ### I7: I2/3と独立した純粋比較の接合準備
 
 2026-12-13、親からの限定訂正を受領し、[design-i0.md](design-i0.md) §2/7の共有crate責任を再照合した。前記のhost限定3file案を、**I7-core→I7-host** の2単位に訂正する。純比較の正本はpractice-historyであり二hostへ複製しない。親からdesigner/spec担当の確認として、選択済みTrial/Runを入力にpure比較を先行できるとの引継ぎを受領した。I3の保存/復元とI6の選択UIを待たず進められるが、未確定条件を既知の同条件へ混ぜず、出所・理由とともに個別保持する。
