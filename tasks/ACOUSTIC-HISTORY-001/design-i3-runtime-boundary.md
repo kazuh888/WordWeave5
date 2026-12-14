@@ -220,3 +220,139 @@ hostから見えない開始終了ABAを逃さないため、上表の各実遷�
 終了境界は制御可能なmock task/channelで固定し、sleep競合でis_finishedを期待しない。observer試験前後のbytes/世代/台帳epochはworkerをlatchで止めて比較し、自律task完了と観測の副作用を混同しない。TasksFinishedだけでremote停止を主張しない。正常idleの正例は「初期化から追跡したQwen未起動領域」と「runtime未作成で実task回収済みの当該領域」であり、host全Readyの正例ではない。
 
 C0-03の物理媒体停止ack、C0-04のink/他owner全coverage、C0-05の全host ReadyとI6実接合は後続に残す。src/app.rsでspeaker/ink等のfield存在は確認したが、その実owner/停止APIを今回改修しない。C0-O限定PreとP-M/I/H/V/A全Post・所有返却後に作者→最小API→行動RED→本体→独立runner/Postへ進む。C0-OのPostをC0/C/I3完了へ読み替えず、既存モデル・全gateは維持する。本更新は設計/静的照合のみで、実装・試験実行・委譲・git書込は行っていない。
+
+## 8. C0-D限定追補：AudioLoadJobのローカル終了証拠
+
+2026-12-15。対象HEAD `d4d968a9a319985be475125051a4f70866df77c2`。入力計画末尾I3-C0-Dの読取時SHA-256は `94C0A1FE869DB97BB63F29ADD27381C1E7A2940171687FD8800AA3EAFCA7F4CC`。designer割当は `gpt-6-astra/high`、API/interface Skill適用、実行metadataは未取得である。親からC0-O独立Post完了を受領した。旧節の着手前記録は履歴として保持する。本節は承認済みAH-AC09/15/16の内部観測だけを精緻化する。新画面・UI操作・永続化・送信・待機は追加せず、日本語表示、両軸button中央配置、拡大・狭幅の描画変更は非該当である。
+
+**設計判定：本体は指定4fileで成立する。ただし既存C0-O試験1件の期待移譲が必要であり、§8.7の作者所有補足をplannerが確定するまで本体dispatch不可である。** 本節は設計提案であり、実装・停止・試験成功を証明したものではない。
+
+### 8.1 実装根拠と停止保証の上限
+
+| 現物 | 確認した根拠とDへの制約 |
+| --- | --- |
+| `tools/qwen-audio/src/audio_jobs.rs` の `start_with` / `try_take` / `Drop` / `shutdown` | registryが `(CancellationToken, JoinHandle<()>)` を所有する。次startでfinished handleをjoin、shutdownでcancel後にlock外joinする。jobはreceiverとcancelだけを持つ。送信の後にthreadが終了するため、try_take成功、Disconnected、cancel、job Dropは終了証拠にならない |
+| `src/app/qwen_reading_ui.rs` の `select_audio` / `poll_audio` / `stop_media` / `close` / `Drop` | startはselect_audioの1箇所。None選択は即return。置換・poll・stop_mediaがjob=Noneとし、close/GoToSettings/check_target/Dropは既存close/stop_mediaへ集約される。pollはjobを外した後、phase・controllerの成否により採用を決める |
+| `src/app/backup_ui.rs` の `retire_qwen` / `collect_finished` | 現状はAudioLoad有無をsticky media lossへ畳む。controller witnessの回収集合と履歴は別である。Dもこの構造を再利用し、controller終了だけからload終了を推定しない |
+| `src/app.rs` の既存 `collect_finished` 呼出し | updateと終了時の既存呼出しを再利用できる。Dの編集所有にapp.rsは不要である |
+| `audio.rs::read_audio` / `AudioInput::decode` | read_audioは同期read中の前後で取消しを照合する。RIFFはparseへ直接進む。他形式はbackendを呼ぶ。取消要求は進行中のOS readの物理中断を保証しない |
+| `audio_backend.rs::supervise` / `stop_child` / `finish_cleanup` | 通常経路はchild.waitとscoped pipe workerのjoin、3GPではtemp closeを行う。一方kill失敗は無視、wait失敗はエラー化、stop_childはkill/wait双方の失敗を捨てる。panicでChildの明示kill/waitを必ず行うguardはない。temp cleanupも失敗し得る |
+
+したがってDのFinishedは**同じload threadのローカル終了**だけを表す。scoped pipe threadはscopeから戻れば終了するが、child停止・temp削除成功を全正常/エラー/取消し/panicで証明するper-load情報は返らない。既存の「load returns only after cleanup」コメントやglobal cleanup-warningの有無を個別ackにしない。Dでは全開始loadについて別の `decoder_stop_unobserved` 理由を保持する。WAV／存在しないpathの試験も、公開証拠にbackend到達情報がない以上、この理由を解除しない。過度な停止主張を避けるための保守的範囲であり、decoder改修・追加保証は後続単位である。録音・再生・Tokio runtime・remote停止もDのFinishedからは導かない。
+
+### 8.2 qwen-audioの追加読取契約
+
+以下は採用する署名である。全structのfieldはprivate、constructor/Deserialize/任意終了値を設定するAPIは公開しない。`lib.rs` はこれらのre-exportだけを追加する。既存start/try_take/cancel/shutdown署名とエラー対応は維持する。
+
+```rust
+// tools/qwen-audio/src/audio_jobs.rs
+pub struct AudioLoadIdentity { /* Arc<()>; Clone, Eq, Hash */ }
+pub struct AudioLoadWitness { /* Clone; Arc<private evidence> */ }
+pub struct AudioLoadSnapshot { /* Clone; private fields */ }
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum AudioLoadThreadState { Running, Finished, Unknown }
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum AudioLoadReceiverState { Open, Consumed, Dropped }
+impl AudioLoadJob {
+    pub fn runtime_witness(&self) -> AudioLoadWitness;
+}
+impl AudioLoadWitness {
+    pub fn identity(&self) -> AudioLoadIdentity;
+    pub fn snapshot(&self) -> AudioLoadSnapshot;
+}
+impl AudioLoadSnapshot {
+    pub fn thread_state(&self) -> AudioLoadThreadState;
+    pub fn receiver_state(&self) -> AudioLoadReceiverState;
+    pub fn cancel_requested(&self) -> bool;
+}
+```
+
+identityはload生成時に一度だけ割り当てたArcのallocation同一性で比較し、Hashも同じpointer identityを使う（`Arc<()>` のallocationは参照countを持つ）。cloneは同一load、別startは別loadである。参照を保持する限りallocationは再利用されず、path・thread ID・個数・時刻・controller generationをload IDに代用しない。raw pointerの数値公開、永続化、global連番は不要である。hostの履歴はidentityを保持し、過去loadとのABAを防ぐ。
+
+既存registryのtuple形とprivate `start_with` は維持し、tuple第2要素をprivate `TrackedWorker` にする。これは既存呼出しと同形の `is_finished(&self) -> bool` / `join(self) -> std::thread::Result<()>` を持ち、**同じ実JoinHandle**を共有evidence内の `Mutex<HandleState>` へ保持する。job/witnessはこのevidenceへのArcだけを持つ。worker closureにはこのArcを渡さず、既存cancel cloneとsenderだけを渡す。新thread、常駐reaper、registry検索APIは追加しない。
+
+`HandleState` は `Held(JoinHandle<()>)`、`Joining { already_finished: bool }`、`Joined` である。read-only snapshotはtry_lockしてHeldのis_finishedを読み、Joiningは回収前に実is_finishedを確認済みならFinished、それ以外はRunning、JoinedはFinishedを返す。joinは実handleをtakeしてJoiningを記録し、guardを外して既存の位置でjoinし、**joinがOkでもpanicのErrでも返った後**にJoinedを記録する。worker内の末尾flagやDrop guardをFinishedへ使わない。従来の次start回収／shutdown／private testの直接joinをこのwrapperへ集約するため、registryから除去された後もwitnessはJoinedを読める。witness読取はjoinもregistry lockも取得せず、UIを待機させない。
+
+短いlockの競合は一時Unknown、毒化・handle移管/公開の不整合はlock外のAtomicBoolによるsticky evidence lossとする。観測はpoisonをUnknownとして返すだけで修復/flag更新をせず、移管・回収側がlossを記録する。既存join/cancelを省略する理由にせず、cleanup側はpoisonからhandleを回収して従来のjoinを行いながら、証拠はUnknownを保持する。join中に状態を公開できなかった場合も空状態をFinishedにしない。collectorが終端を確定した後は歴史値を保持できるが、sticky lossを消すAPIはない。
+
+receiver状態は実所有遷移からだけ更新する。`try_take` がSomeを返すときConsumed、未消費receiverをDropしたときDropped、EmptyではOpenを保つ。Consumedの後のjob DropでDroppedへ上書きしない。cancel_requestedは既存tokenのis_cancelledを読む。成功をtry_takeしたjobのDropも既存どおりcancelを発行するため、trueを「結果は不採用」「取消しで停止した」という意味にしない。複数fieldは同時刻のtransaction snapshotではないが、receiver終端とthread Finishedは単調であり、両者の古い組合せは保守的な未完となる。実jobの唯一のreceiverは引き続きjobにあり、witnessは音声bytes・結果・receiverを所有/消費しない。
+
+`start_with` の通常Err出口はregistry.closedによるspawn前拒否とBuilder.spawnの失敗だけである。この契約を明記し、spawn成功後に証拠登録失敗を理由とするErr出口を新設しない。hostはこの限定契約によってのみ「このstartではworker未生成」と記録できる。未知のErr一般を未起動と推定しない。後にspawn後Errが必要になれば本契約を再設計する。panic/プロセス異常終了は通常Err契約外である。
+
+### 8.3 hostの型・所有・照合
+
+`backup_ui.rs` の既存台帳へload別記録を追加する。新しいhost全体registryやWordApp fieldは作らない。履歴mapのkeyはopaque identity、valueはQwen owner、開始generation（履歴）、採用状態、最後にcollectorが確定したthread状態とする。未終了witnessだけを別mapへ保持し、Finishedを初回確定したらそこから除く。既存owner履歴と同じく小さな完了記録は残す。未採用だが終了済みloadはwitnessを毎frame再走査せず、採用イベントで状態を進める。
+
+```rust
+// src/app/backup_ui.rs。pub(super)、field private。
+pub(super) enum AudioLoadDisposition { Awaiting, Handling, Adopted, Discarded }
+impl RestoreRuntimeEvidence {
+    pub(super) fn register_audio_load(&self, owner: u64, generation: u64,
+        witness: qwen_audio::AudioLoadWitness);
+    pub(super) fn note_audio_load(&self, owner: u64,
+        id: &qwen_audio::AudioLoadIdentity, next: AudioLoadDisposition);
+    pub(super) fn note_audio_start_failed(&self, owner: u64);
+    // collect_finished / snapshotは既存署名のまま拡張する。
+}
+```
+
+registerは登録済み・未引退の同Qwen ownerと未重複identityを要求し、witnessと履歴を同じRefCell借用内で保存する。jobをWordAppへ露出する前の同一UI操作で、witness取得→登録→job保持の順にする。短時間でthreadが先に終了していても正当であり、Runningを登録前提にしない。owner不在、他ownerへの同identity登録、二重登録、引退後start、generation上限、借用不能、epoch overflowはsticky coverage lossである。登録失敗を利用者向け新しい取消し/エラーへ変換せず、従来jobの処理は維持し、観測だけをUnknownにする。既存media_present[AudioLoad]は登録時true、Handlingまたはjob破棄によるDiscarded時falseへ更新し、当該ownerに同時に2個のAwaitingを作らない。古いterminal loadの完了で新loadのpresentをfalseへ変えない。
+
+`QwenRuntimeSnapshot` と初回 `QwenRetirementObservation` には `audio_load_identity: Option<AudioLoadIdentity>` を追加し、現jobのwitnessから読む。既存audio_job_presentは保持し、None/Someとの一致を照合する。これにより引退前に、当該dialogに本当に保持されるjobと台帳のactive loadを照合できる。初回DTOは従来どおり不変であり、終了後にflag/identity/世代を書き換えない。過去DTOに新規完了値を追記しない。
+
+採用状態は `Awaiting -> Handling -> Adopted | Discarded`、または `Awaiting -> Discarded` だけである。Handlingはtry_take後にlocal変数がまだ結果を保持する窓であり、receiver=Consumedだけでは採用失効済みにしない。Adoptedはset_validated_audio成功・raw_audio設定まで完了、Discardedはphase拒否/Err/設定失敗、またはjob破棄によるreceiver失効を確認した既存遷移を意味する。これらは一度のload処理の採用完了であり、保存済み/揮発内容なしを意味しない。terminalの同内容再通知は冪等でepoch不変、逆遷移/別terminalへの変更/owner不一致はUnknownにする。
+
+### 8.4 実遷移への接合とepoch
+
+| 既存の実経路 | Dの記録位置・順序 |
+| --- | --- |
+| `select_audio(None)`、recorder存在、controller.clear_audio失敗 | 現行returnを維持し、load開始/破棄を記録しない。None選択は全観測値も不変 |
+| 選択変更 | 現行controller.clear_audio→raw_audio clearを維持。旧jobのidentity/witnessを確保し、現行job=Noneの直後に旧identityをDiscardedとする。その後stop_playback、label設定、startの順も維持 |
+| start成功 | 即witness登録後にself.audio_jobへ保持。新identityだけAwaiting。旧loadの終了待ちは別記録に残る。成功登録でepochを1回進める |
+| start Err | 旧load破棄は既に記録済み。上記spawn前失敗契約に基づくnote_audio_start_failedでepochを進め、今回の架空loadは作らない。既存noticeは維持。以前のloss/未完は解除しない |
+| `poll_audio` のSome | 当該identityをHandlingにしてから現行job=None。現行phase判定・controllerへの採用を行い、全return経路でAdoptedまたはDiscardedを記録する。既存note_controller_changeも維持。Emptyは変化なし |
+| `stop_media`、close、Drop | witnessはstart時から台帳所有である。現jobのidentity取得→現行job=None→Discardedの記録を行う。closeの初回DTO→controller.close→stop_media→raw_audio/sent_preview clear→runtime.shutdown_backgroundという順は変えない。新cancel/join/waitを呼ばない |
+| `collect_finished` | 未終了loadのwitnessだけtry読取し、同identityのFinishedを初回採用するときepochを進めて履歴へ固定、未終了集合から除く。終端採用状態なら当該ローカルload成分だけQuiesced。それ以外はFinishedAwaitingAdoption |
+
+各採用状態の実変化もchecked epochを1回進める。read-only snapshot、重複terminal通知、同じFinishedの再表示では進めない。collectorの借用不能はwitnessを残して次周期で再試行する。登録/採用イベントの借用不能は実遷移を失うためsticky lossであり、次snapshotで回復した扱いにしない。overflow時も証拠を成功確定/除去せずUnknownを残す。threadが自律終了しただけではepochを更新できないため、snapshotには実読取thread状態と採用状態も含め、後続の二時点比較でepochだけを比較しない。Dは新apply capabilityを発行しない。
+
+snapshotは保持witnessと歴史値をread-onlyで投影し、try_take/poll/join/cancel/retain/clear/save/shutdownを実行しない。未回収Finishedを見ても台帳を更新せず、collectorの確定値と混同しない。jobがなくても旧loadのRunning/Unknown/Handlingを残す。旧loadの完了と新load・別Qwen ownerの完了は別keyで判定する。controller generationは採用中に変わるため「開始generationと現在値が違う」だけで正常loadを誤失効させず、identityと実採用経路を使う。I6のTrial/Run/generation契約への代用にはしない。
+
+### 8.5 集約、回復、保全
+
+既存 `media_owner_lost[AudioLoad]` は**未追跡/喪失のsticky成分として残す**。正しく登録されたloadの開始/破棄は新load記録を使い、従来の `MediaOwnerChanged(AudioLoad, lost=true)` を発行しない。`retire_qwen` はDTOのidentity、有無、同ownerのactive記録を照合できる場合だけ当該jobについて従来の一律loss付与を省き、tracked Retiringへ渡す。照合できなければ旧lossに加えてcoverage lossを保持する。台帳中の他の古いloadも独立に残す。generic MediaOwnerChangedによる過去loss、synthetic未登録ownerのlossをclearする処理は置かない。
+
+ownerの集約はcontroller条件と全load条件の積とする。controllerが終わっても未終了load/Handling/AwaitingがあればRetiring、ローカルloadがFinishedかつAdopted/DiscardedならそのloadだけQuiescedである。evidence lossと `decoder_stop_unobserved`、Recorder/Speaker loss、runtime_shutdown_unobservedは別理由としてUnknownを残す。全load停止済みでもこれらをclearしない。現行の未保存audio/prepared/result/raw_audio/sent_preview、日本語draft、inkの理由・初回DTOも保持する。busyとunknownは併存できる。host全Readyは依然未成立である。
+
+一時read競合は再読取、未終了threadは既存collectorで回復可能である。失われた登録/採用情報、毒化、不明なdecoder終了を「時間が経った」ことで解消しない。再表示から再解析/再送しない。Dに永続書込み順序はなく、ledger/原音/履歴/設定を一切変更しない。台帳はプロセス内だけで、終了時に保存/復元する実行状態ではない。再起動後に旧workerを自動再実行せず、旧プロセスの物理cleanup成功も主張しない。停止確認の新しいUIやcleanup方式が必要なら後続仕様/所有へ戻す。
+
+### 8.6 独立oracle、試験seam、停止条件
+
+予定filterは次の3個である。作者が実装した後の `-- --list` で実在・非0件を固定し、現時点では存在/実行済みと扱わない。新試験は各file末尾D専用cfg(test)、lib.rsには試験口を追加しない。
+
+| ID / 対応受入 | 専用moduleと独立oracle |
+| --- | --- |
+| D01 / C0-01・03、AH-AC09・15 | `audio_jobs::c0_audio_load_tests`。隔離Registryと既存private start_withで、load closureをchannelで停止。cancel/Drop後も実workerがlatch内にいることを独立に確認し、Running→実handle終了→Finishedを比較。finished未受信、Consumed、Dropped、panic、registry.closed拒否、次start回収、shutdown join後のwitnessを別caseにする |
+| D02 / C0-02・04、AH-AC16 | 同module。観測前後のtry_take結果、cancel token、receiver状態を別操作で確認し、witness読取が結果を先取りしないことを検査。送信済みでthread未終了の窓も下記private seamで固定。借用競合/poisonはUnknownであり、解除可能な競合とsticky lossを区別 |
+| D03 / C0-01・03・05 | `app::qwen_reading_ui::c0_audio_load_owner_tests`。合成WAVを一時fileへ作り、実select_audio→登録→poll採用、置換→旧job破棄、close→Drop→collector→snapshotを通す。別caseで存在しない一時pathのloadを通す。real witnessのidentityと台帳記録を照合し、初回DTO不変・None選択不変・同個数ABA・別owner非干渉を確認 |
+| D04 / C0-02・04・05、AH-AC16 | `app::backup_ui::c0_audio_load_evidence_tests`。D03 helperの実job/実witnessを用い、二重登録、別owner誤登録、未bind、borrow失敗、epoch overflow、同terminal冪等、矛盾terminal拒否、collector回収集合と履歴の分離を確認。過去media loss/Recorder/Speaker/runtime/decoder Unknownは個別に残る。日本語draft・raw_audio・結果・台帳/ledger不変を観測前後で照合 |
+
+coreの実thread境界は試験専用のprivate after-send hookで固定できる。実装者は `start_with` のproduction共通本体でsender.send直後に、cfg(test)時だけ選択できるchannel/latch hookを設け、通常呼出しではno-opとする。試験入口の署名は `#[cfg(test)] fn start_with_after_send(registry: &Mutex<Registry>, load: impl FnOnce(&CancellationToken) -> Result<AudioInput, SafeError> + Send + 'static, after_send: impl FnOnce() + Send + 'static) -> Result<Self, SafeError>` とし、AudioLoadJob内のprivateメソッドである。作者がそのprivate seamを使用し、送信到達→latch待機→try_take→snapshotが未終了→release→join完了という順を確認する。thread内flagを終了oracleにせず、実handleのis_finished/joinと対照する。これはaudio_jobs.rs内だけで完結し、公開constructor、feature/harness変更、新依存、別crateへのテスト用APIは不要である。spawn失敗はclosed拒否を実試験し、Builder.spawnのOS失敗については通常Errがspawn前だけである静的根拠と未注入を別記する。OS資源枯渇を起こして再現しない。
+
+host側は公開の実startとread-only witnessだけを用いる。qwen-audioのcfg(test) hookをhostにre-exportしない。hostでthread終了を待つcaseはdeadline付きyieldループで**実Finishedを観測するまで**待ち、経過時間から終了を推定しない。deadline超過は失敗/未確認であり成功扱いしない。hostはthreadのRunning窓を決め打ちせず、Awaiting/Handling/terminalのhost遷移とreal identityの接合を検証する。時間窓の厳密な証明はD01/D02で担当し、host試験の弱い代用品にしない。合成WAVはbackendを起動しないため、物理decoder全停止の実証にはならない。
+
+core試験のlatchは失敗時もrelease/joinするRAII cleanupを所有し、隔離Registryを最後にshutdownする。host caseでglobal shutdownを呼ぶと以後のテストのstartを閉じてしまうため禁止する。hostは自身の各real witnessのFinishedまで確認し、正常完了時の一時file/worker残留を報告する。global registry内のfinished handleは既存の次start/プロセス終了回収対象であり、まだ実行中のworkerと区別する。timeout時はfixtureを無理に消して成功とせず、未完と残留をrunnerへ報告する。
+
+最小API段階は公開型・読取stubとprivate seamの署名までであり、任意Finishedを返すstubは不可である。作者→実装者の最小API→作者の独立行動REDをcore/hostで取得する。未実装panic等がfixture成立後の期待を遮るREDと、API不在compile失敗/0件/fixture不成立を分け、後段未到達assertを明記する。新specや見込みのGREENからREDを推定しない。
+
+### 8.7 所有不足1件とhandoff
+
+既存 `src/app/qwen_reading_ui.rs::c0_qwen_owner_tests::c003_real_decoder_start_then_close_keeps_media_loss_even_with_empty_task_set` は、実loadのclose後 `record.media_lost[1] == true` を固定する。これはC0-Oでは正しく、Dの「追跡成功loadを既存lossへ畳まない」契約とは両立しない。D専用cfg(test)だけという現所有ではこの1件の期待移譲が許可されていない。**plannerへ、独立作者に当該1caseだけの限定所有を追加することを返す。** 実装者へ旧期待変更を渡さず、現在の記述も本設計作業では変更しない。
+
+移譲案は、親が旧case/source hash/119件runner/Post証拠を固定し、作者が同じ存在しないpath・実select_audio・close/Dropを維持して、新oracle「追跡済みloadはlegacy media_lost[1]を新設しない、同identityの実終了とDiscardedを台帳に残す、decoder_stop_unobservedによりowner非Quiesced、初回DTOは不変」へ置き換えることである。単なるloss assert削除、Ok/Err両許容、ignore/条件分岐は不可である。新D専用helperだけを追加し、既存C0-O共通probe/fixtureや他caseの変更は不要とする。generic未追跡media lossを検証するbackup_ui.rs既存caseはそのまま維持する。audio_jobs.rs既存private試験の直接 `.join()` はTrackedWorkerの同形メソッドで維持でき、旧試験編集は不要である。
+
+限定Preは4file境界、real handleの単一所有/回収後証拠、初回DTO、全job=None経路、採用Handling窓、Unknownの分離、試験1件移譲を対象とする。Pre後にplannerが所有と署名/試験順を精緻化し、作者へ渡す。本体の所有は計画の4fileのままである。decoder停止保証の追加には後続owner設計が必要だが、今回のローカル終了範囲を実装するための第5fileは不要である。
+
+runnerは既定qwen-audio `--no-default-features --features windows-credentials --lib audio_jobs::`、hostのD03/D04 filterを通常/early-trial、既存audio_jobs/C0-O/controller/closeの影響回帰で実施し、実在一覧・非0件・source/test/EXE hash・RED→GREEN・未到達/残留を固定する。全gate/モデルは計画のまま、Windows全体test/releaseと独立Postを省略しない。D01/D02の環境不足はhost試験で代替合格にしない。下位decoder終了保証、Recorder/Speaker、runtime、全host Ready、I6、C UI/applyは未完のままである。
+
+本担当の完了境界は本節だけの追加と参照/差分の静的確認である。ビルド・試験・本体/テスト編集・委譲・git書込・公開は行わない。usage開始/終了counter・週枠・実行model/effort metadataは取得できず、親へのKPI引継ぎは欠測とする。

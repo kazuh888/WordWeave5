@@ -414,3 +414,64 @@ P-V-Tのplanner/external-spec author/designer/implementer/test author/reviewer�
 **類似caseの照合**：`tests/audio_history_backup.rs::b03_prepare_rejects_wire2_root_with_correct_hash` は `legacy_bundle(..., manifest_version=1)` にroot付きProgressを入れる負例であり、有効v2目録の拒否ではない。このcaseと未知/重複/破損のprepare拒否は変更しない。`src/backup.rs` と `src/app/backup_ui.rs` のprepare拒否もprogress破損後の負例である。作成中P-V新規試験を除く既存backup関連検索では、他の有効v2 prepare拒否を確認していない。PSSA等の過去期待値は無関係であり対象外である。
 
 次のhandoffは親受領後の**P-V-T独立作者 / `gpt-6-astra/high`**である。親が同fileの使用中runner/レビューとの非競合を確認し、既定P-M/I/H Post条件とP-V本体着手前の順を守る。P-AのSome 2条件移譲は前節のままで、このpreview無し拒否はP-Aでも維持する。本plannerは本節だけを追加し、本体/試験変更・実行・委譲・git書込は行わない。usage/runtime metadataは未取得である。
+
+#### I3-C0-D暫定追補：音声読込ジョブの停止証拠を先行する（2026-12-15）
+
+HEAD `d4d968a9a319985be475125051a4f70866df77c2`。親よりP-M/I/H/V/AとC0-OのPost完了を受領し、[結果末尾](backup-v2-results.md)のC0-O通常/早期119件成功・媒体停止未確認を照合した。親が実行中のWindows全体test結果は本追補時点では未取得である。[境界設計](design-i3-runtime-boundary.md) §5/7と本計画のI3-C/C0-Oを再利用する。**次の一単位をI3-C0-D「QwenDialog由来AudioLoadJobのローカル終了証拠とhost観測」とする。これは追加設計前の暫定計画であり、署名・証拠寿命・独立試験経路を設計/限定Pre後に本節へ追補してから本体をdispatchする。** 作業リストも本節に置き、既存未完了plan/todoは変更しない。
+
+現物根拠：`tools/qwen-audio/src/audio_jobs.rs` は実 `JoinHandle<()>` をregistryに保持し、jobのDropはcancel要求だけである。完了handleのjoinは次のstartまたは終了時shutdownで行う。`try_take` は結果を消費しreceiverを外すため観測口ではなく、結果受信だけでもthread終了とは限らない。host側 `select_audio` / `poll_audio` / `stop_media` はjobを外す前にAudioLoadの喪失を記録し、台帳は媒体のsticky lossを保持する。この一経路には実handleという終了判定の基礎が既にあり、録音のdevice解放、再生のStop失敗・Drop保証とは独立に分割できる。したがってDを先行する。録音/再生を同単位へ入れて停止の意味を共通化しない。
+
+**完了境界と除外。** Dは、登録した各loadの開始・結果未採用・取消要求・job破棄後の終了待ち・実終了を識別し、dialog消失後も同じloadの証拠をhostへ残すところまでである。新しい取消し/待機UI、結果自動採用、音声保存/破棄、restore/export接続、録音/再生、Tokio runtime終了、他画面の全coverage、I6を含まない。共有qwen-audio APIの既存GUI/終了処理との互換は必要だが、別hostの台帳導入まで拡張しない。decoder内部の改修、manifest/lock、権限・設定・harness変更も所有外である。
+
+| file（計4本） | 追加設計後の本体所有上限。作者は同fileのD専用cfg(test)だけを先行/逐次所有 |
+| --- | --- |
+| `tools/qwen-audio/src/audio_jobs.rs` | load固有のopaque読取witness、実handle/回収済み証拠の寿命、既存registry/start/try_take/cancel/Drop/shutdownとの最小接合。取消しと終了を別状態にする |
+| `tools/qwen-audio/src/lib.rs` | hostが必要とするopaque読取型のre-exportだけ。任意終了値・テスト専用constructor・新公開mutatorは追加しない |
+| `src/app/qwen_reading_ui.rs` | 各loadの開始時登録、結果採用/破棄・置換・close/Drop時の証拠移管、read-only投影。既存録音/再生や表示・操作の意味は変更しない |
+| `src/app/backup_ui.rs` | Qwen ownerとload identityを対応づけて保持し、既存collect_finishedとsnapshotへ接合。AudioLoadの追跡済み待機と証拠喪失を分離する |
+
+`src/app.rs` は既存collect_finished呼出しを再利用する読取依存であり編集所有に加えない。`src/qwen_reading.rs`、`src/media.rs`、`src/media/speech.rs`、decoder backend、store/P系、既存試験共通fixtureも所有外である。4本で成立しなければdesignerが具体的不足をplannerへ返し、最大5本の別判断または再分割を行う。予備第5fileを自動付与しない。共有fileの本体/試験は同時編集せず所有返却してから次役へ渡す。
+
+**追加設計で固定する事項。** 既存設計へのD追補だけをdesignerが所有する。opaqueなload identityとwitnessのexact API、実handleの保持主体、次start/終了時join後も読める終了証拠、host移管の失敗/借用不能/重複/overflow、result採用経路の失効、開始・完了・回収のepoch更新点を確定する。cancel発行、receiver切断、sender送信済み、job=None、Drop、期限切れのいずれも終了ackにしない。実handleのis_finishedまたはjoin完了に結び付いた証拠と、採用待ち/採用失効を別軸にする。終了済みを毎frame無制限に再走査せず、未確認loadだけを回収対象へ残す。
+
+現在の `media_owner_lost[AudioLoad]` を成功時に一括clearする設計は禁止する。**最初から登録/移管できたloadのRetiringだけを、そのidentityの終了証拠で解消**できる状態に分ける。登録漏れ、過去owner喪失、既存sticky coverage-loss、Recorder/Speaker、runtime終了未観測は残す。C0-Oの初回引退DTOも書き換えない。同時に旧loadが引退し新loadが動く場合と、同個数ABAを個別に追跡する。start失敗はworker未生成の証拠がある場合だけその事実を記録し、返値Errだけで未起動と推定しない。
+
+`audio_jobs.rs` の「load返却後にchild/pipe/temp cleanup済み」というコメントだけでは子decoderまで停止した保証を確定しない。designerは `audio.rs` → `audio_backend.rs` の正常/エラー/取消し/panic時の所有終了を必要箇所だけ照合する。Dのackが証明できる範囲をローカルload threadと下位owner別に明記する。下位owner終了の証拠が不足すればその成分はUnknownのまま、追加改修は別単位へ返す。停止確認のために既存cleanup/取消し方式やUI待機を変える提案が必要なら、D本体に混ぜない。
+
+受入は次の3条件である。
+
+1. **終了と採用の区別（C0-01/03/05）**：開始、cancel直後、終了前、finished未受信、受信/採用後、置換/close/Drop後、panic、start失敗を区別する。jobが消えても終了待ちは残り、同identityの実終了と採用失効/完了の両方が確認されたload成分だけ停止済みとなる。誤登録・保持不能・ABA・overflowはfail-closedである。
+2. **既存挙動と保全（C0-02/04）**：観測はtry_take/poll/join/cancel/shutdown/clear/saveを呼ばず、receiver、取消状態、未保存raw_audio/結果/確認内容、日本語draft、ink、ledgerを変えない。既存選択の取消し `select_audio(None)` は不変、既存の選択変更/closeが行う破棄は元の順序・意味を維持し、観測のための新しい破棄/採用/送信を追加しない。復元による保全済みとも記録しない。
+3. **hostへの実接合と限定完了**：production startからwitness登録→dialog消失→既存collector→read-only snapshotまで到達し、旧load完了が新loadや別ownerの終了を証明しない。host全Readyは依然未成立であり、媒体/他owner/runtimeの残Unknownを保持する。ライブラリ単体のfake終了だけでhost完了としない。
+
+| 単位 | planner / external-spec author | designer | implementer | test author | test runner | reviewer | 難易度/危険・選定理由 |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| I3-C0-D | 各 `gpt-6-astra/high` | `gpt-6-astra/high` | `gpt-6-astra/high` | `gpt-6-astra/high` | `gpt-6.1-sol/medium` | `gpt-6-astra/high` | 高/高。crate間のowner寿命・取消し/採用競合・証拠の取り違えを扱う設計/本体/独立oracle/レビューは既定Astra、固定差分の実行は既定Sol |
+
+親が両exact model/effortの呼出対応を確認済みである。起動引数で明示し、runtime metadataとは区別する。役別skill/独立性/親モデル/品質gateは不変で、利用不能ならblockerである。AH-AC09/15/16と既存C0契約内では外部仕様新規執筆は非該当。新しい待機・自動取消し・音声破棄/保存保証・操作変更が必要になった時だけ固定spec authorと独立仕様レビューへ戻し、利用者判断の具体的境界を親へ示す。現時点で追加判断を要求しない。
+
+- [ ] **D設計→限定Pre→計画精緻化**：親承認後にdesignerへ上記一書を渡す。reviewerは4fileでの実handle/witness寿命、全開始/消失経路、取消し/既存UI非変更、下位owner保証の限界、sticky Unknown、独立試験の到達口を確認する。型が存在するだけの設計では本体へ進めない。
+- [ ] **作者→最小API→独立行動RED**：P/C0-O所有返却・D限定Pre・親の全体検証状況確認後に作者へ移譲する。qwen-audio側は既存private `start_with` と隔離registry/channel/latchで終了前後を制御する。hostは実AudioLoadJobからのopaque証拠受渡しと既存collect_finishedを通す専用caseを持つ。crateを越える試験口/最小APIの所有・必要性を設計で確定し、public偽ackやsleep依存を追加しない。compile失敗・0件・fixture未成立はREDに数えず、未到達assertを明記する。
+- [ ] **実装→独立runner/Post**：固定source/test/EXE hash・非0件一覧・ケース対応で新D、既存audio_jobs、C0-O/controller/close、通常/早期hostの影響回帰を検証する。取消し前後・結果送信とthread終了の間・旧load残留中の新load・完了済みregistry回収後・未bind/二重close・観測非破壊を独立oracleで分ける。終了後の合成worker/fixture残留と未確認範囲を報告する。
+
+required verificationは `cargo test --locked --manifest-path tools/qwen-audio/Cargo.toml --no-default-features --features windows-credentials --lib audio_jobs::`、hostの `cargo test --locked --bin wordweave5 <D実在filter>` と同じfilterの `--features early-trial`、影響する既存C0-O lib/bin filterである。新filterは設計/作者が確定し、実行前に各 `-- --list` で非0件を固定する。独立crateの環境前提が不足すれば明示して止め、host試験だけで代替合格にしない。fmt・対象diff、独立Pre/Post、I10とWindows配布時の `cargo test --all-targets --locked` / `cargo build --release --locked --bin wordweave5` は維持する。親の現在の全体実行はC0-O時点の証拠であり将来D差分の検証ではない。mock/合成WAVの成功を実機マイク・player・外部decoder全停止へ拡張しない。
+
+**未決と次handoff。** I5c-2L独立crate展開のアクセス拒否OS5は停止のまま、I6接続/本体・全host Ready・後続C UI/applyは未決/BLOCKEDを維持する。D完了後に録音、再生、runtime/他coverageを別単位として選定する。今の次handoffは**designer / `gpt-6-astra/high` に境界設計§5/7へD限定追補を依頼すること**であり、実装者への直接dispatchではない。本plannerは本節だけを追記し、文書参照/現物/末尾差分を静的確認する。コード/テスト変更・実行・build・設定変更・委譲・git書込は行わない。usage開始/終了counter、週枠、返却runtime model/effortは未取得であり、親への計測引継ぎでは欠測とする。
+
+#### I3-C0-D-T：設計Pre後の既存1試験移譲と採用整合（2026-12-15）
+
+HEAD `d4d968a`。[D設計](design-i3-runtime-boundary.md) §8のファイルSHA-256 `9FCD2470A9BEADC14CEF76928D80E5D148344A7440EDAA874398658A22B1BDDE` を照合し、限定Pre通過を親から受領した。前節の設計待ちを本精緻化で更新する。本体は既定4fileのまま、exact API/real worker・witness・host登録・試験seamは§8.2–8.6を採用する。**独立作者にだけ、qwen_reading_ui.rsの既存 `c0_qwen_owner_tests::c003_real_decoder_start_then_close_keeps_media_loss_even_with_empty_task_set` 1件の期待移譲を追加所有する。** D-TはD内の試験移譲工程であり別機能の完成単位ではない。実装者は当該期待・旧試験・共通fixtureを変更しない。
+
+旧caseの存在しない一時path、実 `select_audio` によるjob生成、epoch進行、close→Drop、初回DTO保全、owner非Quiescedを維持する。変更対象は「実loadのcloseなら常にlegacy media_lost[1]=true」というC0-Oの過渡的期待だけである。Dでは同じfixtureについて、**production登録で同一identityの実witnessが台帳へ保持され、実thread FinishedとDiscardedが確認され、当該追跡済みloadにlegacy lossを新設せず、decoder_stop_unobservedとowner非Quiesced・初回DTO不変が残る**ことをすべて求める。意味に合うcase名変更とD専用helper利用は許容するが、旧C0-O共通probe/fixtureや他caseは変更しない。単なるassert削除、手動登録したfake ownerでの代用、条件付き期待、Ok/Err両許容、ignore、全体Unknownだけの成功判定は禁止する。generic未追跡media loss、Recorder/Speaker/runtime/過去coverage lossの既存拒否は不変である。
+
+**Pre勧告のreceiver/disposition整合をD03/D04の必須受入へ加える。** 同identityの実receiver証拠について、AdoptedにはConsumed、DiscardedにはConsumedまたはDroppedを要求する。Openとterminal（Adopted/Discarded）の組合せ、AdoptedとDroppedの組合せはUnknownを保持し、当該loadをQuiescedへ確定しない。Finishedだけやcancel_requested=trueだけでは採用完了を証明しない。Awaiting/Handlingはreceiver=Consumedでも未採用として扱う。独立作者は実job/実witnessを用いた正常組合せと、private host試験内での不一致注入を別caseにし、collector/snapshot双方で誤確定とUnknown解除がないことを確認する。public偽receiver/終了値の生成口は追加しない。
+
+thread Finishedを先に回収した後でも、後続の実receiver終端とdispositionを同identityで照合できる証拠を保持する。Finished時点のOpenを固定して永久に正常terminalを拒否することも、witness回収後にhost enumだけを信じて成功扱いすることも不可である。毎frameの終了確認集合と、後の採用整合確認に必要な読取証拠の寿命を区別する。最小API/実装handoffはこの条件を含める。§8の保持方式に追加設計が必要ならdesignerへ限定返却し、本体側の推測で契約を緩めない。
+
+- [ ] **旧証拠固定→作者移譲**：親が変更前のcase全文/名前、source/test hash、C0-Oの119件runner/Postとログ所在（`logs/i3-c0o-runner` 等）、対象EXE/listとの対応を固定する。既存成功は当時の契約の証拠として保存し、未取得artifactを推定しない。使用中runner/レビューの所有返却後、独立作者へD専用試験と上記1caseを渡す。追加fixture/helperまで旧共通部変更が必要ならplannerへ戻す。
+- [ ] **期待差分の限定Pre→最小API→行動RED**：reviewerが同fixture・1case限定・旧証拠保全・厳密な登録/停止/保全oracle・receiver整合を確認する。作者による最小API不在のcompile失敗は「接合待ち」でありREDではない。所有返却後に実装者が設計内の最小API/private seamだけを接合し、独立作者/runnerがfixture成立と実start到達を確認して新期待の失敗を取得する。旧本体が残すlegacy loss、登録未実装、またはfixture成立後の未実装境界を区別して記録し、後段未到達assertを列挙する。0件、fixture不成立、deadline超過を目的の行動REDへ読み替えない。本体完成後のGREENからREDを推定しない。
+- [ ] **実装→独立runner/PostでDへ統合**：D01–04に加え移譲caseを通常/early-trial双方の実在名・非0件一覧で固定し、新caseと既存C0-O target/影響回帰を実行する。同identityの実終了・receiver/disposition整合・legacy loss非新設・下位decoder Unknown・owner非Quiesced・初回DTOの全assert到達とsource/test/EXE hashを記録する。Postは旧C0-O成功とDでの厳密期待を対応づけ、未追跡/不一致の既存拒否が残ることを確認する。D-T単独のREDや限定Preを機能完了にせず、D全oracle・runner/Post成立までDを未完とする。
+
+本D/D-Tの7役はplanner/external-spec author/designer/implementer/test author/reviewerが各 `gpt-6-astra/high`、test runnerが `gpt-6.1-sol/medium`。難易度/危険は高/高であり、停止と採用の独立証拠・過渡的期待の移譲をAstra、固定対象の実施をSolへ割り当てる既定理由を維持する。外部仕様新規執筆は非該当、親モデル・役別skill・独立性・fmt/diff・I10/Windows全体test/releaseは不変である。下位decoderはWAV/不存在pathでもUnknownを保持し、実worker終了を物理decoder停止へ拡張しない。I5c-2LのOS5、I6、host全Ready、後続C接続は未決のままである。
+
+次handoffは**親による旧証拠固定と所有確認後、独立作者 / `gpt-6-astra/high` へD設計§8・本追補・限定Pre勧告を渡すこと**である。本担当は計画末尾だけを精緻化し、文書/hash/現caseを静的照合した。後続試験/実装・試験実行・build・設定変更・委譲・git書込は行っていない。usage開始/終了counter、週枠、runtime model/effort metadataは未取得として親へ返す。
