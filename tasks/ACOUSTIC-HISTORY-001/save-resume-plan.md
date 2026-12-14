@@ -372,3 +372,24 @@ C0のrequired verificationは新専用lib case（現controller）とbin wordweav
 C0-Oの7役はplanner/external-spec author/designer/implementer/test author/reviewerが各 `gpt-6-astra/high`、test runnerが `gpt-6.1-sol/medium` である。親提供の対応済みexact値を維持し、高難度/高危険のowner寿命と独立oracleをAstra、固定対象の実施をSolへ割り当てる。既存仕様再利用につきspec新規執筆は非該当。後続媒体単位のモデルは同じ候補を維持するが、所有/契約未確定のままdispatchしない。親モデル・役別skill・独立性・品質gateは不変である。
 
 **blockingは部分的に解消**した。C0-Oの計画上のfile所有不足は解消し、次の設計反映へ進める。C0-O本体はP完了/設計Pre待ち、媒体ack・全host Ready・Cの新UI/apply・I6本体は引き続きBLOCKEDである。I5c-2LのOS5停止、未測定/未取得usageも維持する。本追補以外の編集、src/store.rs読取、実装/実行/委譲/git書込は行わない。
+
+#### P-V→P-A：過渡的Some oracleの限定移譲（2026-12-15）
+
+HEAD `75b3e45`。[接合設計](design-i3-restore-preview.md) §1/5のSHA-256 `9DC009C066658EFBA84B61F1FE8EF0A5053E69175476D584E1CFA7ED94E2BEB2` を照合した。既定仕様はP-V段階の安全な未実装ErrとP-A段階の実適用を明確に分けているが、P-Aの外部prepare target所有が不足する。P-Aを**計4file**へ精緻化し、独立作者へ `tests/audio_history_restore_prepare.rs` の**P-Vで明示固定したv1/Some・v2/Someの正常fixtureに対する過渡的dispatch期待だけ**を追加所有する。既定本体2本、`tests/audio_history_restore.rs`、各専用cfg(test)は不変。外部仕様・公開API変更はなく、新規仕様執筆は非該当である。
+
+| 条件 | P-V最終対象 | P-A最終対象 |
+| --- | --- | --- |
+| 正常v1 / Some preview | 副作用前Err、全ledger不変 | 実R適用成功、現履歴root保持、返却deck/Progressと再読値の一致 |
+| 正常v2 / Some preview | 副作用前Err、全ledger不変 | 実R適用成功、手製期待union/root・全版/trash/媒体と返却値/再読値の一致。incoming=Noneの正当fixtureも既定どおり現root保持 |
+| v1 / None、v2 / None、seal不一致・破損・容量等の負例 | 既定成功/拒否oracle | **不変**。Someであることだけを成功条件にせず、正常fixtureだけを移行 |
+
+移行後の成功oracleは `is_ok()` だけでなく、実保存後の非履歴field/ai_calls日別max・日本語draftの予定memory退避、source不変・既存媒体保全・pending完了を既定P-A契約に照合する。外部prepare targetから実適用へ到達した結果を確認し、実R呼出し一回・実返値採用は既定private C転送試験と接合する。試験のためのpublic hookや偽R成功を追加しない。private試験だけの成功で外部2条件を省略しない。
+
+- [ ] **P-V作者段階**で2条件を独立に識別できるcase ID/実在filterと該当assertを明示する。v1/None、v2/None、負例と同じ表駆動caseに含める場合も対象行とassert対応を固定する。P-V実装・独立runner/Postでは両SomeがErr/ledger不変である旧期待を実行し、source/test/EXE hash、実行case、旧期待全文とログを既存P-V引継ぎ証拠へ保存する。未実行証拠を先に存在扱いしない。
+- [ ] **P-V Post・所有返却後**、親が固定証拠と2条件の変更範囲をP-A独立作者へ移譲する。作者がP-A設計の正常成功oracleへ置き換える差分を作り、独立reviewerがP-A限定Preで「承認済み段階遷移、旧証拠保全、2条件のみ、None/負例不変、厳密成功oracle」を確認する。P-V進行中/runner固定中に先行変更しない。関連fixture/helperの変更まで必要なら本追加所有を拡張せずplannerへ返す。
+- [ ] **P-A本体着手前**、更新した両正常Some caseをP-V完成本体へ実行し、prepare/preview/fixture成立後に既定未実装Errで成功期待が失敗する行動REDを各々記録する。compile失敗・0件・fixture拒否・容量不足をREDへ数えない。最終保存後assertはこの時点では未到達として記録し、本体実装後に到達を確認する。初回REDを飛ばして最終GREENから推定しない。
+- [ ] P-A実装後、独立runnerが `cargo test --locked --test audio_history_restore_prepare` と `cargo test --locked --test audio_history_restore`、既定private/影響回帰を固定差分で確認し、独立Postが旧P-V拒否証拠と新P-A成功証拠を対応づける。両段階の判定を保存し、旧Err期待を現行targetへ残してignore/feature分岐する、Ok/Err両方を許す、runtimeにより期待を切り替える処理は設けない。
+
+P-Aのdesigner/implementer/test author/reviewerと固定planner/external-spec authorは各 `gpt-6-astra/high`、test runnerは `gpt-6.1-sol/medium` を維持する。難易度/危険は高/最高であり、永続化段階と独立期待の移譲はAstra、固定証拠の実施はSolという既定理由である。新規設計の全面再レビューは不要だが、上記限定Pre・独立RED/runner/Postを省略しない。fmt/diff、I10/Windows全体gate、P-H→P-V→P-Aの開始順、C/I6未決は不変である。
+
+計画上の移行/所有不足は本追補で解消した。**実移譲はP-V Post待ちであり、現時点で作者変更やP-A開始を許可しない。** 次のhandoffは親がP-V作者へ2条件の識別・旧証拠保存条件を渡すことである。本plannerは関連文書だけを照合し本節を末尾へ追加した。本体/試験変更・試験実行・委譲・git書込はなく、既存本文・進行中P-H試験を保持した。usage/runtime metadataは未取得である。
