@@ -10,7 +10,7 @@
 
 [履歴の比較処理](ACOUSTIC-HISTORY-001/compare-results.md)は共有ライブラリ（`d2e3bdf`）と本体の読み取り処理（`ca55427`）を接続し、独立検証とレビューを完了した。利用者が操作するグラフ・表・再生画面は I8 の作業である。
 
-[履歴付きバックアップ](ACOUSTIC-HISTORY-001/backup-v2-results.md)は、復元先の確認から、確認済みの v1・v2 の適用と中断後の復旧までを実装し、独立検証した。次は[音声評価の処理状態と未保存内容の確認](ACOUSTIC-HISTORY-001/design-i3-runtime-boundary.md)（C0-O）である。画面からの適用は未接続である。
+[履歴付きバックアップ](ACOUSTIC-HISTORY-001/backup-v2-results.md)は、v1・v2 の復元と中断復旧に続き、音声評価画面を閉じた後も処理の終了と未保存内容を確認する部分まで独立検証した。次は[録音・再生・音声読み込みの終了確認と残る処理の確認](ACOUSTIC-HISTORY-001/design-i3-runtime-boundary.md)である。画面からの新しい復元処理は未接続である。
 
 [早期試用版の提供（ET3）](ACOUSTIC-HISTORY-001/early-trial-plan.md)は未完了である。全体試験、Windows実機での分離確認、提供前レビューの条件を維持する。
 

@@ -127,6 +127,7 @@ mod trial_egress_tests {
 }
 // END ET2-P01 AUTHOR TESTS
 use super::{
+    backup_ui::{MediaOwnerKind, RetirementRecordOutcome, RuntimeTransition},
     controls::{Button, UiControls},
     WordApp,
 };
@@ -161,7 +162,160 @@ pub(super) enum QwenAction {
     Play,
     StopPlayback,
 }
+#[derive(Clone)]
+pub(super) struct QwenRuntimeSnapshot {
+    pub(super) controller: wordweave5::qwen_reading::ReadingRuntimeSnapshot,
+    pub(super) has_raw_audio: bool,
+    pub(super) has_sent_preview: bool,
+    pub(super) runtime_present: bool,
+    pub(super) recorder_present: bool,
+    pub(super) audio_job_present: bool,
+    pub(super) speaker_present: bool,
+}
+#[derive(Clone, PartialEq, Eq)]
+pub(super) struct QwenRetirementObservation {
+    pub(super) controller: wordweave5::qwen_reading::ReadingRuntimeSnapshot,
+    pub(super) has_raw_audio: bool,
+    pub(super) has_sent_preview: bool,
+    pub(super) runtime_present: bool,
+    pub(super) recorder_present: bool,
+    pub(super) audio_job_present: bool,
+    pub(super) speaker_present: bool,
+}
+impl QwenDialog {
+    pub(super) fn restore_runtime_snapshot(&self) -> QwenRuntimeSnapshot {
+        QwenRuntimeSnapshot {
+            controller: self.controller.runtime_snapshot(),
+            has_raw_audio: self.raw_audio.is_some(),
+            has_sent_preview: self.sent_preview.is_some(),
+            runtime_present: self.runtime.is_some(),
+            recorder_present: self.recorder.is_some(),
+            audio_job_present: self.audio_job.is_some(),
+            speaker_present: self.speaker.is_some(),
+        }
+    }
+    fn retirement_observation(&self) -> QwenRetirementObservation {
+        let snapshot = self.restore_runtime_snapshot();
+        QwenRetirementObservation {
+            controller: snapshot.controller,
+            has_raw_audio: snapshot.has_raw_audio,
+            has_sent_preview: snapshot.has_sent_preview,
+            runtime_present: snapshot.runtime_present,
+            recorder_present: snapshot.recorder_present,
+            audio_job_present: snapshot.audio_job_present,
+            speaker_present: snapshot.speaker_present,
+        }
+    }
+    fn bind_runtime_evidence(
+        &mut self,
+        evidence: std::rc::Rc<super::backup_ui::RestoreRuntimeEvidence>,
+    ) {
+        if let Some(previous) = self.runtime_evidence.as_ref() {
+            previous.mark_lost();
+            evidence.mark_lost();
+            return;
+        }
+        let snapshot = self.restore_runtime_snapshot();
+        if self.runtime_unbound_activity
+            || self.runtime_retirement_observation.is_some()
+            || snapshot.has_raw_audio
+            || snapshot.has_sent_preview
+            || snapshot.runtime_present
+            || snapshot.recorder_present
+            || snapshot.audio_job_present
+            || snapshot.speaker_present
+        {
+            evidence.mark_lost();
+        } else {
+            evidence.register_qwen(&snapshot.controller, self.controller.runtime_witness());
+        }
+        self.runtime_evidence = Some(evidence);
+    }
+    pub(super) fn runtime_evidence_matches(
+        &self,
+        evidence: &std::rc::Rc<super::backup_ui::RestoreRuntimeEvidence>,
+    ) -> bool {
+        self.runtime_evidence
+            .as_ref()
+            .is_some_and(|bound| std::rc::Rc::ptr_eq(bound, evidence))
+    }
+    fn record_runtime_retirement(&mut self) {
+        if self.runtime_retirement_recorded {
+            return;
+        }
+        if self.runtime_retirement_observation.is_none() {
+            self.runtime_retirement_observation = Some(self.retirement_observation());
+        }
+        if let Some(evidence) = self.runtime_evidence.as_ref() {
+            let outcome = evidence.retire_qwen(
+                self.runtime_retirement_observation
+                    .as_ref()
+                    .expect("initial observation retained"),
+            );
+            self.runtime_retirement_recorded = matches!(
+                outcome,
+                RetirementRecordOutcome::Recorded | RetirementRecordOutcome::AlreadyRecorded
+            );
+        }
+    }
+    fn note_runtime_transition(&mut self, event: RuntimeTransition) {
+        self.runtime_unbound_activity = true;
+        if let Some(evidence) = self.runtime_evidence.as_ref() {
+            evidence.note_qwen_transition(self.controller.runtime_snapshot().owner(), event);
+        }
+    }
+    fn note_media_transition(&mut self, kind: MediaOwnerKind, present: bool, lost: bool) {
+        self.note_runtime_transition(RuntimeTransition::MediaOwnerChanged {
+            kind,
+            present,
+            lost,
+        });
+    }
+    fn note_controller_change(
+        &mut self,
+        before: &wordweave5::qwen_reading::ReadingRuntimeSnapshot,
+    ) {
+        let after = self.controller.runtime_snapshot();
+        // Async handle progress alone is not a host transition. Poll records
+        // result adoption and handle collection separately from structural state.
+        if before.generation() != after.generation()
+            || before.serial() != after.serial()
+            || before.phase() != after.phase()
+            || before.worker_present() != after.worker_present()
+            || before.reaper_count() != after.reaper_count()
+            || before.has_audio() != after.has_audio()
+            || before.has_prepared() != after.has_prepared()
+            || before.has_result() != after.has_result()
+            || before.has_settings_draft() != after.has_settings_draft()
+        {
+            self.note_runtime_transition(RuntimeTransition::ControllerChanged);
+        }
+    }
+    fn poll_controller(&mut self) {
+        let before = self.controller.runtime_snapshot();
+        self.controller.poll();
+        let after = self.controller.runtime_snapshot();
+        let adopted = before.worker_present()
+            && !after.worker_present()
+            && before.phase() == ReadingPhase::Running
+            && matches!(
+                after.phase(),
+                ReadingPhase::Completed | ReadingPhase::Failed
+            );
+        if adopted {
+            self.note_runtime_transition(RuntimeTransition::ResultAdopted);
+        }
+        if before.reaper_count() + usize::from(adopted) > after.reaper_count() {
+            self.note_runtime_transition(RuntimeTransition::LocalTaskCollected);
+        }
+    }
+}
+
 pub(super) struct QwenDialog {
+    runtime_evidence: Option<std::rc::Rc<super::backup_ui::RestoreRuntimeEvidence>>,
+    runtime_retirement_recorded: bool,
+    runtime_unbound_activity: bool,
+    runtime_retirement_observation: Option<QwenRetirementObservation>,
     pub(super) controller: ReadingController,
     pub(super) raw_audio: Option<Vec<u8>>,
     pub(super) notice: Option<String>,
@@ -232,6 +386,10 @@ impl QwenDialog {
         let settings = controller.begin_settings()?;
         controller.cancel_settings();
         Ok(Self {
+            runtime_evidence: None,
+            runtime_retirement_recorded: false,
+            runtime_unbound_activity: false,
+            runtime_retirement_observation: None,
             controller,
             raw_audio: None,
             notice: None,
@@ -263,6 +421,7 @@ impl QwenDialog {
                 ReadingPhase::Invalidated | ReadingPhase::Closed
             )
         {
+            self.record_runtime_retirement();
             self.controller.invalidate_target();
             self.stop_media();
             self.raw_audio = None;
@@ -284,6 +443,7 @@ impl QwenDialog {
             Err(e) => self.notice = Some(user_error(&e).into()),
         }
         self.raw_audio = Some(captured.wav);
+        self.note_runtime_transition(RuntimeTransition::ControllerChanged);
     }
     pub(super) fn audio_loading(&self) -> bool {
         self.audio_job.is_some()
@@ -295,11 +455,17 @@ impl QwenDialog {
         if self.recorder.is_some() {
             return;
         }
-        if let Err(e) = self.controller.clear_audio() {
+        let before = self.controller.runtime_snapshot();
+        let cleared = self.controller.clear_audio();
+        self.note_controller_change(&before);
+        if let Err(e) = cleared {
             self.notice = Some(user_error(&e).into());
             return;
         }
         self.raw_audio = None;
+        if self.audio_job.is_some() {
+            self.note_media_transition(MediaOwnerKind::AudioLoad, false, true);
+        }
         self.audio_job = None;
         if !self.stop_playback() {
             return;
@@ -311,15 +477,21 @@ impl QwenDialog {
         match AudioLoadJob::start(path) {
             Ok(job) => {
                 self.audio_job = Some(job);
+                self.note_media_transition(MediaOwnerKind::AudioLoad, true, false);
                 self.notice = None;
             }
-            Err(e) => self.notice = Some(user_error(&e).into()),
+            Err(e) => {
+                // Failed construction supplies no media stop acknowledgement.
+                self.note_media_transition(MediaOwnerKind::AudioLoad, false, true);
+                self.notice = Some(user_error(&e).into());
+            }
         }
     }
     fn poll_audio(&mut self) {
         let Some(result) = self.audio_job.as_mut().and_then(|job| job.try_take()) else {
             return;
         };
+        self.note_media_transition(MediaOwnerKind::AudioLoad, false, true);
         self.audio_job = None;
         if !matches!(
             self.controller.view().phase,
@@ -327,6 +499,7 @@ impl QwenDialog {
         ) {
             return;
         }
+        let before = self.controller.runtime_snapshot();
         match result {
             Ok(audio) => {
                 let playback = audio.playback_wav().to_vec();
@@ -343,9 +516,11 @@ impl QwenDialog {
             }
             Err(e) => self.notice = Some(user_error(&e).into()),
         }
+        self.note_controller_change(&before);
     }
     fn stop_playback(&mut self) -> bool {
         if let Some(mut speaker) = self.speaker.take() {
+            self.note_media_transition(MediaOwnerKind::Speaker, false, true);
             if speaker.stop().is_err() {
                 self.notice =
                     Some("原音の再生を停止できません。音声機能を確認してください。".into());
@@ -355,14 +530,19 @@ impl QwenDialog {
         true
     }
     fn stop_media(&mut self) {
+        if self.audio_job.is_some() {
+            self.note_media_transition(MediaOwnerKind::AudioLoad, false, true);
+        }
         self.audio_job = None;
         if let Some(recorder) = self.recorder.take() {
+            self.note_media_transition(MediaOwnerKind::Recorder, false, true);
             recorder.cancel();
         }
         self.recording_started = None;
         self.stop_playback();
     }
     pub(super) fn close(&mut self) {
+        self.record_runtime_retirement();
         self.controller.close();
         self.stop_media();
         self.raw_audio = None;
@@ -381,11 +561,14 @@ impl QwenDialog {
     fn finish_recording(&mut self) {
         self.recording_started = None;
         if let Some(recorder) = self.recorder.take() {
+            self.note_media_transition(MediaOwnerKind::Recorder, false, true);
             match recorder.finish_with_warning() {
                 Ok(captured) => self.accept_recording(captured),
                 Err(_) => {
                     self.raw_audio = None;
+                    let before = self.controller.runtime_snapshot();
                     let _ = self.controller.clear_audio();
+                    self.note_controller_change(&before);
                     self.notice = Some(
                         "録音を取得できません。マイクと入力デバイスを確認してください。".into(),
                     );
@@ -400,9 +583,11 @@ impl QwenDialog {
             return true;
         }
         if actions.iter().any(|a| matches!(a, QwenAction::Cancel)) {
+            let before = self.controller.runtime_snapshot();
             self.controller.cancel();
+            self.note_controller_change(&before);
             self.stop_media();
-            self.controller.poll();
+            self.poll_controller();
             return false;
         }
         for action in actions {
@@ -417,7 +602,10 @@ impl QwenDialog {
                             .enable_all()
                             .build()
                         {
-                            Ok(runtime) => self.runtime = Some(runtime),
+                            Ok(runtime) => {
+                                self.runtime = Some(runtime);
+                                self.note_runtime_transition(RuntimeTransition::RuntimeCreated);
+                            }
                             Err(_) => {
                                 self.notice = Some("評価処理を開始できません。閉じて開き直してください。送信していません。".into());
                                 continue;
@@ -430,12 +618,18 @@ impl QwenDialog {
                         .map(|()| {
                             self.sent_preview = preview;
                             self.notice = None;
+                            self.note_runtime_transition(RuntimeTransition::SendStarted);
                         })
                 }
-                QwenAction::Restart => self.controller.restart().map(|()| {
-                    self.sent_preview = None;
-                    self.notice = None;
-                }),
+                QwenAction::Restart => {
+                    let before = self.controller.runtime_snapshot();
+                    let result = self.controller.restart().map(|()| {
+                        self.sent_preview = None;
+                        self.notice = None;
+                    });
+                    self.note_controller_change(&before);
+                    result
+                }
                 QwenAction::GoToSettings => {
                     let view = self.controller.view();
                     if (!self.credential_present
@@ -463,13 +657,33 @@ impl QwenDialog {
                     if !self.stop_playback() {
                         continue;
                     }
-                    if let Err(e) = self.controller.clear_audio() {
+                    let before = self.controller.runtime_snapshot();
+                    let cleared = self.controller.clear_audio();
+                    self.note_controller_change(&before);
+                    if let Err(e) = cleared {
                         self.notice = Some(user_error(&e).into());
                         continue;
                     }
                     self.raw_audio = None;
-                    match Recorder::start() { Ok(r) => { self.recorder = Some(r); self.recording_started = Some(Instant::now()); self.notice = None; },
-                        Err(_) => self.notice = Some("録音を開始できません。Windowsのマイク許可と入力デバイスを確認してください。".into()) }
+                    match Recorder::start() {
+                        Ok(r) => {
+                            if self.recorder.is_some() {
+                                self.note_media_transition(MediaOwnerKind::Recorder, false, true);
+                            }
+                            self.recorder = Some(r);
+                            self.note_media_transition(MediaOwnerKind::Recorder, true, false);
+                            self.recording_started = Some(Instant::now());
+                            self.notice = None;
+                        }
+                        Err(_) => {
+                            self.note_media_transition(
+                                MediaOwnerKind::Recorder,
+                                self.recorder.is_some(),
+                                true,
+                            );
+                            self.notice = Some("録音を開始できません。Windowsのマイク許可と入力デバイスを確認してください。".into());
+                        }
+                    }
                     Ok(())
                 }
                 QwenAction::FinishRecording => {
@@ -478,11 +692,15 @@ impl QwenDialog {
                 }
                 QwenAction::CancelRecording => {
                     if let Some(r) = self.recorder.take() {
+                        self.note_media_transition(MediaOwnerKind::Recorder, false, true);
                         r.cancel();
                     }
                     self.recording_started = None;
                     self.raw_audio = None;
-                    self.controller.clear_audio()
+                    let before = self.controller.runtime_snapshot();
+                    let result = self.controller.clear_audio();
+                    self.note_controller_change(&before);
+                    result
                 }
                 QwenAction::ChooseAudio => {
                     let path = rfd::FileDialog::new()
@@ -496,13 +714,16 @@ impl QwenDialog {
                     if self.audio_loading() {
                         continue;
                     }
-                    if let Some(raw) = self.raw_audio.as_ref() {
+                    if self.raw_audio.is_some() {
+                        self.note_media_transition(MediaOwnerKind::Speaker, true, false);
+                        let raw = self.raw_audio.as_ref().expect("audio checked above");
                         let speaker = self.speaker.get_or_insert_with(Speaker::new);
                         if speaker.play_wav(raw, 1.0).is_err() {
                             self.notice = Some(
                                 "原音を再生できません。音声形式と出力デバイスを確認してください。"
                                     .into(),
                             );
+                            self.note_media_transition(MediaOwnerKind::Speaker, false, true);
                             self.speaker = None;
                         }
                     }
@@ -519,7 +740,7 @@ impl QwenDialog {
             }
         }
         self.poll_audio();
-        self.controller.poll();
+        self.poll_controller();
         ctx.request_repaint_after(Duration::from_millis(100));
         false
     }
@@ -788,6 +1009,7 @@ impl QwenDialog {
                     self.notice = Some(
                         "原音の再生中に問題が発生しました。出力デバイスを確認してください。".into(),
                     );
+                    self.note_media_transition(MediaOwnerKind::Speaker, false, true);
                     self.speaker = None;
                 }
             }
@@ -801,9 +1023,11 @@ impl QwenDialog {
             && self.recorder.is_none()
             && !self.audio_loading()
         {
+            let before = self.controller.runtime_snapshot();
             if let Err(error) = self.controller.prepare() {
                 self.notice = Some(user_error(&error).into());
             }
+            self.note_controller_change(&before);
         }
         let mut actions = Vec::new();
         let screen = ctx.screen_rect();
@@ -1153,6 +1377,7 @@ fn control(ui: &mut egui::Ui, text: &str, id: &'static str, enabled: bool) -> bo
 }
 impl WordApp {
     pub(super) fn open_qwen_reading(&mut self, entry: &Entry) {
+        self.note_qwen_host_coverage();
         if self.qwen_dialog.is_some() {
             return;
         }
@@ -1188,11 +1413,15 @@ impl WordApp {
             QwenDialog::new(entry, self.qwen_store.clone(), Arc::new(transport))
         });
         match result {
-            Ok(dialog) => self.qwen_dialog = Some(dialog),
+            Ok(mut dialog) => {
+                dialog.bind_runtime_evidence(self.restore_runtime_evidence.clone());
+                self.qwen_dialog = Some(dialog);
+            }
             Err(e) => self.notify_error(user_error(&e).into()),
         }
     }
     pub(super) fn qwen_reading_window(&mut self, ctx: &egui::Context) {
+        self.note_qwen_host_coverage();
         // A closing viewport cannot reliably present a new notification. Leave the flag for main.
         if !ctx.input(|i| i.viewport().close_requested())
             && qwen_audio::take_audio_cleanup_warning()
@@ -1214,5 +1443,439 @@ impl WordApp {
         if navigate {
             self.go_to_qwen_settings();
         }
+    }
+}
+
+// C0-O author-owned: independent dialog owner/retirement tests.
+#[cfg(test)]
+#[path = "../../tools/qwen-audio/tests/fixtures/reuse/mod.rs"]
+mod c0_fixture;
+
+#[cfg(test)]
+pub(super) mod c0_qwen_owner_tests {
+    use super::super::backup_ui::{c0_evidence_tests as evidence_test, RestoreRuntimeEvidence};
+    use super::*;
+    use c0_fixture::{audio, Reply, Store, Wire, ASSESSED};
+    use std::rc::Rc;
+
+    pub(crate) fn entry() -> Entry {
+        wordweave5::model::parse_deck("id\tbase\tmeaning\tlevel\tbusiness\televated\tregister\tusage\tcontext\texample\ttranslation\tanswers\tquestion\texplanation\ttag\nc0_qwen\tbright\t明るい\t中学\tbright\tbright\t標準\t合成用法\t合成状況\tThe sun is ___.\t太陽は明るい。\tbright\t合成質問\t合成解説\t合成\n").unwrap().remove(0)
+    }
+
+    pub(crate) fn unbound() -> QwenDialog {
+        QwenDialog::new(
+            &entry(),
+            Store::configured(),
+            Wire::new(Reply::Feedback(ASSESSED)),
+        )
+        .unwrap()
+    }
+
+    pub(crate) fn empty_store() -> Arc<dyn CredentialStore> {
+        Store::new(None)
+    }
+
+    pub(crate) fn bound(evidence: Rc<RestoreRuntimeEvidence>) -> QwenDialog {
+        let mut d = unbound();
+        d.bind_runtime_evidence(evidence);
+        d
+    }
+
+    pub(crate) fn dto(d: &QwenDialog) -> QwenRetirementObservation {
+        d.retirement_observation()
+    }
+
+    pub(crate) fn bind(d: &mut QwenDialog, evidence: Rc<RestoreRuntimeEvidence>) {
+        d.bind_runtime_evidence(evidence);
+    }
+
+    fn make_result(d: &mut QwenDialog) {
+        d.accept_recording(CapturedRecording {
+            wav: audio(),
+            warning: None,
+        });
+        let prepared = d.controller.prepare().unwrap();
+        d.sent_preview = Some(prepared.clone());
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        d.controller
+            .human_send(prepared.id, runtime.handle())
+            .unwrap();
+        runtime.block_on(async {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    tokio::task::yield_now().await;
+                    d.controller.poll();
+                    if d.controller.view().phase != ReadingPhase::Running {
+                        break;
+                    }
+                }
+            })
+            .await
+            .expect("fixture failure: synthetic response did not finish");
+        });
+        assert_eq!(
+            d.controller.view().phase,
+            ReadingPhase::Completed,
+            "fixture failure: real local evaluator did not accept handwritten response"
+        );
+        assert_eq!(
+            d.controller.view().result.unwrap().feedback.summary,
+            "語尾まで聞き取れる。"
+        );
+    }
+
+    #[test]
+    fn c002_retirement_dto_is_non_destructive_and_initial_content_survives_close_twice_drop() {
+        // The oracle is independent flag literals, never another production DTO.
+        for (case, expected) in [
+            (0, [false, false, false, false, false, false]),
+            (1, [true, false, false, false, true, false]),
+            (2, [true, false, true, false, true, true]),
+            (3, [false, false, false, false, true, false]),
+            (4, [false, false, false, false, false, true]),
+        ] {
+            let evidence = Rc::new(RestoreRuntimeEvidence::new_qwen_scope());
+            let mut d = bound(evidence.clone());
+            match case {
+                1 => d.accept_recording(CapturedRecording {
+                    wav: audio(),
+                    warning: None,
+                }),
+                2 => make_result(&mut d),
+                3 => d.raw_audio = Some(vec![19, 29, 39]),
+                4 => {
+                    let mut donor = unbound();
+                    donor.accept_recording(CapturedRecording {
+                        wav: audio(),
+                        warning: None,
+                    });
+                    d.sent_preview = Some(donor.controller.prepare().unwrap());
+                }
+                _ => {}
+            }
+            let raw = d.raw_audio.clone();
+            let result = d.controller.view().result.map(|r| r.feedback.summary);
+            let preview = d.sent_preview.as_ref().map(|p| (p.id, p.reference.clone()));
+            let before = evidence_test::probe(&evidence);
+            let first = evidence_test::retirement(&dto(&d));
+            assert_eq!(first.content, expected, "fixture {case}");
+            assert_eq!(first.owners, [false; 4]);
+            for _ in 0..3 {
+                let observation = d.restore_runtime_snapshot();
+                assert_eq!(observation.controller.owner(), first.owner);
+                assert_eq!(observation.has_raw_audio, expected[4]);
+                assert_eq!(observation.has_sent_preview, expected[5]);
+                assert_eq!(evidence_test::retirement(&dto(&d)), first);
+                assert_eq!(d.raw_audio, raw);
+                assert_eq!(
+                    d.sent_preview.as_ref().map(|p| (p.id, p.reference.clone())),
+                    preview
+                );
+                assert_eq!(
+                    d.controller.view().result.map(|r| r.feedback.summary),
+                    result
+                );
+                assert_eq!(evidence_test::probe(&evidence), before);
+            }
+            d.close();
+            assert!(d.raw_audio.is_none() && d.sent_preview.is_none());
+            assert_eq!(d.controller.view().phase, ReadingPhase::Closed);
+            let epoch = evidence_test::probe(&evidence).epoch;
+            assert_eq!(
+                evidence_test::owner(&evidence, first.owner).retirement,
+                Some(first.clone())
+            );
+            d.close();
+            assert_eq!(evidence_test::probe(&evidence).epoch, epoch);
+            assert_eq!(
+                evidence_test::owner(&evidence, first.owner).retirement,
+                Some(first.clone())
+            );
+            drop(d);
+            assert_eq!(
+                evidence_test::owner(&evidence, first.owner).retirement,
+                Some(first)
+            );
+            assert_eq!(
+                evidence_test::probe(&evidence).epoch,
+                epoch,
+                "Drop rerecord is not a new retirement"
+            );
+        }
+    }
+
+    #[test]
+    fn c003_close_dispatch_go_to_settings_and_drop_record_the_same_preclear_content() {
+        for route in 0..3 {
+            let evidence = Rc::new(RestoreRuntimeEvidence::new_qwen_scope());
+            let mut d =
+                QwenDialog::new(&entry(), Store::new(None), Wire::new(Reply::Pending)).unwrap();
+            bind(&mut d, evidence.clone());
+            d.raw_audio = Some(vec![61, 62]);
+            let first = evidence_test::retirement(&dto(&d));
+            if route < 2 {
+                let action = if route == 0 {
+                    QwenAction::Close
+                } else {
+                    QwenAction::GoToSettings
+                };
+                assert!(d.dispatch_frame(&[action], &egui::Context::default()));
+                assert_eq!(d.settings_requested, route == 1);
+            }
+            drop(d);
+            assert_eq!(
+                evidence_test::owner(&evidence, first.owner).retirement,
+                Some(first)
+            );
+            evidence.collect_finished();
+            assert!(!evidence_test::probe(&evidence).lost);
+        }
+    }
+
+    #[test]
+    fn c003_failed_retirement_retains_first_dto_and_retry_cannot_clear_loss() {
+        let evidence = Rc::new(RestoreRuntimeEvidence::new_qwen_scope());
+        let mut d = bound(evidence.clone());
+        d.accept_recording(CapturedRecording {
+            wav: audio(),
+            warning: None,
+        });
+        let first = evidence_test::retirement(&dto(&d));
+        evidence_test::hold_state_while(&evidence, || d.close());
+        assert!(!d.runtime_retirement_recorded);
+        assert_eq!(
+            d.runtime_retirement_observation
+                .as_ref()
+                .map(evidence_test::retirement),
+            Some(first.clone())
+        );
+        assert!(evidence_test::probe(&evidence).lost);
+        assert!(
+            d.raw_audio.is_none(),
+            "ordinary close still clears the volatile UI data"
+        );
+        d.close();
+        assert!(d.runtime_retirement_recorded);
+        assert_eq!(
+            evidence_test::owner(&evidence, first.owner).retirement,
+            Some(first.clone())
+        );
+        drop(d);
+        evidence.collect_finished();
+        assert!(evidence_test::probe(&evidence).lost);
+        assert_eq!(
+            evidence_test::owner(&evidence, first.owner).retirement,
+            Some(first)
+        );
+    }
+
+    #[test]
+    fn c003_shutdown_background_never_becomes_a_runtime_stop_ack() {
+        let evidence = Rc::new(RestoreRuntimeEvidence::new_qwen_scope());
+        let mut d = bound(evidence.clone());
+        let id = d.controller.runtime_snapshot().owner();
+        d.runtime = Some(
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap(),
+        );
+        d.close();
+        assert!(d.runtime.is_none());
+        assert!(evidence_test::owner(&evidence, id).runtime_unknown);
+        drop(d);
+        evidence.collect_finished();
+        let owner = evidence_test::owner(&evidence, id);
+        assert!(owner.adoption_revoked);
+        assert!(owner.runtime_unknown);
+        assert_ne!(
+            owner.lifecycle, "Quiesced",
+            "task completion is not whole-owner quiescence"
+        );
+    }
+
+    #[test]
+    fn c005_bind_after_activity_and_cross_scope_rebind_are_unknown() {
+        let evidence = Rc::new(RestoreRuntimeEvidence::new_qwen_scope());
+        let mut late = unbound();
+        late.accept_recording(CapturedRecording {
+            wav: audio(),
+            warning: None,
+        });
+        bind(&mut late, evidence.clone());
+        assert!(evidence_test::probe(&evidence).lost);
+        let first = Rc::new(RestoreRuntimeEvidence::new_qwen_scope());
+        let second = Rc::new(RestoreRuntimeEvidence::new_qwen_scope());
+        let mut d = bound(first.clone());
+        bind(&mut d, second.clone());
+        assert!(
+            evidence_test::probe(&first).lost,
+            "old scope cannot silently lose a live owner"
+        );
+        assert!(
+            evidence_test::probe(&second).lost,
+            "new scope cannot claim an untracked prior lifetime"
+        );
+    }
+
+    #[test]
+    fn c005_real_recording_accept_and_target_invalidation_advance_epoch() {
+        let evidence = Rc::new(RestoreRuntimeEvidence::new_qwen_scope());
+        let mut d = bound(evidence.clone());
+        let initial = evidence_test::probe(&evidence).epoch;
+        d.accept_recording(CapturedRecording {
+            wav: audio(),
+            warning: None,
+        });
+        let accepted = evidence_test::probe(&evidence).epoch;
+        assert!(accepted > initial);
+        let before_cancel = evidence_test::retirement(&dto(&d));
+        d.select_audio(None);
+        assert_eq!(
+            evidence_test::probe(&evidence).epoch,
+            accepted,
+            "cancelled picker does not invent a transition"
+        );
+        assert_eq!(evidence_test::retirement(&dto(&d)), before_cancel);
+        d.check_target(None);
+        assert!(evidence_test::probe(&evidence).epoch > accepted);
+        assert_eq!(
+            evidence_test::owner(&evidence, before_cancel.owner).retirement,
+            Some(before_cancel)
+        );
+        assert_eq!(d.controller.view().phase, ReadingPhase::Invalidated);
+    }
+
+    #[test]
+    fn c005_actual_prepare_send_adoption_collection_and_restart_have_distinct_epochs() {
+        let evidence = Rc::new(RestoreRuntimeEvidence::new_qwen_scope());
+        let wire = Wire::new(Reply::Feedback(ASSESSED));
+        let store = Store::configured();
+        let mut d = QwenDialog::new(&entry(), store.clone(), wire.clone()).unwrap();
+        bind(&mut d, evidence.clone());
+        d.accept_recording(CapturedRecording {
+            wav: audio(),
+            warning: None,
+        });
+        let ctx = egui::Context::default();
+        let accepted = evidence_test::probe(&evidence).epoch;
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            d.render(ctx);
+        });
+        let id = d.controller.view().preview.unwrap().id;
+        let prepared = evidence_test::probe(&evidence).epoch;
+        assert!(prepared > accepted);
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            d.render(ctx);
+        });
+        assert_eq!(d.controller.view().preview.unwrap().id, id);
+        assert_eq!(
+            evidence_test::probe(&evidence).epoch,
+            prepared,
+            "redraw is not a new prepare"
+        );
+
+        // The test controls the local executor; production dispatch/poll remain real.
+        d.runtime = Some(
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap(),
+        );
+        d.dispatch_frame(&[QwenAction::Send(id)], &ctx);
+        assert_eq!(d.controller.view().phase, ReadingPhase::Running);
+        let started = evidence_test::probe(&evidence).epoch;
+        assert!(started > prepared);
+        assert_eq!(wire.count(), 0, "the controlled executor has not run yet");
+        d.runtime.as_ref().unwrap().block_on(async {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while d.controller.runtime_snapshot().worker_finished() != Some(true) {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("fixture failure: synthetic worker completion");
+        });
+        assert_eq!(wire.count(), 1);
+        assert_eq!(d.controller.view().phase, ReadingPhase::Running);
+        assert_eq!(
+            evidence_test::probe(&evidence).epoch,
+            started,
+            "task progress alone is not result adoption"
+        );
+        d.dispatch_frame(&[], &ctx);
+        assert_eq!(d.controller.view().phase, ReadingPhase::Completed);
+        let adopted = evidence_test::probe(&evidence).epoch;
+        assert!(adopted > started);
+        d.dispatch_frame(&[], &ctx);
+        let collected = evidence_test::probe(&evidence).epoch;
+        assert!(collected > adopted);
+        d.dispatch_frame(&[QwenAction::Restart], &ctx);
+        assert_eq!(d.controller.view().phase, ReadingPhase::Input);
+        assert!(evidence_test::probe(&evidence).epoch > collected);
+        assert!(d.sent_preview.is_none());
+        assert_eq!(store.saves.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert_eq!(wire.count(), 1);
+    }
+
+    #[test]
+    fn c003_real_decoder_start_then_close_keeps_media_loss_even_with_empty_task_set() {
+        let evidence = Rc::new(RestoreRuntimeEvidence::new_qwen_scope());
+        let mut d = bound(evidence.clone());
+        let id = d.controller.runtime_snapshot().owner();
+        let path = std::env::temp_dir().join(format!(
+            "c0-never-created-{}-{}.wav",
+            std::process::id(),
+            chrono::Utc::now().timestamp_nanos_opt().unwrap()
+        ));
+        assert!(!path.exists(), "fixture must never read user audio");
+        let epoch = evidence_test::probe(&evidence).epoch;
+        d.select_audio(Some(path));
+        assert!(
+            d.audio_job.is_some(),
+            "actual job owner exists even if error completion is queued"
+        );
+        assert!(evidence_test::probe(&evidence).epoch > epoch);
+        let first = evidence_test::retirement(&dto(&d));
+        assert!(first.owners[2]);
+        d.close();
+        drop(d);
+        evidence.collect_finished();
+        let record = evidence_test::owner(&evidence, id);
+        assert!(record.media_lost[1]);
+        assert_ne!(record.lifecycle, "Quiesced");
+        assert_eq!(record.retirement, Some(first));
+    }
+
+    #[test]
+    fn c005_failed_send_records_runtime_creation_but_never_a_successful_send() {
+        let evidence = Rc::new(RestoreRuntimeEvidence::new_qwen_scope());
+        let wire = Wire::new(Reply::Pending);
+        let mut d = QwenDialog::new(&entry(), Store::configured(), wire.clone()).unwrap();
+        bind(&mut d, evidence.clone());
+        let mut donor = unbound();
+        donor.accept_recording(CapturedRecording {
+            wav: audio(),
+            warning: None,
+        });
+        let foreign_id = donor.controller.prepare().unwrap().id;
+        let before = evidence_test::probe(&evidence).epoch;
+        d.dispatch_frame(&[QwenAction::Send(foreign_id)], &egui::Context::default());
+        assert!(d.runtime.is_some());
+        assert_eq!(d.controller.view().phase, ReadingPhase::Input);
+        assert!(d.sent_preview.is_none());
+        assert_eq!(wire.count(), 0);
+        assert_eq!(
+            evidence_test::probe(&evidence).epoch,
+            before + 1,
+            "only RuntimeCreated; failed human_send is not SendStarted"
+        );
+        let id = d.controller.runtime_snapshot().owner();
+        drop(d);
+        evidence.collect_finished();
+        assert!(evidence_test::owner(&evidence, id).runtime_unknown);
     }
 }

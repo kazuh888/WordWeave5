@@ -664,6 +664,7 @@ pub struct WordApp {
     speech_operation: Option<DiagnosticOperation>,
     recorder: Option<Recorder>,
     qwen_dialog: Option<qwen_reading_ui::QwenDialog>,
+    restore_runtime_evidence: std::rc::Rc<backup_ui::RestoreRuntimeEvidence>,
     qwen_settings: Option<qwen_settings::QwenConnectionEditor>,
     qwen_probe_transport: Option<std::sync::Arc<dyn qwen_audio::ProbeTransport>>,
     qwen_store: std::sync::Arc<dyn qwen_audio::CredentialStore>,
@@ -1014,6 +1015,9 @@ impl WordApp {
             speech_operation: None,
             recorder: None,
             qwen_dialog: None,
+            restore_runtime_evidence: std::rc::Rc::new(
+                backup_ui::RestoreRuntimeEvidence::new_qwen_scope(),
+            ),
             qwen_settings: None,
             qwen_probe_transport: None,
             qwen_store: qwen_settings::default_store(),
@@ -2928,7 +2932,20 @@ impl WordApp {
 }
 
 impl WordApp {
+    // Host transition bookkeeping, deliberately separate from read-only snapshots.
+    // This runs before a dialog can be removed or a frame can return early.
+    fn note_qwen_host_coverage(&mut self) {
+        if self
+            .qwen_dialog
+            .as_ref()
+            .is_some_and(|dialog| !dialog.runtime_evidence_matches(&self.restore_runtime_evidence))
+        {
+            self.restore_runtime_evidence.mark_lost();
+        }
+    }
     fn update_ui(&mut self, ctx: &egui::Context) {
+        self.note_qwen_host_coverage();
+        self.restore_runtime_evidence.collect_finished();
         let page_tint = self.effective_tint().page;
         let mut style = (*ctx.style()).clone();
         style.visuals.panel_fill = color_theme::blend(Color32::from_rgb(247, 250, 253), page_tint);
@@ -3070,10 +3087,12 @@ impl eframe::App for WordApp {
         self.update_ui(ctx);
     }
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.note_qwen_host_coverage();
         if let Some(dialog) = self.qwen_dialog.as_mut() {
             dialog.close();
         }
         self.qwen_dialog = None;
+        self.restore_runtime_evidence.collect_finished();
         if let Some(p) = self.pending.as_ref() {
             if let Some(c) = p.cancel.as_ref() {
                 c.store(true, Ordering::Relaxed);
@@ -3670,5 +3689,424 @@ mod i2_history_main_consumer {
         assert_eq!(value(&app.progress), old_ui);
         assert_eq!(app.last_save, old_save);
         assert!(app.dirty && app.fatal.is_some());
+    }
+}
+
+// C0-O author-owned: actual app lifetime entries with isolated synthetic storage.
+#[cfg(test)]
+pub(super) mod c0_app_lifetime_tests {
+    use super::backup_ui::{c0_evidence_tests as evidence_test, RestoreRuntimeEvidence};
+    use super::qwen_reading_ui::c0_qwen_owner_tests as qwen;
+    use super::*;
+    use std::{collections::BTreeMap, fs, os::windows::fs::MetadataExt, path::Path, rc::Rc};
+
+    struct Fixture {
+        ctx: egui::Context,
+        app: WordApp,
+        root: PathBuf,
+    }
+    impl Fixture {
+        fn new() -> Self {
+            let (ctx, app, root) = harness_tests::fixture();
+            Self { ctx, app, root }
+        }
+    }
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            self.app.qwen_dialog = None;
+            drop(self.app.storage.take());
+            if let Err(e) = fs::remove_dir_all(&self.root) {
+                if !std::thread::panicking() {
+                    panic!("C0 fixture cleanup: {e}");
+                }
+            }
+        }
+    }
+    #[derive(Debug, PartialEq, Eq)]
+    struct DiskMetadata {
+        attributes: u32,
+        created: u64,
+        written: u64,
+        bytes: u64,
+    }
+
+    #[derive(Debug, PartialEq, Eq)]
+    enum DiskItem {
+        Directory(DiskMetadata),
+        File(DiskMetadata, Vec<u8>),
+        HeldEmptyLock(DiskMetadata),
+    }
+
+    fn disk_tree(root: &Path, storage: &Storage) -> BTreeMap<PathBuf, DiskItem> {
+        // The harness creates one fresh Storage at this exact synthetic path.
+        // Borrowing it keeps the exclusive lock alive for the whole observation.
+        assert!(root.is_absolute());
+        assert_eq!(storage.dir, root.join("data"));
+        let held_lock = storage.dir.join("app.lock");
+        fn visit(
+            base: &Path,
+            path: &Path,
+            held_lock: &Path,
+            out: &mut BTreeMap<PathBuf, DiskItem>,
+        ) {
+            let meta = fs::symlink_metadata(path).unwrap_or_else(|e| {
+                panic!("C0 fixture metadata failed at {}: {e}", path.display())
+            });
+            assert_eq!(
+                meta.file_attributes() & 0x400,
+                0,
+                "C0 fixture must not traverse a reparse point: {}",
+                path.display()
+            );
+            let observed = DiskMetadata {
+                attributes: meta.file_attributes(),
+                created: meta.creation_time(),
+                written: meta.last_write_time(),
+                bytes: meta.len(),
+            };
+            let relative = path.strip_prefix(base).unwrap().to_owned();
+            if path == held_lock {
+                // Storage::at creates this empty ordinary file and keeps its
+                // exclusive fs2 lock. Zero length proves its exact empty bytes
+                // without reading locked ranges or releasing the live Storage.
+                assert!(meta.is_file(), "C0 held app.lock must be an ordinary file");
+                assert_eq!(meta.len(), 0, "C0 held app.lock must remain empty");
+                out.insert(relative, DiskItem::HeldEmptyLock(observed));
+            } else if meta.is_dir() {
+                out.insert(relative, DiskItem::Directory(observed));
+                for item in fs::read_dir(path).unwrap() {
+                    visit(base, &item.unwrap().path(), held_lock, out);
+                }
+            } else {
+                assert!(meta.is_file(), "C0 fixture leaf must be an ordinary file");
+                // No filename-only exception and no read-error-to-success fallback.
+                let bytes = fs::read(path).unwrap_or_else(|e| {
+                    panic!("C0 fixture read failed at {}: {e}", path.display())
+                });
+                assert_eq!(bytes.len() as u64, meta.len());
+                out.insert(relative, DiskItem::File(observed, bytes));
+            }
+        }
+        let mut out = BTreeMap::new();
+        visit(root, root, &held_lock, &mut out);
+        assert!(matches!(
+            out.get(Path::new("data/app.lock")),
+            Some(DiskItem::HeldEmptyLock(_))
+        ));
+        out
+    }
+    fn initial(app: &WordApp) {
+        let p = evidence_test::probe(&app.restore_runtime_evidence);
+        assert!(p.never_started);
+        assert!(!p.lost);
+        assert_eq!(p.epoch, 0);
+        assert!(p.owners.is_empty());
+        evidence_test::observe_unknown(app);
+    }
+
+    #[test]
+    fn c005_real_storage_constructor_success_failure_and_loader_paths_initialize_evidence() {
+        let f = Fixture::new();
+        initial(&f.app);
+        let failed = WordApp::new_with_storage(
+            &egui::Context::default(),
+            Err("synthetic open failure".into()),
+        );
+        assert!(failed.fatal.is_some());
+        initial(&failed);
+        let loaded = WordApp::new_with_storage_and_loader(
+            &egui::Context::default(),
+            Storage::at(f.root.join("loader")),
+            |_| Ok(Progress::default()),
+        );
+        initial(&loaded);
+        let load_failed = WordApp::new_with_storage_and_loader(
+            &egui::Context::default(),
+            Storage::at(f.root.join("failed-loader")),
+            |_| Err("synthetic load failure".into()),
+        );
+        assert!(load_failed.fatal.is_some());
+        initial(&load_failed);
+    }
+
+    #[cfg(feature = "early-trial")]
+    #[test]
+    fn c005_early_trial_constructor_initializes_its_own_qwen_scope() {
+        let f = Fixture::new();
+        let calls = std::cell::Cell::new(0);
+        let app = WordApp::new_early_trial_with(
+            &egui::Context::default(),
+            Storage::at(f.root.join("early")).unwrap(),
+            |_| Ok(Progress::default()),
+            |_| calls.set(calls.get() + 1),
+        )
+        .ok()
+        .expect("synthetic early-trial constructor succeeds");
+        assert!(app.early_trial);
+        assert_eq!(calls.get(), 1);
+        initial(&app);
+        assert!(!Rc::ptr_eq(
+            &app.restore_runtime_evidence,
+            &f.app.restore_runtime_evidence
+        ));
+    }
+
+    #[test]
+    fn c003_viewport_on_exit_and_direct_none_keep_owner_evidence_after_dialog_lifetime() {
+        for route in 0..3 {
+            let mut f = Fixture::new();
+            f.app.deck = vec![qwen::entry()];
+            let evidence = f.app.restore_runtime_evidence.clone();
+            let mut d = qwen::bound(evidence.clone());
+            d.raw_audio = Some(vec![71, 72, 73]);
+            let first = evidence_test::retirement(&qwen::dto(&d));
+            f.app.qwen_dialog = Some(d);
+            match route {
+                0 => {
+                    harness_tests::frame(&f.ctx, &mut f.app, true);
+                }
+                1 => eframe::App::on_exit(&mut f.app, None),
+                _ => f.app.qwen_dialog = None,
+            }
+            assert!(f.app.qwen_dialog.is_none());
+            assert!(Rc::ptr_eq(&evidence, &f.app.restore_runtime_evidence));
+            let record = evidence_test::owner(&evidence, first.owner);
+            assert_eq!(record.retirement, Some(first));
+            assert_ne!(record.lifecycle, "NeverStarted");
+            evidence_test::observe_unknown(&f.app);
+        }
+    }
+
+    #[test]
+    fn c003_update_cycle_collects_but_read_only_observation_does_not() {
+        let mut f = Fixture::new();
+        let evidence = f.app.restore_runtime_evidence.clone();
+        let d = qwen::bound(evidence.clone());
+        let id = d.controller.runtime_snapshot().owner();
+        f.app.qwen_dialog = Some(d);
+        f.app.qwen_dialog = None;
+        let before = evidence_test::probe(&evidence);
+        assert_eq!(evidence_test::owner(&evidence, id).lifecycle, "Retiring");
+        for _ in 0..3 {
+            evidence_test::observe_unknown(&f.app);
+        }
+        assert_eq!(evidence_test::probe(&evidence), before);
+        harness_tests::frame(&f.ctx, &mut f.app, false);
+        assert_eq!(evidence_test::owner(&evidence, id).lifecycle, "Quiesced");
+        assert!(evidence_test::probe(&evidence).epoch > before.epoch);
+        evidence_test::observe_unknown(&f.app);
+    }
+
+    #[test]
+    fn c005_unbound_live_dialog_is_unknown_without_silently_registering_it() {
+        let mut f = Fixture::new();
+        let before = evidence_test::probe(&f.app.restore_runtime_evidence);
+        f.app.qwen_dialog = Some(qwen::unbound());
+        for _ in 0..3 {
+            evidence_test::observe_unknown(&f.app);
+        }
+        assert_eq!(
+            evidence_test::probe(&f.app.restore_runtime_evidence),
+            before
+        );
+        f.app.qwen_dialog = None;
+        // The production lifetime removal path must preserve omitted-owner loss;
+        // direct synthetic insertion remains outside normal initialization proof.
+    }
+
+    #[test]
+    fn c004_observation_preserves_disk_ledger_unsaved_bytes_drafts_and_positive_busy_reasons() {
+        let mut f = Fixture::new();
+        fs::create_dir(f.root.join("other")).unwrap();
+        fs::write(f.root.join("other/app.lock"), b"ordinary synthetic file").unwrap();
+        fs::create_dir(f.root.join("empty-directory")).unwrap();
+        f.app.progress.chats[0].draft = "未保存の会話".into();
+        f.app
+            .progress
+            .japanese_drafts
+            .insert("c0".into(), "未保存の日本語".into());
+        f.app.unsaved_chat_audio = Some((f.app.progress.chats[0].id.clone(), vec![81, 82, 83]));
+        f.app.annotation.text = "未保存の注釈".into();
+        f.app.begin_settings_edit();
+        f.app.settings_editor.draft.minutes = 23;
+        f.app.batch_running = true;
+        f.app.dirty = true;
+        let disk = disk_tree(&f.root, f.app.storage.as_ref().unwrap());
+        assert!(matches!(
+            disk.get(Path::new("other/app.lock")),
+            Some(DiskItem::File(_, bytes)) if bytes.as_slice() == b"ordinary synthetic file"
+        ));
+        assert!(matches!(
+            disk.get(Path::new("empty-directory")),
+            Some(DiskItem::Directory(_))
+        ));
+        let progress = serde_json::to_value(&f.app.progress).unwrap();
+        let raw = f.app.unsaved_chat_audio.clone();
+        let stamp = evidence_test::probe(&f.app.restore_runtime_evidence);
+        for _ in 0..3 {
+            evidence_test::observe_busy_and_unknown(&f.app);
+            assert_eq!(
+                disk_tree(&f.root, f.app.storage.as_ref().unwrap()),
+                disk,
+                "observer must not save/export/restore/delete"
+            );
+            assert_eq!(serde_json::to_value(&f.app.progress).unwrap(), progress);
+            assert_eq!(f.app.unsaved_chat_audio, raw);
+            assert_eq!(f.app.annotation.text, "未保存の注釈");
+            assert_eq!(f.app.settings_editor.draft.minutes, 23);
+            assert!(f.app.batch_running && f.app.dirty);
+            assert_eq!(evidence_test::probe(&f.app.restore_runtime_evidence), stamp);
+        }
+    }
+
+    #[test]
+    fn c005_production_open_registers_before_installing_dialog_and_reopen_changes_owner() {
+        let mut f = Fixture::new();
+        // Credential boundary is replaced; the production factory may construct
+        // its HTTP transport, but this case never prepares or sends anything.
+        f.app.qwen_store = qwen::empty_store();
+        f.app.open_qwen_reading(&qwen::entry());
+        let first = f
+            .app
+            .qwen_dialog
+            .as_ref()
+            .expect("production open created dialog")
+            .controller
+            .runtime_snapshot()
+            .owner();
+        let evidence = f.app.restore_runtime_evidence.clone();
+        assert_eq!(evidence_test::owner(&evidence, first).lifecycle, "Live");
+        assert!(!evidence_test::probe(&evidence).never_started);
+        assert!(!evidence_test::probe(&evidence).lost);
+        let opened = evidence_test::probe(&evidence).epoch;
+        f.app.open_qwen_reading(&qwen::entry());
+        assert_eq!(
+            evidence_test::probe(&evidence).epoch,
+            opened,
+            "already-open no-op"
+        );
+        f.app.qwen_dialog = None;
+        f.app.open_qwen_reading(&qwen::entry());
+        let second = f
+            .app
+            .qwen_dialog
+            .as_ref()
+            .unwrap()
+            .controller
+            .runtime_snapshot()
+            .owner();
+        assert_ne!(first, second);
+        assert!(evidence_test::probe(&evidence).epoch > opened);
+        assert_eq!(evidence_test::owner(&evidence, second).lifecycle, "Live");
+    }
+
+    // P2: a host transition must remember an unregistered visible owner, while
+    // observation alone remains read-only. The removal is always a real host route.
+    fn p2_insert_unbound_and_check_read_only_observation(f: &mut Fixture) {
+        f.app.deck = vec![qwen::entry()];
+        let before = evidence_test::probe(&f.app.restore_runtime_evidence);
+        assert!(before.never_started && !before.lost);
+        assert!(before.owners.is_empty());
+        let mut dialog = qwen::unbound();
+        dialog.raw_audio = Some(vec![91, 92, 93]);
+        let content = evidence_test::retirement(&qwen::dto(&dialog));
+        f.app.qwen_dialog = Some(dialog);
+        for _ in 0..3 {
+            evidence_test::observe_unknown(&f.app);
+            assert_eq!(
+                evidence_test::probe(&f.app.restore_runtime_evidence),
+                before
+            );
+            let current = f.app.qwen_dialog.as_ref().unwrap();
+            assert_eq!(evidence_test::retirement(&qwen::dto(current)), content);
+            assert_eq!(current.raw_audio.as_deref(), Some([91, 92, 93].as_slice()));
+        }
+    }
+
+    fn p2_assert_sticky_unbound_loss(app: &WordApp) {
+        let lost = evidence_test::probe(&app.restore_runtime_evidence);
+        assert!(
+            lost.lost,
+            "host transition must retain unregistered-owner coverage loss"
+        );
+        assert!(
+            !lost.never_started,
+            "lost owner must not become NeverStarted after close"
+        );
+        evidence_test::observe_unknown(app);
+        assert_eq!(evidence_test::probe(&app.restore_runtime_evidence), lost);
+    }
+
+    fn p2_check_loss_after_close_and_later_host_updates(f: &mut Fixture) {
+        assert!(
+            f.app.qwen_dialog.is_none(),
+            "real host close must remove the dialog"
+        );
+        p2_assert_sticky_unbound_loss(&f.app);
+        harness_tests::frame(&f.ctx, &mut f.app, false);
+        assert!(f.app.qwen_dialog.is_none());
+        p2_assert_sticky_unbound_loss(&f.app);
+        eframe::App::on_exit(&mut f.app, None);
+        assert!(f.app.qwen_dialog.is_none());
+        p2_assert_sticky_unbound_loss(&f.app);
+    }
+
+    #[test]
+    fn c005_p2_unbound_normal_frame_records_loss_before_viewport_close() {
+        let mut f = Fixture::new();
+        p2_insert_unbound_and_check_read_only_observation(&mut f);
+        harness_tests::frame(&f.ctx, &mut f.app, false);
+        assert!(
+            f.app.qwen_dialog.is_some(),
+            "ordinary frame does not close the dialog"
+        );
+        p2_assert_sticky_unbound_loss(&f.app);
+        harness_tests::frame(&f.ctx, &mut f.app, true);
+        p2_check_loss_after_close_and_later_host_updates(&mut f);
+    }
+
+    #[test]
+    fn c003_p2_unbound_viewport_close_records_loss_without_prior_frame() {
+        let mut f = Fixture::new();
+        p2_insert_unbound_and_check_read_only_observation(&mut f);
+        harness_tests::frame(&f.ctx, &mut f.app, true);
+        p2_check_loss_after_close_and_later_host_updates(&mut f);
+    }
+
+    #[test]
+    fn c003_p2_unbound_on_exit_records_loss_without_prior_frame() {
+        let mut f = Fixture::new();
+        p2_insert_unbound_and_check_read_only_observation(&mut f);
+        eframe::App::on_exit(&mut f.app, None);
+        p2_check_loss_after_close_and_later_host_updates(&mut f);
+    }
+
+    #[test]
+    fn c005_p2_bound_owner_frame_and_close_do_not_invent_coverage_loss() {
+        for viewport_close in [true, false] {
+            let mut f = Fixture::new();
+            f.app.deck = vec![qwen::entry()];
+            let evidence = f.app.restore_runtime_evidence.clone();
+            let dialog = qwen::bound(evidence.clone());
+            let id = dialog.controller.runtime_snapshot().owner();
+            f.app.qwen_dialog = Some(dialog);
+            assert!(!evidence_test::probe(&evidence).lost);
+            harness_tests::frame(&f.ctx, &mut f.app, false);
+            assert!(f.app.qwen_dialog.is_some());
+            assert_eq!(evidence_test::owner(&evidence, id).lifecycle, "Live");
+            assert!(!evidence_test::probe(&evidence).lost);
+            if viewport_close {
+                harness_tests::frame(&f.ctx, &mut f.app, true);
+            } else {
+                eframe::App::on_exit(&mut f.app, None);
+            }
+            assert!(f.app.qwen_dialog.is_none());
+            assert!(evidence_test::owner(&evidence, id).retirement.is_some());
+            assert!(!evidence_test::probe(&evidence).lost);
+            harness_tests::frame(&f.ctx, &mut f.app, false);
+            assert!(!evidence_test::probe(&evidence).lost);
+            assert!(!evidence_test::probe(&evidence).never_started);
+            evidence_test::observe_unknown(&f.app);
+        }
     }
 }

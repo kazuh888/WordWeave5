@@ -6,7 +6,7 @@ use qwen_audio::{
     REQUESTED_MODEL,
 };
 use std::sync::{
-    atomic::{AtomicU64, Ordering},
+    atomic::{AtomicBool, AtomicU64, Ordering},
     mpsc, Arc, Mutex,
 };
 use tokio::task::JoinHandle;
@@ -129,7 +129,156 @@ struct Worker {
     receiver: mpsc::Receiver<Result<EvaluationResult, SafeError>>,
     handle: JoinHandle<()>,
 }
+/// Read-only controller observation; it does not authorize restoration.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReadingRuntimeSnapshot {
+    owner: u64,
+    generation: u64,
+    serial: u64,
+    phase: ReadingPhase,
+    worker_present: bool,
+    worker_finished: Option<bool>,
+    reaper_count: usize,
+    unfinished_reapers: usize,
+    has_audio: bool,
+    has_prepared: bool,
+    has_result: bool,
+    has_settings_draft: bool,
+}
+impl ReadingRuntimeSnapshot {
+    pub fn owner(&self) -> u64 {
+        self.owner
+    }
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+    pub fn serial(&self) -> u64 {
+        self.serial
+    }
+    pub fn phase(&self) -> ReadingPhase {
+        self.phase
+    }
+    pub fn worker_present(&self) -> bool {
+        self.worker_present
+    }
+    pub fn worker_finished(&self) -> Option<bool> {
+        self.worker_finished
+    }
+    pub fn reaper_count(&self) -> usize {
+        self.reaper_count
+    }
+    pub fn unfinished_reapers(&self) -> usize {
+        self.unfinished_reapers
+    }
+    pub fn has_audio(&self) -> bool {
+        self.has_audio
+    }
+    pub fn has_prepared(&self) -> bool {
+        self.has_prepared
+    }
+    pub fn has_result(&self) -> bool {
+        self.has_result
+    }
+    pub fn has_settings_draft(&self) -> bool {
+        self.has_settings_draft
+    }
+}
+
+struct ReadingRetirementEvidence {
+    owner: u64,
+    generation: AtomicU64,
+    lost: AtomicBool,
+    state: Mutex<ReadingRetirementCustody>,
+}
+struct ReadingRetirementCustody {
+    owner_alive: bool,
+    reapers: Vec<JoinHandle<()>>,
+}
+
+pub struct ReadingRuntimeWitness {
+    evidence: Arc<ReadingRetirementEvidence>,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReadingRetirementState {
+    OwnerAlive,
+    TasksPending,
+    TasksFinished,
+    Unknown,
+}
+#[derive(Clone, Copy)]
+pub struct ReadingRetirementSnapshot {
+    owner: u64,
+    generation: u64,
+    state: ReadingRetirementState,
+}
+impl ReadingRetirementSnapshot {
+    pub fn owner(&self) -> u64 {
+        self.owner
+    }
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+    pub fn state(&self) -> ReadingRetirementState {
+        self.state
+    }
+}
+impl ReadingRuntimeWitness {
+    pub fn snapshot(&self) -> ReadingRetirementSnapshot {
+        let (generation, state) = match self.evidence.state.try_lock() {
+            Ok(custody) => {
+                // Read the final generation under the same lock as transferred
+                // custody, so completion cannot be paired with a pre-Drop stamp.
+                let generation = self.evidence.generation.load(Ordering::Acquire);
+                let state = if self.evidence.lost.load(Ordering::Acquire) || generation == u64::MAX
+                {
+                    ReadingRetirementState::Unknown
+                } else if custody.owner_alive {
+                    ReadingRetirementState::OwnerAlive
+                } else if custody.reapers.iter().any(|handle| !handle.is_finished()) {
+                    ReadingRetirementState::TasksPending
+                } else {
+                    ReadingRetirementState::TasksFinished
+                };
+                (generation, state)
+            }
+            Err(_) => (
+                self.evidence.generation.load(Ordering::Acquire),
+                ReadingRetirementState::Unknown,
+            ),
+        };
+        ReadingRetirementSnapshot {
+            owner: self.evidence.owner,
+            generation,
+            state,
+        }
+    }
+}
+impl ReadingController {
+    pub fn runtime_snapshot(&self) -> ReadingRuntimeSnapshot {
+        ReadingRuntimeSnapshot {
+            owner: self.owner,
+            generation: self.generation,
+            serial: self.serial,
+            phase: self.phase,
+            worker_present: self.worker.is_some(),
+            worker_finished: self.worker.as_ref().map(|w| w.handle.is_finished()),
+            reaper_count: self.reapers.len(),
+            unfinished_reapers: self.reapers.iter().filter(|h| !h.is_finished()).count(),
+            has_audio: self.audio.is_some(),
+            has_prepared: self.prepared.is_some(),
+            has_result: self.result.is_some(),
+            has_settings_draft: self.draft.is_some(),
+        }
+    }
+    pub fn runtime_witness(&self) -> ReadingRuntimeWitness {
+        ReadingRuntimeWitness {
+            evidence: self.retirement_evidence.clone(),
+        }
+    }
+}
+
 pub struct ReadingController {
+    retirement_evidence: Arc<ReadingRetirementEvidence>,
     target: ReadingTarget,
     owner: u64,
     generation: u64,
@@ -162,6 +311,15 @@ impl ReadingController {
             Err(e) => (None, Some(e)),
         };
         Ok(Self {
+            retirement_evidence: Arc::new(ReadingRetirementEvidence {
+                owner,
+                generation: AtomicU64::new(1),
+                lost: AtomicBool::new(false),
+                state: Mutex::new(ReadingRetirementCustody {
+                    owner_alive: true,
+                    reapers: Vec::new(),
+                }),
+            }),
             target,
             owner,
             generation: 1,
@@ -203,6 +361,9 @@ impl ReadingController {
     fn advance(&mut self) -> Result<(), SafeError> {
         if let Some(n) = self.generation.checked_add(1) {
             self.generation = n;
+            self.retirement_evidence
+                .generation
+                .store(n, Ordering::Release);
             Ok(())
         } else {
             self.invalidate_target();
@@ -298,6 +459,9 @@ impl ReadingController {
             .ok_or_else(|| local(ErrorCode::InvalidState))?;
         self.store.save(&candidate)?;
         self.generation = next_generation;
+        self.retirement_evidence
+            .generation
+            .store(next_generation, Ordering::Release);
         self.connection = Some(candidate);
         self.draft = None;
         self.prepared = None;
@@ -443,6 +607,9 @@ impl ReadingController {
     }
     fn stop_worker(&mut self) {
         self.generation = self.generation.checked_add(1).unwrap_or(u64::MAX);
+        self.retirement_evidence
+            .generation
+            .store(self.generation, Ordering::Release);
         if let Some(worker) = self.worker.take() {
             let mut gate = worker.gate.lock().unwrap_or_else(|e| e.into_inner());
             gate.cancelled = true;
@@ -507,5 +674,313 @@ impl Drop for ReadingController {
         for h in &self.reapers {
             h.abort();
         }
+        // close has removed the receiver and revoked adoption. Preserve the actual
+        // handles, without waiting for cancellation or changing the existing aborts.
+        match self.retirement_evidence.state.try_lock() {
+            Ok(mut custody) => {
+                custody.reapers = std::mem::take(&mut self.reapers);
+                custody.owner_alive = false;
+            }
+            Err(_) => self.retirement_evidence.lost.store(true, Ordering::Release),
+        }
+    }
+}
+
+// C0-O author-owned: independent C0-01/02 tests; no production behavior below.
+#[cfg(test)]
+#[path = "../tools/qwen-audio/tests/fixtures/reuse/mod.rs"]
+mod c0_fixture;
+
+#[cfg(test)]
+mod c0_runtime_observation_tests {
+    use super::*;
+    use c0_fixture::{audio, expected, Reply, Store, Wire};
+
+    fn controller() -> (ReadingController, Arc<Store>, Arc<Wire>) {
+        let store = Store::configured();
+        let wire = Wire::new(Reply::Pending);
+        let controller = ReadingController::new(
+            ReadingTarget::new("c0-synthetic".into(), vec![1], "The sun is bright.".into())
+                .unwrap(),
+            store.clone(),
+            wire.clone(),
+        )
+        .unwrap();
+        (controller, store, wire)
+    }
+
+    fn runtime() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+    }
+
+    // The runtime advances only when the test explicitly drives it. No sleeps or
+    // competing executor thread can complete an abort during an observation.
+    fn drive_finished(runtime: &tokio::runtime::Runtime, task: tokio::task::AbortHandle) {
+        runtime.block_on(async {
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                while !task.is_finished() {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("controlled local task must complete; timeout is a fixture failure");
+        });
+    }
+
+    fn queued_result(
+        c: &mut ReadingController,
+        rt: &tokio::runtime::Runtime,
+    ) -> tokio::task::AbortHandle {
+        let (sender, receiver) = mpsc::channel();
+        let handle = rt.spawn(async move {
+            sender.send(Ok(expected(false))).unwrap();
+        });
+        let observer = handle.abort_handle();
+        c.phase = ReadingPhase::Running;
+        c.worker = Some(Worker {
+            generation: c.generation,
+            token: CancellationToken::new(),
+            gate: Arc::new(Mutex::new(SendGate {
+                cancelled: false,
+                started: true,
+            })),
+            receiver,
+            handle,
+        });
+        observer
+    }
+
+    #[test]
+    fn c001_initial_snapshot_is_owner_scoped_and_read_only() {
+        let (c, store, wire) = controller();
+        let owner = c.owner;
+        for _ in 0..3 {
+            let s = c.runtime_snapshot();
+            assert_eq!((s.owner(), s.generation(), s.serial()), (owner, 1, 0));
+            assert_eq!(s.phase(), ReadingPhase::Input);
+            assert!(!s.worker_present());
+            assert_eq!(s.worker_finished(), None);
+            assert_eq!((s.reaper_count(), s.unfinished_reapers()), (0, 0));
+            assert!(
+                !s.has_audio() && !s.has_prepared() && !s.has_result() && !s.has_settings_draft()
+            );
+            assert!(matches!(
+                c.runtime_witness().snapshot().state(),
+                ReadingRetirementState::OwnerAlive
+            ));
+        }
+        assert_eq!(store.loads.load(Ordering::SeqCst), 1);
+        assert_eq!(store.saves.load(Ordering::SeqCst), 0);
+        assert_eq!(wire.count(), 0);
+    }
+
+    #[test]
+    fn c002_snapshot_preserves_audio_prepared_draft_and_result_bytes() {
+        let (mut c, store, wire) = controller();
+        c.set_audio("synthetic.wav".into(), audio()).unwrap();
+        let prepared = c.prepare().unwrap();
+        c.begin_settings().unwrap();
+        c.set_settings_draft(
+            c0_fixture::HOST.into(),
+            Some("synthetic-unsaved-key".into()),
+        )
+        .unwrap();
+        // A retained result is independent from prepared/audio flags.
+        c.result = Some(expected(false));
+        let generation = c.generation;
+        for _ in 0..3 {
+            let s = c.runtime_snapshot();
+            assert!(s.has_audio() && s.has_prepared() && s.has_result() && s.has_settings_draft());
+            assert_eq!(s.generation(), generation);
+            assert_eq!(s.serial(), 1);
+            assert_eq!(s.phase(), ReadingPhase::Confirming);
+            assert_eq!(c.audio.as_ref().unwrap().bytes(), audio());
+            assert_eq!(c.prepared.as_ref().unwrap().preview.id, prepared.id);
+            assert_eq!(
+                c.draft.as_ref().unwrap().key.as_ref().unwrap().as_str(),
+                "synthetic-unsaved-key"
+            );
+            assert_eq!(
+                c.result.as_ref().unwrap().feedback.summary,
+                "語尾まで聞き取れる。"
+            );
+        }
+        assert_eq!(store.saves.load(Ordering::SeqCst), 0);
+        assert_eq!(wire.count(), 0);
+    }
+
+    #[test]
+    fn c001_finished_worker_is_not_polled_or_adopted_by_observer() {
+        let (mut c, _, wire) = controller();
+        let rt = runtime();
+        let task = queued_result(&mut c, &rt);
+        drive_finished(&rt, task);
+        for _ in 0..3 {
+            let s = c.runtime_snapshot();
+            assert!(s.worker_present());
+            assert_eq!(s.worker_finished(), Some(true));
+            assert_eq!(s.phase(), ReadingPhase::Running);
+            assert!(!s.has_result());
+            assert_eq!(s.reaper_count(), 0);
+        }
+        c.poll();
+        assert_eq!(c.phase, ReadingPhase::Completed);
+        assert_eq!(
+            c.result.as_ref().unwrap().feedback.summary,
+            "語尾まで聞き取れる。"
+        );
+        let after = c.runtime_snapshot();
+        assert_eq!((after.reaper_count(), after.unfinished_reapers()), (1, 0));
+        c.runtime_snapshot();
+        assert_eq!(
+            c.reapers.len(),
+            1,
+            "observer must not retain/filter finished handles"
+        );
+        c.poll();
+        assert!(c.reapers.is_empty());
+        assert_eq!(wire.count(), 0, "synthetic channel did not send externally");
+    }
+
+    #[test]
+    fn c001_cancel_and_close_are_not_finished_task_evidence() {
+        for close in [false, true] {
+            let (mut c, _, wire) = controller();
+            let rt = runtime();
+            c.set_audio("synthetic.wav".into(), audio()).unwrap();
+            let id = c.prepare().unwrap().id;
+            c.human_send(id, rt.handle()).unwrap();
+            let task = c.worker.as_ref().unwrap().handle.abort_handle();
+            let token = c.worker.as_ref().unwrap().token.clone();
+            if close {
+                c.close();
+            } else {
+                c.cancel();
+            }
+            assert!(token.is_cancelled());
+            let s = c.runtime_snapshot();
+            assert_eq!(
+                s.phase(),
+                if close {
+                    ReadingPhase::Closed
+                } else {
+                    ReadingPhase::Cancelled
+                }
+            );
+            assert!(!s.worker_present());
+            assert_eq!((s.reaper_count(), s.unfinished_reapers()), (1, 1));
+            assert!(matches!(
+                c.runtime_witness().snapshot().state(),
+                ReadingRetirementState::OwnerAlive
+            ));
+            drive_finished(&rt, task);
+            assert_eq!(c.runtime_snapshot().unfinished_reapers(), 0);
+            assert_eq!(c.runtime_snapshot().reaper_count(), 1);
+            assert_eq!(wire.count(), 0);
+        }
+    }
+
+    #[test]
+    fn c001_drop_transfers_the_actual_unfinished_handle_to_witness() {
+        let (mut c, _, _) = controller();
+        let rt = runtime();
+        c.set_audio("synthetic.wav".into(), audio()).unwrap();
+        let id = c.prepare().unwrap().id;
+        c.human_send(id, rt.handle()).unwrap();
+        let task = c.worker.as_ref().unwrap().handle.abort_handle();
+        let witness = c.runtime_witness();
+        let owner = c.owner;
+        let generation = c.generation;
+        drop(c);
+        for _ in 0..3 {
+            let s = witness.snapshot();
+            assert_eq!(s.owner(), owner);
+            assert!(s.generation() > generation);
+            assert!(matches!(s.state(), ReadingRetirementState::TasksPending));
+            assert!(!task.is_finished());
+        }
+        drive_finished(&rt, task);
+        assert!(matches!(
+            witness.snapshot().state(),
+            ReadingRetirementState::TasksFinished
+        ));
+    }
+
+    #[test]
+    fn c001_late_queued_result_cannot_reenter_after_cancel_and_retry() {
+        let (mut c, _, _) = controller();
+        let rt = runtime();
+        c.set_audio("synthetic.wav".into(), audio()).unwrap();
+        let task = queued_result(&mut c, &rt);
+        drive_finished(&rt, task);
+        c.cancel();
+        c.runtime_snapshot();
+        assert_eq!(c.restart().unwrap_err().code(), ErrorCode::Busy);
+        c.poll();
+        c.restart().unwrap();
+        assert_eq!(c.runtime_snapshot().phase(), ReadingPhase::Input);
+        assert!(!c.runtime_snapshot().has_result());
+        assert_eq!(c.audio.as_ref().unwrap().bytes(), audio());
+        assert_eq!(c.disposition, SendDisposition::NotSent);
+    }
+
+    #[test]
+    fn c001_empty_drop_is_finished_but_saturated_generation_is_unknown() {
+        let (c, _, _) = controller();
+        let witness = c.runtime_witness();
+        drop(c);
+        assert!(matches!(
+            witness.snapshot().state(),
+            ReadingRetirementState::TasksFinished
+        ));
+        let (mut c, _, _) = controller();
+        c.generation = u64::MAX;
+        let witness = c.runtime_witness();
+        drop(c);
+        assert!(matches!(
+            witness.snapshot().state(),
+            ReadingRetirementState::Unknown
+        ));
+    }
+
+    #[test]
+    fn c001_witness_read_contention_is_temporary_but_failed_drop_transfer_is_sticky() {
+        let (c, _, _) = controller();
+        let witness = c.runtime_witness();
+        let evidence = c.retirement_evidence.clone();
+        let guard = evidence.state.lock().unwrap();
+        assert!(matches!(
+            witness.snapshot().state(),
+            ReadingRetirementState::Unknown
+        ));
+        drop(guard);
+        assert!(matches!(
+            witness.snapshot().state(),
+            ReadingRetirementState::OwnerAlive
+        ));
+
+        let rt = runtime();
+        let (mut c, _, _) = controller();
+        c.set_audio("synthetic.wav".into(), audio()).unwrap();
+        let id = c.prepare().unwrap().id;
+        c.human_send(id, rt.handle()).unwrap();
+        let task = c.worker.as_ref().unwrap().handle.abort_handle();
+        let witness = c.runtime_witness();
+        let evidence = c.retirement_evidence.clone();
+        let guard = evidence.state.lock().unwrap();
+        drop(c);
+        drop(guard);
+        assert!(matches!(
+            witness.snapshot().state(),
+            ReadingRetirementState::Unknown
+        ));
+        drive_finished(&rt, task);
+        assert!(
+            matches!(witness.snapshot().state(), ReadingRetirementState::Unknown),
+            "finishing a detached task cannot repair lost custody"
+        );
     }
 }
