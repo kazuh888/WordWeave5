@@ -320,10 +320,12 @@ impl Prepared {
         storage: &Storage,
         current: &Progress,
     ) -> Result<(Vec<Entry>, Progress), String> {
-        // P-A owns application of an approved preview. Never send v2 through
-        // the legacy writer, including a v2 bundle with no incoming history.
-        if self.preview.is_some() || !self.source.is_legacy() {
-            return Err("確認後の復元適用は未実装です。学習記録は変更していません。".into());
+        if self.preview.is_some() {
+            return restore_prepare::apply(self, storage, current);
+        }
+        // V2 never enters the legacy writer, even without incoming history.
+        if !self.source.is_legacy() {
+            return Err("復元前に差分を確認してください。".into());
         }
         // The UI may contain a newer draft than progress.json. Keep both recovery points.
         let mut progress = self.progress;

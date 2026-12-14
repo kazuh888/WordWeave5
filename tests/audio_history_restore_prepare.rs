@@ -317,18 +317,138 @@ fn pv_transition_v1_some() {
         prepared.restore_summary().is_some(),
         "preview must be issued before dispatch"
     );
-    let before = ledger(&fixture.temp.0);
-    assert!(
-        prepared
-            .restore(&fixture.storage, &fixture.current)
-            .is_err(),
-        "P-V intentionally has no new apply body"
+    let expected_root = disk.audio_history.as_ref().unwrap().clone();
+    let mut expected_ledger = ledger(&fixture.temp.0);
+    let source_before = ledger(&fixture.source);
+    let current_before = serde_json::to_vec_pretty(&fixture.current).unwrap();
+    let old_deck = fs::read_to_string(fixture.storage.dir.join("custom.tsv")).unwrap();
+    let old_progress = fs::read_to_string(fixture.storage.dir.join("progress.json")).unwrap();
+    let expected_deck = fs::read_to_string(fixture.source.join("custom.tsv")).unwrap();
+    let mut expected_progress = fixture.source_progress.clone();
+    expected_progress["version"] = json!(2);
+    expected_progress["audio_history"] = json!(expected_root);
+    expected_progress["ai_calls"] = json!({"2026-12-14":4,"2026-12-15":7});
+    let expected_progress: Progress = serde_json::from_value(expected_progress).unwrap();
+    let expected_progress_bytes = serde_json::to_vec_pretty(&expected_progress).unwrap();
+    let mut expected_memory = fixture.current.clone();
+    expected_memory.audio_history = Some(expected_root.clone());
+    let expected_memory_bytes = serde_json::to_vec_pretty(&expected_memory).unwrap();
+    let (deck, saved) = prepared
+        .restore(&fixture.storage, &fixture.current)
+        .expect("P-A must apply a valid Some preview through real R");
+    assert_eq!(
+        serde_json::to_value(&deck).unwrap(),
+        serde_json::to_value(model::parse_deck(&expected_deck).unwrap()).unwrap(),
+        "returned deck includes every source field and order"
+    );
+    assert_eq!(
+        serde_json::to_value(&saved).unwrap(),
+        serde_json::to_value(&expected_progress).unwrap(),
+        "source non-history values, daily max calls, and planned root"
+    );
+    assert_eq!(
+        fixture
+            .storage
+            .read_progress()
+            .map(|p| serde_json::to_value(p).unwrap())
+            .unwrap(),
+        serde_json::to_value(&expected_progress).unwrap()
+    );
+    assert_eq!(
+        fs::read(fixture.storage.dir.join("progress.json")).unwrap(),
+        expected_progress_bytes
+    );
+    assert_eq!(
+        fs::read_to_string(fixture.storage.dir.join("custom.tsv")).unwrap(),
+        expected_deck
+    );
+    assert!(!fixture
+        .storage
+        .dir
+        .join("pending-material-commit.json")
+        .exists());
+    assert!(!wordweave5::commit::pending(&fixture.storage.dir));
+    assert_eq!(
+        serde_json::to_vec_pretty(&fixture.current).unwrap(),
+        current_before,
+        "apply does not mutate unsaved current memory"
+    );
+    assert_eq!(ledger(&fixture.source), source_before);
+
+    // Names contain timestamps; contents and the complete permitted file set are exact.
+    let backups: Vec<_> = fs::read_dir(fixture.storage.dir.join("backups"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .collect();
+    assert_eq!(
+        backups.len(),
+        2,
+        "one memory snapshot and one completed R archive"
+    );
+    let memory = backups
+        .iter()
+        .find(|path| {
+            path.file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with("progress-memory-before-restore-")
+        })
+        .expect("memory snapshot");
+    let archive = backups
+        .iter()
+        .find(|path| {
+            path.file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with("material-commit-")
+        })
+        .expect("real R completion archive");
+    assert_ne!(memory, archive);
+    assert_eq!(
+        fs::read(memory).unwrap(),
+        expected_memory_bytes,
+        "Japanese draft CR/LF/tab preserved with latest disk root"
+    );
+    let archive_bytes = fs::read(archive).unwrap();
+    assert_eq!(
+        serde_json::from_slice::<Value>(&archive_bytes).unwrap(),
+        json!({
+            "version":2,"kind":"history_restore",
+            "transaction":{
+                "old_deck":old_deck,"old_progress":old_progress,
+                "deck":expected_deck,
+                "progress":String::from_utf8(expected_progress_bytes.clone()).unwrap()
+            },
+            "history":{"base":expected_root,"incoming":null,"next":expected_root}
+        }),
+        "completed dedicated R transaction keeps exact old and new metadata"
+    );
+    expected_ledger.insert(
+        PathBuf::from("target/custom.tsv"),
+        Item::File(expected_deck.into_bytes()),
+    );
+    expected_ledger.insert(
+        PathBuf::from("target/progress.json"),
+        Item::File(expected_progress_bytes),
+    );
+    expected_ledger.insert(PathBuf::from("target/backups"), Item::Directory);
+    expected_ledger.insert(
+        memory.strip_prefix(&fixture.temp.0).unwrap().to_owned(),
+        Item::File(expected_memory_bytes),
+    );
+    expected_ledger.insert(
+        archive.strip_prefix(&fixture.temp.0).unwrap().to_owned(),
+        Item::File(archive_bytes),
     );
     assert_eq!(
         ledger(&fixture.temp.0),
-        before,
-        "P-V Some dispatch has zero effects"
+        expected_ledger,
+        "source and existing objects preserved; only planned files added or replaced"
     );
+    let closure = HistoryReader::new(&fixture.storage)
+        .verify_closure(&expected_root)
+        .unwrap();
+    assert_eq!(closure.objects, vec![expected_root.as_blob().clone()]);
 }
 
 // TRANSITION PV-SOME-V2: independent from every permanent rejection below.
@@ -358,17 +478,245 @@ fn pv_transition_v2_some() {
         prepared.restore_summary().is_some(),
         "preview must be issued before dispatch"
     );
-    let before = ledger(&fixture.temp.0);
-    assert!(
-        prepared
-            .restore(&fixture.storage, &fixture.current)
-            .is_err(),
-        "P-V intentionally has no new apply body"
+    // Assemble the union from immutable input documents, never the production union helper.
+    let read_root = |path: &Path, reference: &RootRef| -> HistoryRoot {
+        serde_json::from_slice(
+            &fs::read(
+                path.join("audio-history/assets")
+                    .join(format!("{}.bin", reference.as_blob().sha256.as_str())),
+            )
+            .unwrap(),
+        )
+        .unwrap()
+    };
+    let incoming: RootRef =
+        serde_json::from_value(fixture.source_progress["audio_history"].clone()).unwrap();
+    let base_doc = read_root(&fixture.storage.dir, &base);
+    let incoming_doc = read_root(&fixture.source, &incoming);
+    let first = TrialId::parse("00000000-0000-4000-8000-000000000001").unwrap();
+    let second = TrialId::parse("00000000-0000-4000-8000-000000000002").unwrap();
+    let expected_union = HistoryRoot {
+        schema_version: 1,
+        revision: 3,
+        next_save_sequence: 3,
+        trials: BTreeMap::from([
+            (
+                first.clone(),
+                TrialHead {
+                    document: base_doc.trials[&first].document.clone(),
+                    admitted_sequence: 1,
+                },
+            ),
+            (
+                second.clone(),
+                TrialHead {
+                    document: incoming_doc.trials[&second].document.clone(),
+                    admitted_sequence: 2,
+                },
+            ),
+        ]),
+        receipts: BTreeMap::new(),
+    };
+    let expected_union_bytes = serde_json::to_vec(&expected_union).unwrap();
+    let expected_root = RootRef::new(BlobRef {
+        sha256: Sha256::parse(&sha256(&expected_union_bytes).unwrap()).unwrap(),
+        bytes: expected_union_bytes.len() as u64,
+    });
+    let mut expected_ledger = ledger(&fixture.temp.0);
+    // Both complete input histories (including original roots), plus declared media.
+    // Duplicate original bytes must reuse their existing path.
+    for (path, item) in ledger(&fixture.source) {
+        if path.starts_with("audio-history") || path.starts_with("assets") {
+            let target_path = PathBuf::from("target").join(&path);
+            if let Some(existing) = expected_ledger.get(&target_path) {
+                assert_eq!(existing, &item, "shared immutable input bytes");
+            } else {
+                expected_ledger.insert(target_path, item);
+            }
+        }
+    }
+    expected_ledger.insert(
+        PathBuf::from("target/audio-history/assets")
+            .join(format!("{}.bin", expected_root.as_blob().sha256.as_str())),
+        Item::File(expected_union_bytes),
+    );
+    let source_before = ledger(&fixture.source);
+    let current_before = serde_json::to_vec_pretty(&fixture.current).unwrap();
+    let old_deck = fs::read_to_string(fixture.storage.dir.join("custom.tsv")).unwrap();
+    let old_progress = fs::read_to_string(fixture.storage.dir.join("progress.json")).unwrap();
+    let expected_deck = fs::read_to_string(fixture.source.join("custom.tsv")).unwrap();
+    let mut expected_progress = fixture.source_progress.clone();
+    expected_progress["version"] = json!(2);
+    expected_progress["audio_history"] = json!(expected_root);
+    expected_progress["ai_calls"] = json!({"2026-12-14":4,"2026-12-15":7});
+    let expected_progress: Progress = serde_json::from_value(expected_progress).unwrap();
+    let expected_progress_bytes = serde_json::to_vec_pretty(&expected_progress).unwrap();
+    let mut expected_memory = fixture.current.clone();
+    expected_memory.audio_history = Some(base.clone());
+    let expected_memory_bytes = serde_json::to_vec_pretty(&expected_memory).unwrap();
+    let (deck, saved) = prepared
+        .restore(&fixture.storage, &fixture.current)
+        .expect("P-A must apply a valid Some preview through real R");
+    assert_eq!(
+        serde_json::to_value(&deck).unwrap(),
+        serde_json::to_value(model::parse_deck(&expected_deck).unwrap()).unwrap(),
+        "returned deck includes every source field and order"
+    );
+    assert_eq!(
+        serde_json::to_value(&saved).unwrap(),
+        serde_json::to_value(&expected_progress).unwrap(),
+        "source non-history values, daily max calls, and planned root"
+    );
+    assert_eq!(
+        fixture
+            .storage
+            .read_progress()
+            .map(|p| serde_json::to_value(p).unwrap())
+            .unwrap(),
+        serde_json::to_value(&expected_progress).unwrap()
+    );
+    assert_eq!(
+        fs::read(fixture.storage.dir.join("progress.json")).unwrap(),
+        expected_progress_bytes
+    );
+    assert_eq!(
+        fs::read_to_string(fixture.storage.dir.join("custom.tsv")).unwrap(),
+        expected_deck
+    );
+    assert!(!fixture
+        .storage
+        .dir
+        .join("pending-material-commit.json")
+        .exists());
+    assert!(!wordweave5::commit::pending(&fixture.storage.dir));
+    assert_eq!(
+        serde_json::to_vec_pretty(&fixture.current).unwrap(),
+        current_before,
+        "apply does not mutate unsaved current memory"
+    );
+    assert_eq!(ledger(&fixture.source), source_before);
+
+    // Names contain timestamps; contents and the complete permitted file set are exact.
+    let backups: Vec<_> = fs::read_dir(fixture.storage.dir.join("backups"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .collect();
+    assert_eq!(
+        backups.len(),
+        2,
+        "one memory snapshot and one completed R archive"
+    );
+    let memory = backups
+        .iter()
+        .find(|path| {
+            path.file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with("progress-memory-before-restore-")
+        })
+        .expect("memory snapshot");
+    let archive = backups
+        .iter()
+        .find(|path| {
+            path.file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with("material-commit-")
+        })
+        .expect("real R completion archive");
+    assert_ne!(memory, archive);
+    assert_eq!(
+        fs::read(memory).unwrap(),
+        expected_memory_bytes,
+        "Japanese draft CR/LF/tab preserved with latest disk root"
+    );
+    let archive_bytes = fs::read(archive).unwrap();
+    assert_eq!(
+        serde_json::from_slice::<Value>(&archive_bytes).unwrap(),
+        json!({
+            "version":2,"kind":"history_restore",
+            "transaction":{
+                "old_deck":old_deck,"old_progress":old_progress,
+                "deck":expected_deck,
+                "progress":String::from_utf8(expected_progress_bytes.clone()).unwrap()
+            },
+            "history":{"base":base,"incoming":incoming,"next":expected_root}
+        }),
+        "completed dedicated R transaction keeps exact old and new metadata"
+    );
+    expected_ledger.insert(
+        PathBuf::from("target/custom.tsv"),
+        Item::File(expected_deck.into_bytes()),
+    );
+    expected_ledger.insert(
+        PathBuf::from("target/progress.json"),
+        Item::File(expected_progress_bytes),
+    );
+    expected_ledger.insert(PathBuf::from("target/backups"), Item::Directory);
+    expected_ledger.insert(
+        memory.strip_prefix(&fixture.temp.0).unwrap().to_owned(),
+        Item::File(expected_memory_bytes),
+    );
+    expected_ledger.insert(
+        archive.strip_prefix(&fixture.temp.0).unwrap().to_owned(),
+        Item::File(archive_bytes),
     );
     assert_eq!(
         ledger(&fixture.temp.0),
-        before,
-        "P-V Some dispatch has zero effects"
+        expected_ledger,
+        "source and existing objects preserved; only planned files added or replaced"
+    );
+    let reader = HistoryReader::new(&fixture.storage);
+    let closure = reader
+        .verify_closure(&expected_root)
+        .expect("all restored revisions and original remain readable");
+    assert_eq!(
+        closure.objects.len(),
+        6,
+        "shared original, four revisions, merged root"
+    );
+    assert_eq!(
+        read_root(&fixture.storage.dir, &expected_root),
+        expected_union
+    );
+    for (id, trashed) in [(first, false), (second, true)] {
+        let head = &expected_union.trials[&id].document;
+        let read_document = |reference: &BlobRef| -> Value {
+            serde_json::from_slice(
+                &fs::read(
+                    fixture
+                        .storage
+                        .dir
+                        .join("audio-history/assets")
+                        .join(format!("{}.bin", reference.sha256.as_str())),
+                )
+                .unwrap(),
+            )
+            .unwrap()
+        };
+        let latest = read_document(head);
+        assert_eq!(latest["revision"], json!(2));
+        assert_eq!(latest["id"], json!(id.as_str()));
+        assert_eq!(latest["trashed_at"].is_null(), !trashed);
+        if trashed {
+            assert_eq!(
+                latest["trashed_at"],
+                json!({"utc_millis":1700000000000_i64,"offset_minutes":540})
+            );
+        }
+        let previous: BlobRef = serde_json::from_value(latest["previous"].clone()).unwrap();
+        let first_revision = read_document(&previous);
+        assert_eq!(first_revision["revision"], json!(1));
+        assert_eq!(first_revision["id"], json!(id.as_str()));
+        assert!(first_revision["previous"].is_null());
+        assert!(first_revision["trashed_at"].is_null());
+    }
+    let media: AssetRef = serde_json::from_value(fixture.manifest["assets"][0].clone()).unwrap();
+    assert_eq!(
+        AssetStore::new(fixture.storage.dir.clone())
+            .read(&media)
+            .unwrap(),
+        b"synthetic media original"
     );
 }
 

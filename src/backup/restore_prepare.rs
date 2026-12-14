@@ -6,12 +6,12 @@ use super::{
 use crate::{
     assets::{sha256, validate_asset_bytes, AssetRef},
     audio_history::{
-        plan_restore_history_under_guard, BlobRef, HistoryQuota, RestoreHistoryPlan, RootRef,
-        Sha256,
+        plan_restore_history_under_guard, read_backup_object, verify_backup_history, BlobRef,
+        HistoryLimits, HistoryQuota, RestoreHistoryPlan, RootRef, Sha256,
     },
     commit::{
-        capture_restore_base_under_guard, check_history_restore_sizes_under_guard, RestoreBase,
-        RestoreMetadataSizes, RestoreMetadataStamp,
+        capture_restore_base_under_guard, check_history_restore_sizes_under_guard,
+        save_history_restore_under_guard, RestoreBase, RestoreMetadataSizes, RestoreMetadataStamp,
     },
     model::{self, Entry, Example, Replacement},
     store::{
@@ -24,7 +24,7 @@ use serde::{
     Deserialize, Deserializer,
 };
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap},
     fmt,
     path::{Path, PathBuf},
 };
@@ -460,6 +460,324 @@ where
     Ok(prepared)
 }
 
+pub(super) fn apply(
+    prepared: Prepared,
+    storage: &Storage,
+    current: &Progress,
+) -> Result<(Vec<Entry>, Progress), String> {
+    apply_with_hooks(
+        prepared,
+        storage,
+        current,
+        &mut |_| Ok(()),
+        &mut |_, n| Ok(n),
+        save_history_restore_under_guard,
+    )
+}
+
+fn apply_with_hooks<O, Q, C>(
+    prepared: Prepared,
+    storage: &Storage,
+    current: &Progress,
+    observer: &mut O,
+    capacity: &mut Q,
+    commit: C,
+) -> Result<(Vec<Entry>, Progress), String>
+where
+    O: for<'a> FnMut(RestoreEvent<'a>) -> Result<(), String>,
+    Q: FnMut(CapacityPhase, u64) -> Result<u64, String>,
+    C: FnOnce(&RestoreBase<'_, '_>, &str, &Progress, Option<&RootRef>) -> Result<Progress, String>,
+{
+    let preview = prepared
+        .preview
+        .as_ref()
+        .ok_or_else(|| "復元前に差分を確認してください。".to_owned())?;
+    let guard = acquire_progress_write().map_err(ProgressGateError::message)?;
+    let mut target = observe_restore_target_under_guard(storage, &guard)?;
+    let base = recheck_with_target(&target, || {
+        capture_restore_base_under_guard(storage, &guard)
+    })?;
+    let plan = build_plan(&prepared, storage, current, &guard, &base, &target)?;
+    // Retained garbage and free space are measured anew, but roots, missing
+    // refs, media states and every metadata/memory byte remain the approved plan.
+    if !plan_data_equal(preview, &plan) {
+        return Err(CHANGED.into());
+    }
+    let state = ApplyState {
+        prepared: &prepared,
+        current,
+        plan: &plan,
+        base: &base,
+        deck: String::from_utf8(bounded_deck(&prepared.deck)?)
+            .map_err(|error| error.to_string())?,
+        candidate: restore_candidate(prepared.progress.clone(), plan.history.next(), current)?,
+    };
+    let memory = restore_memory_bytes(current, &base)?;
+    if stamp(&memory)? != plan.memory_stamp {
+        return Err(CHANGED.into());
+    }
+
+    let observed = observer(RestoreEvent::BeforeStage);
+    target.recheck()?;
+    let checked = build_plan(&prepared, storage, current, &guard, &base, &target)?;
+    if !plan_data_equal(&plan, &checked) {
+        return Err(CHANGED.into());
+    }
+    let required = checked.summary.disk_upper_bytes;
+    drop(checked);
+    let actual = target.available_bytes()?;
+    let mapped = capacity(CapacityPhase::BeforeStage, actual);
+    target.recheck()?;
+    if mapped? < required {
+        return Err("復元に必要な空き容量が不足しています。".into());
+    }
+    observed?;
+
+    let missing: BTreeSet<_> = plan
+        .history
+        .missing_objects()
+        .iter()
+        .map(|reference| &reference.sha256)
+        .collect();
+    let merged = plan
+        .history
+        .merged_bytes()
+        .and_then(|_| plan.history.next().map(RootRef::as_blob));
+    for reference in plan.history.incoming_objects() {
+        if !missing.contains(&reference.sha256) || merged == Some(reference) {
+            continue;
+        }
+        let bytes = recheck_with_target(&target, || {
+            read_history_object(&plan.source.absolute_path, reference)
+        })?;
+        target.publish_history(reference, &bytes)?;
+        let observed = observer(RestoreEvent::AfterHistory(reference));
+        state.recheck_history(&target, reference, &bytes, true)?;
+        observed?;
+    }
+    // The generated union root is not a source object and is always last.
+    if let (Some(reference), Some(bytes)) = (merged, plan.history.merged_bytes()) {
+        if missing.contains(&reference.sha256) {
+            target.publish_history(reference, bytes)?;
+            let observed = observer(RestoreEvent::AfterHistory(reference));
+            state.recheck_history(&target, reference, bytes, false)?;
+            observed?;
+        }
+    }
+    for media in &plan.media {
+        if media.present || !media.import {
+            continue;
+        }
+        let bytes = recheck_with_target(&target, || {
+            read_source_media(&plan.source.absolute_path, &media.reference)
+        })?;
+        target.publish_media(&media.reference, &bytes)?;
+        let observed = observer(RestoreEvent::AfterMedia(&media.reference));
+        state.recheck_media(&target, &media.reference, &bytes)?;
+        observed?;
+    }
+
+    let observed = observer(RestoreEvent::BeforeMemory);
+    state.recheck_staged(&target, None)?;
+    observed?;
+    target.preserve_memory(&memory)?;
+    let observed = observer(RestoreEvent::AfterMemory);
+    state.recheck_staged(&target, Some(&memory))?;
+    observed?;
+    let observed = observer(RestoreEvent::BeforeCommit);
+    state.recheck_staged(&target, Some(&memory))?;
+    observed?;
+    // No P callback, rollback or cleanup is allowed after this handoff. R owns
+    // pending publication, known/unknown failure and recovery from here on.
+    let saved = commit(
+        &base,
+        &state.deck,
+        &state.candidate,
+        plan.source.incoming.as_ref(),
+    )?;
+    Ok((prepared.deck, saved))
+}
+
+fn recheck_with_target<T>(
+    target: &RestoreTarget<'_, '_>,
+    check: impl FnOnce() -> Result<T, String>,
+) -> Result<T, String> {
+    target.recheck()?;
+    let checked = check();
+    target.recheck()?;
+    checked
+}
+
+fn read_history_object(source: &Path, reference: &BlobRef) -> Result<Vec<u8>, String> {
+    read_backup_object(source, reference)
+        .map_err(|error| format!("復元する音声履歴を確認できません（{:?}）。", error.kind))
+}
+
+fn restore_memory_bytes(current: &Progress, base: &RestoreBase<'_, '_>) -> Result<Vec<u8>, String> {
+    // Share the bounded snapshot serializer with preview; current's possibly
+    // stale root never becomes the memory recovery root.
+    bounded_progress_snapshot(current, base.history_root(), crate::commit::PROGRESS_LIMIT)
+}
+
+fn restore_candidate(
+    mut progress: Progress,
+    next: Option<&RootRef>,
+    current: &Progress,
+) -> Result<Progress, String> {
+    progress.audio_history = next.cloned();
+    for (day, used) in &current.ai_calls {
+        let stored = progress.ai_calls.entry(day.clone()).or_default();
+        *stored = (*stored).max(*used);
+    }
+    // Bound subfields before P-M's validator allocates its temporary values.
+    drop(bounded_progress_snapshot(
+        &progress,
+        progress.audio_history.as_ref(),
+        crate::commit::PROGRESS_LIMIT,
+    )?);
+    Ok(progress)
+}
+
+struct ApplyState<'p, 's, 'g> {
+    prepared: &'p Prepared,
+    current: &'p Progress,
+    plan: &'p RestorePreview,
+    base: &'p RestoreBase<'s, 'g>,
+    deck: String,
+    candidate: Progress,
+}
+
+impl ApplyState<'_, '_, '_> {
+    fn recheck_current(&self) -> Result<(), String> {
+        if progress_stamp(self.current)? != self.plan.current_stamp {
+            return Err(CHANGED.into());
+        }
+        Ok(())
+    }
+
+    fn recheck_sizes(&self) -> Result<(), String> {
+        // P-M also performs the original RestoreBase's exact-byte CAS and
+        // pending/guard check; metadata digests alone are not that authority.
+        let sizes = check_history_restore_sizes_under_guard(
+            self.base,
+            &self.deck,
+            &self.candidate,
+            self.plan.source.incoming.as_ref(),
+        )?;
+        if sizes != self.plan.sizes {
+            return Err(CHANGED.into());
+        }
+        Ok(())
+    }
+
+    fn recheck_metadata(&self) -> Result<(), String> {
+        let source = &self.plan.source;
+        if file_stamp(&source.absolute_path.join(MARKER), source.limits.manifest)? != source.marker
+            || file_stamp(
+                &source.absolute_path.join("custom.tsv"),
+                crate::commit::DECK_LIMIT,
+            )? != source.deck
+            || file_stamp(
+                &source.absolute_path.join("progress.json"),
+                source.limits.progress,
+            )? != source.progress
+        {
+            return Err(CHANGED.into());
+        }
+        self.recheck_current()?;
+        self.recheck_sizes()
+    }
+
+    fn recheck_history(
+        &self,
+        target: &RestoreTarget<'_, '_>,
+        reference: &BlobRef,
+        expected: &[u8],
+        from_source: bool,
+    ) -> Result<(), String> {
+        recheck_with_target(target, || {
+            self.recheck_metadata()?;
+            if from_source
+                && read_history_object(&self.plan.source.absolute_path, reference)? != expected
+            {
+                return Err(CHANGED.into());
+            }
+            if read_history_object(&self.plan.target_root, reference)? != expected {
+                return Err(CHANGED.into());
+            }
+            Ok(())
+        })
+    }
+
+    fn recheck_media(
+        &self,
+        target: &RestoreTarget<'_, '_>,
+        reference: &AssetRef,
+        expected: &[u8],
+    ) -> Result<(), String> {
+        recheck_with_target(target, || {
+            self.recheck_metadata()?;
+            if read_source_media(&self.plan.source.absolute_path, reference)? != expected
+                || !target.check_media(reference, expected)?
+            {
+                return Err(CHANGED.into());
+            }
+            Ok(())
+        })
+    }
+
+    fn recheck_staged(
+        &self,
+        target: &RestoreTarget<'_, '_>,
+        memory: Option<&[u8]>,
+    ) -> Result<(), String> {
+        recheck_with_target(target, || {
+            drop(recheck_source(self.prepared)?);
+            self.recheck_current()?;
+            let snapshot = verify_backup_history(
+                &self.plan.target_root,
+                self.plan.history.next(),
+                HistoryLimits {
+                    max_nodes: HistoryLimits::v1().max_nodes,
+                    max_total_bytes: u64::MAX,
+                },
+            )
+            .map_err(|error| format!("復元する音声履歴を確認できません（{:?}）。", error.kind))?;
+            let verified: BTreeMap<_, _> = snapshot
+                .closure()
+                .objects
+                .iter()
+                .map(|reference| (&reference.sha256, reference.bytes))
+                .collect();
+            // Next verifies shared payloads once. The old/incoming root
+            // documents can be absent from Next's closure but must survive too.
+            for reference in self
+                .plan
+                .history
+                .incoming_objects()
+                .iter()
+                .chain(self.plan.history.base().map(RootRef::as_blob))
+            {
+                match verified.get(&reference.sha256) {
+                    Some(bytes) if *bytes == reference.bytes => {}
+                    Some(_) => return Err(CHANGED.into()),
+                    None => drop(read_history_object(&self.plan.target_root, reference)?),
+                }
+            }
+            for media in &self.plan.media {
+                let bytes = read_source_media(&self.plan.source.absolute_path, &media.reference)?;
+                if !target.check_media(&media.reference, &bytes)? {
+                    return Err(CHANGED.into());
+                }
+            }
+            if let Some(bytes) = memory {
+                target.recheck_memory(bytes)?;
+            }
+            self.recheck_sizes()
+        })
+    }
+}
+
 fn checked_disk_upper(parts: [u64; 7]) -> Result<u64, String> {
     parts.into_iter().try_fold(0u64, |sum, part| {
         sum.checked_add(part).ok_or_else(|| SIZE_ERROR.to_owned())
@@ -490,25 +808,10 @@ fn build_plan(
             return Err(CHANGED.into());
         }
         let media = plan_media(&fresh, target)?;
-        let memory_stamp = stamp(&bounded_progress_snapshot(
-            current,
-            base.history_root(),
-            crate::commit::PROGRESS_LIMIT,
-        )?)?;
+        let memory_stamp = stamp(&restore_memory_bytes(current, base)?)?;
         let deck =
             String::from_utf8(bounded_deck(&fresh.deck)?).map_err(|error| error.to_string())?;
-        let mut candidate = fresh.progress;
-        candidate.audio_history = history.next().cloned();
-        for (day, used) in &current.ai_calls {
-            let stored = candidate.ai_calls.entry(day.clone()).or_default();
-            *stored = (*stored).max(*used);
-        }
-        // Ensure subfield limits before P-M's shared serializer/validator.
-        drop(bounded_progress_snapshot(
-            &candidate,
-            candidate.audio_history.as_ref(),
-            crate::commit::PROGRESS_LIMIT,
-        )?);
+        let candidate = restore_candidate(fresh.progress, history.next(), current)?;
         let sizes = check_history_restore_sizes_under_guard(
             base,
             &deck,
@@ -643,6 +946,13 @@ fn deck_diff(
 }
 
 fn plans_equal(left: &RestorePreview, right: &RestorePreview) -> bool {
+    plan_data_equal(left, right)
+        && left.summary == right.summary
+        && left.history.quota() == right.history.quota()
+        && left.history.projected_warning() == right.history.projected_warning()
+}
+
+fn plan_data_equal(left: &RestorePreview, right: &RestorePreview) -> bool {
     let lh = &left.history;
     let rh = &right.history;
     left.source.matches(&right.source)
@@ -651,15 +961,13 @@ fn plans_equal(left: &RestorePreview, right: &RestorePreview) -> bool {
         && left.memory_stamp == right.memory_stamp
         && left.sizes == right.sizes
         && left.media == right.media
-        && left.summary == right.summary
+        && left.summary.disk_upper_bytes == right.summary.disk_upper_bytes
         && lh.base() == rh.base()
         && lh.incoming() == rh.incoming()
         && lh.next() == rh.next()
         && lh.incoming_objects() == rh.incoming_objects()
         && lh.missing_objects() == rh.missing_objects()
         && lh.merged_bytes() == rh.merged_bytes()
-        && lh.quota() == rh.quota()
-        && lh.projected_warning() == rh.projected_warning()
         && lh.diff().added() == rh.diff().added()
         && lh.diff().duplicates() == rh.diff().duplicates()
         && lh.diff().current_trials() == rh.diff().current_trials()
@@ -1820,6 +2128,1618 @@ mod pv_tests {
                     drop(acquire_progress_write().expect("early refusal releases guard"));
                 }
             },
+        );
+    }
+}
+
+// P-A author-owned section only. Keep the preceding production and pv_tests bytes unchanged.
+// AH-AC14/15/16; design-i3-restore-preview.md sections 4-6.
+#[cfg(all(test, windows, not(feature = "early-trial")))]
+mod pa_tests {
+    use super::*;
+    use crate::{
+        assets::{AssetKind, AssetStore},
+        audio_history::{
+            AudioFormat, AudioSnapshot, CaptureProfile, FrozenInput, HistoryRoot, Origin,
+            PracticeClaim, RecordedAt, ReferenceSnapshot, TrialHead, TrialId, TrialRevision,
+        },
+        backup,
+        commit::save_history_restore_under_guard,
+        store::i2_gate_tests::{tree, Temp},
+    };
+    use serde_json::{json, Value};
+    use std::{
+        cell::{Cell, RefCell},
+        fs,
+        os::windows::fs::OpenOptionsExt,
+        process::{Command, Stdio},
+        thread,
+        time::{Duration, Instant},
+    };
+
+    const FAULT: &str = "P-A independent observer fault";
+    const PENDING: &str = "pending-material-commit.json";
+    const CHILD: &str = "WW5_PA_PRIVATE_CHILD";
+    const RECOVER: &str = "WW5_PA_PRIVATE_RECOVER_ROOT";
+    type Ledger = BTreeMap<PathBuf, Vec<u8>>;
+
+    // P-A fixture scheduling: one heavy real-filesystem fixture lineage at a time.
+    // Acquire only in the parent run branch, before child/fixture creation. Child
+    // bodies and nested recovery processes never acquire this parent-only lease.
+    static FIXTURE_IN_USE: std::sync::atomic::AtomicBool =
+        std::sync::atomic::AtomicBool::new(false);
+    const FIXTURE_WAIT_LIMIT: Duration = Duration::from_secs(720);
+
+    struct FixtureLease;
+
+    impl FixtureLease {
+        fn acquire(case: &str) -> Self {
+            use std::sync::atomic::Ordering;
+
+            let started = Instant::now();
+            eprintln!(
+                "PA_FIXTURE_WAIT:case={case};limit_seconds={}",
+                FIXTURE_WAIT_LIMIT.as_secs()
+            );
+            loop {
+                if started.elapsed() >= FIXTURE_WAIT_LIMIT {
+                    panic!(
+                        "{case}: P-A fixture capacity wait exceeded {} seconds",
+                        FIXTURE_WAIT_LIMIT.as_secs()
+                    );
+                }
+                if FIXTURE_IN_USE
+                    .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+                    .is_ok()
+                {
+                    // Own the lease before logging, so even a logging panic releases it.
+                    let lease = Self;
+                    eprintln!(
+                        "PA_FIXTURE_ACQUIRED:case={case};wait_millis={}",
+                        started.elapsed().as_millis()
+                    );
+                    return lease;
+                }
+                thread::sleep(Duration::from_millis(20));
+            }
+        }
+    }
+
+    impl Drop for FixtureLease {
+        fn drop(&mut self) {
+            // No mutex poisoning or fallible cleanup can cascade to another test.
+            FIXTURE_IN_USE.store(false, std::sync::atomic::Ordering::Release);
+        }
+    }
+    // End P-A fixture scheduling.
+
+    // Each lib test is a finite child process. The parent never changes CWD,
+    // global writer state, or its own environment. Logs are outside fixture trees.
+    fn child(case: &str, recovery: Option<&Path>) {
+        let temp = Temp::new();
+        let log = temp.root.join("child.log");
+        let out = fs::File::create(&log).unwrap();
+        let mut command = Command::new(std::env::current_exe().unwrap());
+        command
+            .args([
+                format!("backup::restore_prepare::pa_tests::{case}"),
+                "--exact".into(),
+                "--nocapture".into(),
+                "--test-threads=1".into(),
+            ])
+            .env(CHILD, case)
+            .env_remove(RECOVER)
+            .stdout(Stdio::from(out.try_clone().unwrap()))
+            .stderr(Stdio::from(out));
+        if let Some(root) = recovery {
+            command.env(RECOVER, root);
+        }
+        let mut process = command.spawn().unwrap();
+        let start = Instant::now();
+        loop {
+            if let Some(status) = process.try_wait().unwrap() {
+                let output = fs::read_to_string(&log).unwrap();
+                assert!(status.success(), "{case}: {output}");
+                assert!(
+                    output.contains("1 passed"),
+                    "nonzero exact case required: {output}"
+                );
+                break;
+            }
+            if start.elapsed() > Duration::from_secs(90) {
+                let _ = process.kill();
+                let _ = process.wait();
+                panic!(
+                    "{case}: child timeout: {}",
+                    fs::read_to_string(&log).unwrap()
+                );
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+    fn run(case: &str, body: impl FnOnce()) {
+        if std::env::var(CHILD).as_deref() == Ok(case) {
+            body();
+        } else {
+            let _fixture = FixtureLease::acquire(case);
+            child(case, None);
+        }
+    }
+    fn digest(bytes: &[u8]) -> Sha256 {
+        Sha256::parse(&sha256(bytes).unwrap()).unwrap()
+    }
+    fn blob(bytes: &[u8]) -> BlobRef {
+        BlobRef {
+            sha256: digest(bytes),
+            bytes: bytes.len() as u64,
+        }
+    }
+    fn object_path(base: &Path, r: &BlobRef) -> PathBuf {
+        base.join("audio-history/assets")
+            .join(format!("{}.bin", r.sha256.as_str()))
+    }
+    fn put(base: &Path, bytes: &[u8]) -> BlobRef {
+        let r = blob(bytes);
+        let path = object_path(base, &r);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, bytes).unwrap();
+        r
+    }
+    fn id(n: u64) -> TrialId {
+        TrialId::parse(&format!("00000000-0000-4000-8000-{n:012x}")).unwrap()
+    }
+    fn trial(n: u64, original: BlobRef) -> TrialRevision {
+        TrialRevision {
+            schema_version: 1,
+            id: id(n),
+            revision: 1,
+            previous: None,
+            created_at: RecordedAt {
+                utc_millis: 1_700_000_000_000,
+                offset_minutes: 540,
+            },
+            input: FrozenInput {
+                audio: AudioSnapshot {
+                    original,
+                    format: AudioFormat::Wav,
+                    rate: 8000,
+                    channels: 1,
+                    frames: 1,
+                    origin: Origin::Imported,
+                    warnings: vec![],
+                },
+                reference: ReferenceSnapshot {
+                    text: "Synthetic".into(),
+                    sha256: digest(b"Synthetic"),
+                    source: None,
+                },
+                goal: None,
+                capture: CaptureProfile {
+                    device: None,
+                    distance: None,
+                    gain: None,
+                    environment: None,
+                    confirmed_at: None,
+                    version: digest(
+                        br#"{"device":null,"distance":null,"gain":null,"environment":null}"#,
+                    ),
+                },
+            },
+            claim: PracticeClaim::Reference,
+            match_evidence: vec![],
+            analysis: BTreeMap::new(),
+            advice: BTreeMap::new(),
+            reflections: vec![],
+            trashed_at: None,
+        }
+    }
+    fn root(n: u64, head: BlobRef) -> HistoryRoot {
+        HistoryRoot {
+            schema_version: 1,
+            revision: 1,
+            next_save_sequence: 2,
+            trials: BTreeMap::from([(
+                id(n),
+                TrialHead {
+                    document: head,
+                    admitted_sequence: 1,
+                },
+            )]),
+            receipts: BTreeMap::new(),
+        }
+    }
+    fn wire(progress: &Progress) -> Vec<u8> {
+        serde_json::to_vec_pretty(progress).unwrap()
+    }
+    fn assert_gate_held() {
+        assert!(
+            matches!(acquire_progress_write(), Err(ProgressGateError::Reentrant)),
+            "same real progress guard must remain held"
+        );
+    }
+    fn assert_gate_released() {
+        drop(acquire_progress_write().expect("writer guard released, unblocked"));
+    }
+
+    struct Fixture {
+        // Storage is dropped before Temp removes its tree.
+        storage: Storage,
+        temp: Temp,
+        source: PathBuf,
+        current: Progress,
+        candidate: Progress,
+        memory: Progress,
+        base: RootRef,
+        incoming: RootRef,
+        next: RootRef,
+        merged: Vec<u8>,
+        source_refs: Vec<BlobRef>,
+        media: Vec<AssetRef>,
+        present: AssetRef,
+        deck: String,
+        old_deck: Vec<u8>,
+        old_progress: Vec<u8>,
+    }
+    impl Fixture {
+        fn new() -> Self {
+            let temp = Temp::new();
+            let storage = Storage::at(temp.root.join("target")).unwrap();
+            let source = temp.root.join("source");
+            fs::create_dir(&source).unwrap();
+            fs::create_dir(storage.dir.join("backups")).unwrap();
+            fs::write(storage.dir.join("backups/keep.txt"), b"existing backup").unwrap();
+            let old_audio = put(&storage.dir, b"synthetic old original");
+            let old_trial = trial(1, old_audio);
+            old_trial.validate().unwrap();
+            let old_head = put(&storage.dir, &serde_json::to_vec(&old_trial).unwrap());
+            let old_root = root(1, old_head);
+            old_root.validate().unwrap();
+            let base = RootRef::new(put(&storage.dir, &serde_json::to_vec(&old_root).unwrap()));
+            put(&storage.dir, b"unreferenced retained history must survive");
+            let incoming_audio = put(&source, b"synthetic incoming original");
+            let incoming_trial = trial(2, incoming_audio.clone());
+            incoming_trial.validate().unwrap();
+            let incoming_head = put(&source, &serde_json::to_vec(&incoming_trial).unwrap());
+            let incoming_root = root(2, incoming_head.clone());
+            incoming_root.validate().unwrap();
+            let incoming = RootRef::new(put(&source, &serde_json::to_vec(&incoming_root).unwrap()));
+            // Hand-built union expectation: never call P-H/U to produce expected next.
+            let mut merged_root = old_root;
+            merged_root.revision = 2;
+            merged_root.next_save_sequence = 3;
+            merged_root.trials.insert(
+                id(2),
+                TrialHead {
+                    document: incoming_head.clone(),
+                    admitted_sequence: 2,
+                },
+            );
+            merged_root.validate().unwrap();
+            let merged = serde_json::to_vec(&merged_root).unwrap();
+            let next = RootRef::new(blob(&merged));
+            let mut source_refs = vec![incoming_audio, incoming_head, incoming.as_blob().clone()];
+            source_refs.sort_by(|a, b| a.sha256.cmp(&b.sha256));
+            let mut entries = model::parse_deck(model::BUILTIN_DECK).unwrap();
+            entries.truncate(2);
+            let old_deck = model::deck_text(&entries).into_bytes();
+            entries[0].meaning = "復元する 日本語の意味".into();
+            let deck = model::deck_text(&entries);
+            fs::write(source.join("custom.tsv"), &deck).unwrap();
+            fs::write(storage.dir.join("custom.tsv"), &old_deck).unwrap();
+            let mut old = Progress::default();
+            old.audio_history = Some(base.clone());
+            old.japanese_drafts
+                .insert("old".into(), "旧保存済み".into());
+            let old_progress = wire(&old);
+            fs::write(storage.dir.join("progress.json"), &old_progress).unwrap();
+            let mut current = old.clone();
+            current.audio_history = None; // deliberately stale UI root
+            current
+                .japanese_drafts
+                .insert("unsaved".into(), "未保存\r\n\t\\\"日本語".into());
+            current.ai_calls.insert("2026-12-15".into(), 8);
+            let mut source_progress = Progress::default();
+            source_progress.audio_history = Some(incoming.clone());
+            source_progress
+                .japanese_drafts
+                .insert("incoming".into(), "取込済み原稿".into());
+            source_progress.ai_calls.insert("2026-12-15".into(), 2);
+            source_progress.ai_calls.insert("2026-12-14".into(), 4);
+            let progress_bytes = wire(&source_progress);
+            fs::write(source.join("progress.json"), &progress_bytes).unwrap();
+            let media_store = AssetStore::new(source.clone());
+            let present = media_store
+                .put(AssetKind::FileBlob, b"existing exact media")
+                .unwrap();
+            AssetStore::new(storage.dir.clone())
+                .put(AssetKind::FileBlob, b"existing exact media")
+                .unwrap();
+            let media = vec![
+                media_store
+                    .put(AssetKind::FileBlob, b"new media one")
+                    .unwrap(),
+                media_store
+                    .put(AssetKind::FileBlob, b"new media two")
+                    .unwrap(),
+            ];
+            let assets = vec![present.clone(), media[0].clone(), media[1].clone()];
+            let manifest = json!({"version":2,"deck_sha256":sha256(deck.as_bytes()).unwrap(),
+                "progress_sha256":sha256(&progress_bytes).unwrap(),"assets":assets,
+                "history":{"root":incoming,"objects":source_refs},
+                "omissions":{"runtime":{"status":"not_observed"},"recovery":{"status":"not_observed"}}});
+            fs::write(source.join(MARKER), serde_json::to_vec(&manifest).unwrap()).unwrap();
+            backup::verify_v2(source.clone()).expect("FIXTURE: independent V3 validation");
+            let mut candidate = source_progress;
+            candidate.audio_history = Some(next.clone());
+            candidate.ai_calls.insert("2026-12-15".into(), 8);
+            let mut memory = current.clone();
+            memory.audio_history = Some(base.clone());
+            Self {
+                storage,
+                temp,
+                source,
+                current,
+                candidate,
+                memory,
+                base,
+                incoming,
+                next,
+                merged,
+                source_refs,
+                media,
+                present,
+                deck,
+                old_deck,
+                old_progress,
+            }
+        }
+        fn preview(&self) -> Prepared {
+            let before = tree(&self.temp.root);
+            let p = backup::prepare(self.source.clone())
+                .unwrap()
+                .preview(&self.storage, &self.current)
+                .expect("FIXTURE: valid completed P-V preview");
+            assert_eq!(tree(&self.temp.root), before);
+            assert_gate_released();
+            p
+        }
+        fn old_metadata(&self) {
+            assert_eq!(
+                fs::read(self.storage.dir.join("custom.tsv")).unwrap(),
+                self.old_deck
+            );
+            assert_eq!(
+                fs::read(self.storage.dir.join("progress.json")).unwrap(),
+                self.old_progress
+            );
+        }
+        fn memory_paths(&self) -> Vec<PathBuf> {
+            fs::read_dir(self.storage.dir.join("backups"))
+                .unwrap()
+                .map(|e| e.unwrap().path())
+                .filter(|p| {
+                    p.file_name()
+                        .unwrap()
+                        .to_string_lossy()
+                        .starts_with("progress-memory-before-restore-")
+                })
+                .collect()
+        }
+        fn memory_exact(&self) {
+            let paths = self.memory_paths();
+            assert!(!paths.is_empty(), "memory must be published before R");
+            for p in paths {
+                assert_eq!(fs::read(p).unwrap(), wire(&self.memory));
+            }
+        }
+        fn staged_exact(&self) {
+            for r in &self.source_refs {
+                assert_eq!(
+                    fs::read(object_path(&self.storage.dir, r)).unwrap(),
+                    fs::read(object_path(&self.source, r)).unwrap()
+                );
+            }
+            assert_eq!(
+                fs::read(object_path(&self.storage.dir, self.next.as_blob())).unwrap(),
+                self.merged
+            );
+            for r in self.media.iter().chain(std::iter::once(&self.present)) {
+                assert_eq!(
+                    fs::read(self.storage.dir.join("assets").join(r.filename())).unwrap(),
+                    fs::read(self.source.join("assets").join(r.filename())).unwrap()
+                );
+            }
+        }
+        fn success(&self, result: Result<(Vec<Entry>, Progress), String>, c: &CommitObservation) {
+            let (deck, progress) = result.expect("P-A real apply must succeed");
+            assert_eq!(model::deck_text(&deck), self.deck);
+            assert_eq!(wire(&progress), wire(&self.candidate));
+            assert_eq!(*c.returned.borrow(), Some(Ok(wire(&progress))));
+            assert_eq!(c.calls.get(), 1);
+            assert_eq!(
+                fs::read(self.storage.dir.join("custom.tsv")).unwrap(),
+                self.deck.as_bytes()
+            );
+            assert_eq!(
+                fs::read(self.storage.dir.join("progress.json")).unwrap(),
+                wire(&progress)
+            );
+            assert!(!self.storage.dir.join(PENDING).exists());
+            self.memory_exact();
+            self.staged_exact();
+            assert_gate_released();
+        }
+    }
+    #[derive(Default)]
+    struct CommitObservation {
+        calls: Cell<usize>,
+        returned: RefCell<Option<Result<Vec<u8>, String>>>,
+    }
+    // C is a forwarding observation of the real R call, never a substitute commit.
+    fn apply<O, Q>(
+        f: &Fixture,
+        prepared: Prepared,
+        observer: &mut O,
+        capacity: &mut Q,
+        c: &CommitObservation,
+    ) -> Result<(Vec<Entry>, Progress), String>
+    where
+        O: for<'a> FnMut(RestoreEvent<'a>) -> Result<(), String>,
+        Q: FnMut(CapacityPhase, u64) -> Result<u64, String>,
+    {
+        apply_with_hooks(
+            prepared,
+            &f.storage,
+            &f.current,
+            observer,
+            capacity,
+            |base, deck, candidate, incoming| {
+                c.calls.set(c.calls.get() + 1);
+                assert_eq!(c.calls.get(), 1);
+                assert_gate_held();
+                assert_eq!(base.history_root(), Some(&f.base));
+                assert_eq!(base.deck_text().unwrap().as_bytes(), f.old_deck);
+                assert_eq!(deck, f.deck);
+                assert_eq!(wire(candidate), wire(&f.candidate));
+                assert_eq!(incoming, Some(&f.incoming));
+                f.memory_exact();
+                f.staged_exact();
+                f.old_metadata();
+                let real = save_history_restore_under_guard(base, deck, candidate, incoming);
+                *c.returned.borrow_mut() = Some(real.as_ref().map(wire).map_err(Clone::clone));
+                real
+            },
+        )
+    }
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Point {
+        BeforeStage,
+        AfterHistory,
+        AfterMedia,
+        BeforeMemory,
+        AfterMemory,
+        BeforeCommit,
+    }
+    const POINTS: [Point; 6] = [
+        Point::BeforeStage,
+        Point::AfterHistory,
+        Point::AfterMedia,
+        Point::BeforeMemory,
+        Point::AfterMemory,
+        Point::BeforeCommit,
+    ];
+    fn point(event: &RestoreEvent<'_>) -> Point {
+        match event {
+            RestoreEvent::BeforeStage => Point::BeforeStage,
+            RestoreEvent::AfterHistory(_) => Point::AfterHistory,
+            RestoreEvent::AfterMedia(_) => Point::AfterMedia,
+            RestoreEvent::BeforeMemory => Point::BeforeMemory,
+            RestoreEvent::AfterMemory => Point::AfterMemory,
+            RestoreEvent::BeforeCommit => Point::BeforeCommit,
+            _ => panic!("prepare/preview event must not be replayed by apply"),
+        }
+    }
+    fn no_more_writes(
+        f: &Fixture,
+        injected: Ledger,
+        result: Result<(Vec<Entry>, Progress), String>,
+        c: &CommitObservation,
+    ) -> String {
+        let error = result
+            .err()
+            .expect("failure must not become successful restore");
+        assert_eq!(c.calls.get(), 0);
+        assert!(c.returned.borrow().is_none());
+        assert_eq!(
+            tree(&f.temp.root),
+            injected,
+            "both trees, all staged files and memory survive without cleanup"
+        );
+        assert!(!f.storage.dir.join(PENDING).exists());
+        assert_gate_released();
+        error
+    }
+    fn preserve_existing(before: &Ledger, after: &Ledger) {
+        for (path, bytes) in before {
+            if path == Path::new("target/custom.tsv") || path == Path::new("target/progress.json") {
+                continue;
+            }
+            assert_eq!(
+                after.get(path),
+                Some(bytes),
+                "existing path preserved: {}",
+                path.display()
+            );
+        }
+    }
+
+    #[test]
+    fn pa01_real_guard_order_merged_last_real_r_once_and_returned_progress() {
+        run(
+            "pa01_real_guard_order_merged_last_real_r_once_and_returned_progress",
+            || {
+                let f = Fixture::new();
+                let p = f.preview();
+                let before = tree(&f.temp.root);
+                let memory_input = wire(&f.current);
+                let mut events = Vec::new();
+                let mut histories = Vec::new();
+                let mut media = Vec::new();
+                let c = CommitObservation::default();
+                let result = apply(
+                    &f,
+                    p,
+                    &mut |event| {
+                        assert_gate_held();
+                        let at = point(&event);
+                        events.push(at);
+                        f.old_metadata();
+                        assert!(!f.storage.dir.join(PENDING).exists());
+                        match event {
+                            RestoreEvent::AfterHistory(r) => {
+                                assert!(media.is_empty(), "all history precedes first media");
+                                let expected = if r == f.next.as_blob() {
+                                    f.merged.clone()
+                                } else {
+                                    fs::read(object_path(&f.source, r)).unwrap()
+                                };
+                                assert_eq!(
+                                    fs::read(object_path(&f.storage.dir, r)).unwrap(),
+                                    expected
+                                );
+                                histories.push(r.clone());
+                                assert!(f.memory_paths().is_empty());
+                            }
+                            RestoreEvent::AfterMedia(r) => {
+                                assert_eq!(histories.last(), Some(f.next.as_blob()));
+                                media.push(r.clone());
+                                assert!(f.memory_paths().is_empty());
+                            }
+                            RestoreEvent::BeforeMemory => {
+                                f.staged_exact();
+                                assert!(f.memory_paths().is_empty());
+                            }
+                            RestoreEvent::AfterMemory | RestoreEvent::BeforeCommit => {
+                                f.memory_exact()
+                            }
+                            _ => assert!(f.memory_paths().is_empty()),
+                        }
+                        Ok(())
+                    },
+                    &mut |phase, actual| {
+                        assert!(matches!(phase, CapacityPhase::BeforeStage));
+                        assert_gate_held();
+                        assert!(actual > 0);
+                        Ok(actual)
+                    },
+                    &c,
+                );
+                f.success(result, &c);
+                let mut expected_history = f.source_refs.clone();
+                expected_history.push(f.next.as_blob().clone());
+                assert_eq!(
+                    histories, expected_history,
+                    "source refs first, incoming root included, merged root last"
+                );
+                assert_eq!(media, f.media, "present media reused without publish event");
+                let mut expected = vec![Point::BeforeStage];
+                expected.extend(vec![Point::AfterHistory; histories.len()]);
+                expected.extend(vec![Point::AfterMedia; f.media.len()]);
+                expected.extend([Point::BeforeMemory, Point::AfterMemory, Point::BeforeCommit]);
+                assert_eq!(events, expected);
+                assert_eq!(wire(&f.current), memory_input);
+                assert_eq!(f.memory_paths().len(), 1);
+                preserve_existing(&before, &tree(&f.temp.root));
+            },
+        );
+    }
+
+    fn observer_error_retry_group(case: &str, wanted: Point) {
+        run(case, || {
+            let occurrences = match wanted {
+                Point::AfterHistory => 4,
+                Point::AfterMedia => 2,
+                _ => 1,
+            };
+            for occurrence in 1..=occurrences {
+                eprintln!("PA_ROW_BEGIN:case={case};point={wanted:?};occurrence={occurrence};callback_error=true");
+                let f = Fixture::new();
+                let p = f.preview();
+                let before = tree(&f.temp.root);
+                let mut injected = None;
+                let mut hits = 0;
+                let c = CommitObservation::default();
+                let result = apply(
+                    &f,
+                    p,
+                    &mut |event| {
+                        assert_gate_held();
+                        if point(&event) == wanted {
+                            hits += 1;
+                            if hits == occurrence {
+                                injected = Some(tree(&f.temp.root));
+                                return Err(FAULT.into());
+                            }
+                        }
+                        Ok(())
+                    },
+                    &mut |_, n| Ok(n),
+                    &c,
+                );
+                assert_eq!(hits, occurrence, "{wanted:?} #{occurrence} must be reached");
+                let snapshot = injected.unwrap();
+                if wanted == Point::BeforeStage {
+                    assert_eq!(snapshot, before);
+                }
+                assert_eq!(no_more_writes(&f, snapshot.clone(), result, &c), FAULT);
+                f.old_metadata();
+                let retry = f.preview();
+                let retained: u64 = tree(&f.storage.dir.join("audio-history/assets"))
+                    .values()
+                    .map(|bytes| bytes.len() as u64)
+                    .sum();
+                assert_eq!(
+                    retry
+                        .restore_summary()
+                        .unwrap()
+                        .history_quota()
+                        .before
+                        .retained_bytes,
+                    retained,
+                    "next preview inventories retained objects from the failed apply"
+                );
+                let c = CommitObservation::default();
+                let result = apply(&f, retry, &mut |_| Ok(()), &mut |_, n| Ok(n), &c);
+                f.success(result, &c);
+                preserve_existing(&snapshot, &tree(&f.temp.root));
+                eprintln!("PA_ROW_END:case={case};point={wanted:?};occurrence={occurrence};callback_error=true");
+            }
+        });
+    }
+    #[test]
+    fn pa02_before_stage_observer_error_retains_ledger_and_retry_succeeds() {
+        observer_error_retry_group(
+            "pa02_before_stage_observer_error_retains_ledger_and_retry_succeeds",
+            Point::BeforeStage,
+        );
+    }
+    #[test]
+    fn pa02_after_history_observer_error_retains_ledger_and_retry_succeeds() {
+        observer_error_retry_group(
+            "pa02_after_history_observer_error_retains_ledger_and_retry_succeeds",
+            Point::AfterHistory,
+        );
+    }
+    #[test]
+    fn pa02_after_media_observer_error_retains_ledger_and_retry_succeeds() {
+        observer_error_retry_group(
+            "pa02_after_media_observer_error_retains_ledger_and_retry_succeeds",
+            Point::AfterMedia,
+        );
+    }
+    #[test]
+    fn pa02_before_memory_observer_error_retains_ledger_and_retry_succeeds() {
+        observer_error_retry_group(
+            "pa02_before_memory_observer_error_retains_ledger_and_retry_succeeds",
+            Point::BeforeMemory,
+        );
+    }
+    #[test]
+    fn pa02_after_memory_observer_error_retains_ledger_and_retry_succeeds() {
+        observer_error_retry_group(
+            "pa02_after_memory_observer_error_retains_ledger_and_retry_succeeds",
+            Point::AfterMemory,
+        );
+    }
+    #[test]
+    fn pa02_before_commit_observer_error_retains_ledger_and_retry_succeeds() {
+        observer_error_retry_group(
+            "pa02_before_commit_observer_error_retains_ledger_and_retry_succeeds",
+            Point::BeforeCommit,
+        );
+    }
+
+    fn replace_backups(f: &Fixture) {
+        let live = f.storage.dir.join("backups");
+        let parked = f.storage.dir.join("parked-backups");
+        let bytes = tree(&live);
+        fs::rename(&live, &parked).expect("FIXTURE: actual backups directory rename must succeed");
+        fs::create_dir(&live).unwrap();
+        for (name, contents) in bytes {
+            fs::write(live.join(name), contents).unwrap();
+        }
+        assert_eq!(
+            tree(&live),
+            tree(&parked),
+            "same contents, distinct directory objects"
+        );
+    }
+    fn memory_identity_case(wanted: Point, replace: bool, error: bool) {
+        let f = Fixture::new();
+        let p = f.preview();
+        let mut injected = None;
+        let mut hits = 0;
+        let c = CommitObservation::default();
+        let result = apply(
+            &f,
+            p,
+            &mut |event| {
+                if point(&event) == wanted {
+                    hits += 1;
+                    f.memory_exact();
+                    if replace {
+                        replace_backups(&f);
+                    }
+                    injected = Some(tree(&f.temp.root));
+                    if error {
+                        return Err(FAULT.into());
+                    }
+                }
+                Ok(())
+            },
+            &mut |_, n| Ok(n),
+            &c,
+        );
+        assert_eq!(hits, 1);
+        if !replace && !error {
+            f.success(result, &c);
+        } else {
+            let message = no_more_writes(&f, injected.unwrap(), result, &c);
+            f.old_metadata();
+            if replace {
+                assert!(
+                    message.contains("復元先"),
+                    "identity precedes observer: {message}"
+                );
+            } else {
+                assert_eq!(message, FAULT);
+            }
+        }
+    }
+    #[test]
+    fn pa03_after_memory_identity_ok_err_and_unchanged_ok_err() {
+        run(
+            "pa03_after_memory_identity_ok_err_and_unchanged_ok_err",
+            || {
+                for replace in [false, true] {
+                    for error in [false, true] {
+                        memory_identity_case(Point::AfterMemory, replace, error);
+                    }
+                }
+            },
+        );
+    }
+    #[test]
+    fn pa04_before_commit_identity_ok_err_and_unchanged_ok_err() {
+        run(
+            "pa04_before_commit_identity_ok_err_and_unchanged_ok_err",
+            || {
+                for replace in [false, true] {
+                    for error in [false, true] {
+                        memory_identity_case(Point::BeforeCommit, replace, error);
+                    }
+                }
+            },
+        );
+    }
+
+    #[test]
+    fn pa05_all_observers_target_identity_precedes_source_and_observer_errors() {
+        run(
+            "pa05_all_observers_target_identity_precedes_source_and_observer_errors",
+            || {
+                for wanted in POINTS {
+                    for error in [false, true] {
+                        let f = Fixture::new();
+                        let p = f.preview();
+                        let mut injected = None;
+                        let mut hits = 0;
+                        let c = CommitObservation::default();
+                        let result = apply(
+                            &f,
+                            p,
+                            &mut |event| {
+                                if point(&event) == wanted {
+                                    hits += 1;
+                                    replace_backups(&f);
+                                    fs::write(
+                                        f.source.join(MARKER),
+                                        b"invalid source as a lower-priority failure",
+                                    )
+                                    .unwrap();
+                                    injected = Some(tree(&f.temp.root));
+                                    if error {
+                                        return Err(FAULT.into());
+                                    }
+                                }
+                                Ok(())
+                            },
+                            &mut |_, n| Ok(n),
+                            &c,
+                        );
+                        assert_eq!(hits, 1);
+                        let message = no_more_writes(&f, injected.unwrap(), result, &c);
+                        assert!(
+                            message.contains("復元先"),
+                            "{wanted:?}: target identity must win: {message}"
+                        );
+                        f.old_metadata();
+                    }
+                }
+            },
+        );
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum Mutation {
+        SourceMarker,
+        SourceDeck,
+        SourceProgress,
+        OldDeck,
+        OldProgress,
+        SourceClosure,
+        SourceMedia,
+        CurrentHistory,
+        StagedHistory,
+        StagedMedia,
+        ExistingMedia,
+        Memory,
+    }
+    fn corrupt(path: PathBuf) {
+        let mut bytes = fs::read(&path).expect("FIXTURE: victim must exist and be readable");
+        assert!(!bytes.is_empty());
+        bytes[0] ^= 1;
+        fs::write(path, bytes).unwrap();
+    }
+    fn mutate(f: &Fixture, what: Mutation, event: &RestoreEvent<'_>) {
+        match what {
+            Mutation::SourceMarker => corrupt(f.source.join(MARKER)),
+            Mutation::SourceDeck => corrupt(f.source.join("custom.tsv")),
+            Mutation::SourceProgress => corrupt(f.source.join("progress.json")),
+            Mutation::OldDeck => corrupt(f.storage.dir.join("custom.tsv")),
+            Mutation::OldProgress => corrupt(f.storage.dir.join("progress.json")),
+            Mutation::SourceClosure => {
+                let r = match event {
+                    RestoreEvent::AfterHistory(r) => *r,
+                    _ => &f.source_refs[0],
+                };
+                corrupt(object_path(&f.source, r));
+            }
+            Mutation::SourceMedia => {
+                let r = match event {
+                    RestoreEvent::AfterMedia(r) => *r,
+                    _ => &f.media[0],
+                };
+                corrupt(f.source.join("assets").join(r.filename()));
+            }
+            Mutation::CurrentHistory => corrupt(object_path(&f.storage.dir, f.base.as_blob())),
+            Mutation::StagedHistory => {
+                let r = match event {
+                    RestoreEvent::AfterHistory(r) => *r,
+                    _ => &f.source_refs[0],
+                };
+                corrupt(object_path(&f.storage.dir, r));
+            }
+            Mutation::StagedMedia => {
+                let r = match event {
+                    RestoreEvent::AfterMedia(r) => *r,
+                    _ => &f.media[0],
+                };
+                corrupt(f.storage.dir.join("assets").join(r.filename()));
+            }
+            Mutation::ExistingMedia => {
+                corrupt(f.storage.dir.join("assets").join(f.present.filename()))
+            }
+            Mutation::Memory => {
+                let paths = f.memory_paths();
+                assert_eq!(paths.len(), 1);
+                corrupt(paths[0].clone());
+            }
+        }
+    }
+    fn mutation_case(wanted: Point, what: Mutation, error: bool) {
+        let f = Fixture::new();
+        let p = f.preview();
+        let mut injected = None;
+        let mut hits = 0;
+        let c = CommitObservation::default();
+        let result = apply(
+            &f,
+            p,
+            &mut |event| {
+                if point(&event) == wanted {
+                    hits += 1;
+                    mutate(&f, what, &event);
+                    injected = Some(tree(&f.temp.root));
+                    if error {
+                        return Err(FAULT.into());
+                    }
+                }
+                Ok(())
+            },
+            &mut |_, n| Ok(n),
+            &c,
+        );
+        assert_eq!(hits, 1, "{wanted:?}/{what:?}");
+        let message = no_more_writes(&f, injected.unwrap(), result, &c);
+        assert_ne!(
+            message, FAULT,
+            "{wanted:?}/{what:?}: seal post-check must precede retained callback Err"
+        );
+    }
+    fn mutation_group(case: &str, wanted: Point, mutations: &[Mutation]) {
+        run(case, || {
+            for &what in mutations {
+                for error in [false, true] {
+                    eprintln!("PA_ROW_BEGIN:case={case};point={wanted:?};mutation={what:?};callback_error={error}");
+                    mutation_case(wanted, what, error);
+                    eprintln!("PA_ROW_END:case={case};point={wanted:?};mutation={what:?};callback_error={error}");
+                }
+            }
+        });
+    }
+    #[test]
+    fn pa06_before_stage_source_metadata_postchecks_ok_and_err() {
+        mutation_group(
+            "pa06_before_stage_source_metadata_postchecks_ok_and_err",
+            Point::BeforeStage,
+            &[
+                Mutation::SourceMarker,
+                Mutation::SourceDeck,
+                Mutation::SourceProgress,
+            ],
+        );
+    }
+    #[test]
+    fn pa06_before_stage_old_metadata_postchecks_ok_and_err() {
+        mutation_group(
+            "pa06_before_stage_old_metadata_postchecks_ok_and_err",
+            Point::BeforeStage,
+            &[Mutation::OldDeck, Mutation::OldProgress],
+        );
+    }
+    #[test]
+    fn pa06_after_history_source_metadata_postchecks_ok_and_err() {
+        mutation_group(
+            "pa06_after_history_source_metadata_postchecks_ok_and_err",
+            Point::AfterHistory,
+            &[
+                Mutation::SourceMarker,
+                Mutation::SourceDeck,
+                Mutation::SourceProgress,
+            ],
+        );
+    }
+    #[test]
+    fn pa06_after_history_old_metadata_postchecks_ok_and_err() {
+        mutation_group(
+            "pa06_after_history_old_metadata_postchecks_ok_and_err",
+            Point::AfterHistory,
+            &[Mutation::OldDeck, Mutation::OldProgress],
+        );
+    }
+    #[test]
+    fn pa06_after_media_source_metadata_postchecks_ok_and_err() {
+        mutation_group(
+            "pa06_after_media_source_metadata_postchecks_ok_and_err",
+            Point::AfterMedia,
+            &[
+                Mutation::SourceMarker,
+                Mutation::SourceDeck,
+                Mutation::SourceProgress,
+            ],
+        );
+    }
+    #[test]
+    fn pa06_after_media_old_metadata_postchecks_ok_and_err() {
+        mutation_group(
+            "pa06_after_media_old_metadata_postchecks_ok_and_err",
+            Point::AfterMedia,
+            &[Mutation::OldDeck, Mutation::OldProgress],
+        );
+    }
+    #[test]
+    fn pa06_before_memory_source_metadata_postchecks_ok_and_err() {
+        mutation_group(
+            "pa06_before_memory_source_metadata_postchecks_ok_and_err",
+            Point::BeforeMemory,
+            &[
+                Mutation::SourceMarker,
+                Mutation::SourceDeck,
+                Mutation::SourceProgress,
+            ],
+        );
+    }
+    #[test]
+    fn pa06_before_memory_old_metadata_postchecks_ok_and_err() {
+        mutation_group(
+            "pa06_before_memory_old_metadata_postchecks_ok_and_err",
+            Point::BeforeMemory,
+            &[Mutation::OldDeck, Mutation::OldProgress],
+        );
+    }
+    #[test]
+    fn pa06_after_memory_source_metadata_postchecks_ok_and_err() {
+        mutation_group(
+            "pa06_after_memory_source_metadata_postchecks_ok_and_err",
+            Point::AfterMemory,
+            &[
+                Mutation::SourceMarker,
+                Mutation::SourceDeck,
+                Mutation::SourceProgress,
+            ],
+        );
+    }
+    #[test]
+    fn pa06_after_memory_old_metadata_postchecks_ok_and_err() {
+        mutation_group(
+            "pa06_after_memory_old_metadata_postchecks_ok_and_err",
+            Point::AfterMemory,
+            &[Mutation::OldDeck, Mutation::OldProgress],
+        );
+    }
+    #[test]
+    fn pa06_before_commit_source_metadata_postchecks_ok_and_err() {
+        mutation_group(
+            "pa06_before_commit_source_metadata_postchecks_ok_and_err",
+            Point::BeforeCommit,
+            &[
+                Mutation::SourceMarker,
+                Mutation::SourceDeck,
+                Mutation::SourceProgress,
+            ],
+        );
+    }
+    #[test]
+    fn pa06_before_commit_old_metadata_postchecks_ok_and_err() {
+        mutation_group(
+            "pa06_before_commit_old_metadata_postchecks_ok_and_err",
+            Point::BeforeCommit,
+            &[Mutation::OldDeck, Mutation::OldProgress],
+        );
+    }
+    #[test]
+    fn pa07_before_stage_source_and_existing_postchecks_ok_and_err() {
+        mutation_group(
+            "pa07_before_stage_source_and_existing_postchecks_ok_and_err",
+            Point::BeforeStage,
+            &[
+                Mutation::SourceClosure,
+                Mutation::SourceMedia,
+                Mutation::CurrentHistory,
+                Mutation::ExistingMedia,
+            ],
+        );
+    }
+    #[test]
+    fn pa07_after_history_source_and_staged_postchecks_ok_and_err() {
+        mutation_group(
+            "pa07_after_history_source_and_staged_postchecks_ok_and_err",
+            Point::AfterHistory,
+            &[Mutation::SourceClosure, Mutation::StagedHistory],
+        );
+    }
+    #[test]
+    fn pa07_after_media_source_and_staged_postchecks_ok_and_err() {
+        mutation_group(
+            "pa07_after_media_source_and_staged_postchecks_ok_and_err",
+            Point::AfterMedia,
+            &[Mutation::SourceMedia, Mutation::StagedMedia],
+        );
+    }
+    #[test]
+    fn pa07_before_memory_source_and_current_history_postchecks_ok_and_err() {
+        mutation_group(
+            "pa07_before_memory_source_and_current_history_postchecks_ok_and_err",
+            Point::BeforeMemory,
+            &[
+                Mutation::SourceClosure,
+                Mutation::SourceMedia,
+                Mutation::CurrentHistory,
+            ],
+        );
+    }
+    #[test]
+    fn pa07_before_memory_staged_and_existing_postchecks_ok_and_err() {
+        mutation_group(
+            "pa07_before_memory_staged_and_existing_postchecks_ok_and_err",
+            Point::BeforeMemory,
+            &[
+                Mutation::StagedHistory,
+                Mutation::StagedMedia,
+                Mutation::ExistingMedia,
+            ],
+        );
+    }
+    #[test]
+    fn pa07_after_memory_source_and_current_history_postchecks_ok_and_err() {
+        mutation_group(
+            "pa07_after_memory_source_and_current_history_postchecks_ok_and_err",
+            Point::AfterMemory,
+            &[
+                Mutation::SourceClosure,
+                Mutation::SourceMedia,
+                Mutation::CurrentHistory,
+            ],
+        );
+    }
+    #[test]
+    fn pa07_after_memory_staged_and_existing_postchecks_ok_and_err() {
+        mutation_group(
+            "pa07_after_memory_staged_and_existing_postchecks_ok_and_err",
+            Point::AfterMemory,
+            &[
+                Mutation::StagedHistory,
+                Mutation::StagedMedia,
+                Mutation::ExistingMedia,
+            ],
+        );
+    }
+    #[test]
+    fn pa07_after_memory_memory_postchecks_ok_and_err() {
+        mutation_group(
+            "pa07_after_memory_memory_postchecks_ok_and_err",
+            Point::AfterMemory,
+            &[Mutation::Memory],
+        );
+    }
+    #[test]
+    fn pa07_before_commit_source_and_current_history_postchecks_ok_and_err() {
+        mutation_group(
+            "pa07_before_commit_source_and_current_history_postchecks_ok_and_err",
+            Point::BeforeCommit,
+            &[
+                Mutation::SourceClosure,
+                Mutation::SourceMedia,
+                Mutation::CurrentHistory,
+            ],
+        );
+    }
+    #[test]
+    fn pa07_before_commit_staged_and_existing_postchecks_ok_and_err() {
+        mutation_group(
+            "pa07_before_commit_staged_and_existing_postchecks_ok_and_err",
+            Point::BeforeCommit,
+            &[
+                Mutation::StagedHistory,
+                Mutation::StagedMedia,
+                Mutation::ExistingMedia,
+            ],
+        );
+    }
+    #[test]
+    fn pa07_before_commit_memory_postchecks_ok_and_err() {
+        mutation_group(
+            "pa07_before_commit_memory_postchecks_ok_and_err",
+            Point::BeforeCommit,
+            &[Mutation::Memory],
+        );
+    }
+
+    #[test]
+    fn pa08_capacity_real_query_exact_one_short_error_and_revoked_target() {
+        run(
+            "pa08_capacity_real_query_exact_one_short_error_and_revoked_target",
+            || {
+                for mode in 0..5 {
+                    let f = Fixture::new();
+                    let p = f.preview();
+                    let required = p.restore_summary().unwrap().disk_upper_bytes();
+                    assert!(required > 0);
+                    let before = tree(&f.temp.root);
+                    let mut injected = None;
+                    let q = Cell::new(0);
+                    let before_stage = Cell::new(0);
+                    let c = CommitObservation::default();
+                    let result = apply(
+                        &f,
+                        p,
+                        &mut |event| {
+                            if matches!(event, RestoreEvent::BeforeStage) {
+                                before_stage.set(before_stage.get() + 1);
+                            } else {
+                                assert_eq!(
+                                    mode, 0,
+                                    "insufficient/Err/revoked capacity must stage nothing"
+                                );
+                            }
+                            Ok(())
+                        },
+                        &mut |phase, actual| {
+                            assert!(matches!(phase, CapacityPhase::BeforeStage));
+                            assert_gate_held();
+                            assert!(
+                                actual >= required,
+                                "FIXTURE: actual free space must suffice before mapped boundary"
+                            );
+                            assert_eq!(
+                                before_stage.get(),
+                                1,
+                                "capacity query follows BeforeStage post-check"
+                            );
+                            q.set(q.get() + 1);
+                            assert_eq!(tree(&f.temp.root), before);
+                            if mode >= 3 {
+                                replace_backups(&f);
+                                injected = Some(tree(&f.temp.root));
+                            }
+                            match mode {
+                                0 | 3 => Ok(required),
+                                1 => Ok(required - 1),
+                                _ => Err(FAULT.into()),
+                            }
+                        },
+                        &c,
+                    );
+                    assert_eq!(q.get(), 1);
+                    if mode == 0 {
+                        f.success(result, &c);
+                    } else {
+                        let message = no_more_writes(&f, injected.unwrap_or(before), result, &c);
+                        f.old_metadata();
+                        if mode >= 3 {
+                            assert!(
+                                message.contains("復元先"),
+                                "Q result must not hide invalidation: {message}"
+                            );
+                        } else if mode == 2 {
+                            assert_eq!(message, FAULT);
+                        } else {
+                            assert_ne!(message, FAULT);
+                        }
+                    }
+                }
+            },
+        );
+    }
+
+    #[test]
+    fn pa09_stale_current_public_and_old_metadata_refuse_before_any_observer_or_q() {
+        run(
+            "pa09_stale_current_public_and_old_metadata_refuse_before_any_observer_or_q",
+            || {
+                for mode in 0..5 {
+                    let mut f = Fixture::new();
+                    let mut p = f.preview();
+                    match mode {
+                        0 => {
+                            f.current
+                                .japanese_drafts
+                                .insert("changed".into(), "変更".into());
+                        }
+                        1 => {
+                            p.path = f.source.join(".");
+                        }
+                        2 => {
+                            // prepare's TSV canonicalizes tabs/newlines to spaces;
+                            // the original fixture below has an actual space.
+                            let original = p.deck[0].meaning.clone();
+                            assert!(
+                                original.contains(' '),
+                                "FIXTURE: TSV-equivalent edit needs a space"
+                            );
+                            p.deck[0].meaning = original.replacen(' ', "\t", 1);
+                            assert_eq!(model::deck_text(&p.deck), f.deck);
+                        }
+                        3 => {
+                            p.progress
+                                .japanese_drafts
+                                .insert("changed".into(), "変更".into());
+                        }
+                        _ => {
+                            fs::write(
+                                f.storage.dir.join("progress.json"),
+                                [f.old_progress.clone(), b" ".to_vec()].concat(),
+                            )
+                            .unwrap();
+                        }
+                    }
+                    let before = tree(&f.temp.root);
+                    let c = CommitObservation::default();
+                    let result = apply(
+                        &f,
+                        p,
+                        &mut |_| panic!("stale preflight must precede observer"),
+                        &mut |_, _| panic!("stale preflight must precede Q"),
+                        &c,
+                    );
+                    no_more_writes(&f, before, result, &c);
+                }
+            },
+        );
+    }
+
+    #[test]
+    fn pa10_preview_cancel_is_read_only_and_writer_reentrant_failure_retries() {
+        run(
+            "pa10_preview_cancel_is_read_only_and_writer_reentrant_failure_retries",
+            || {
+                let f = Fixture::new();
+                let before = tree(&f.temp.root);
+                drop(f.preview());
+                assert_eq!(tree(&f.temp.root), before);
+                assert_gate_released();
+                let p = f.preview();
+                let guard = acquire_progress_write().unwrap();
+                let c = CommitObservation::default();
+                let result = apply(
+                    &f,
+                    p,
+                    &mut |_| panic!("busy writer: observer forbidden"),
+                    &mut |_, _| panic!("busy writer: Q forbidden"),
+                    &c,
+                );
+                assert!(result.is_err());
+                assert_eq!(c.calls.get(), 0);
+                assert_eq!(tree(&f.temp.root), before);
+                drop(guard);
+                assert_gate_released();
+                let p = f.preview();
+                let c = CommitObservation::default();
+                let result = apply(&f, p, &mut |_| Ok(()), &mut |_, n| Ok(n), &c);
+                f.success(result, &c);
+            },
+        );
+    }
+
+    #[test]
+    fn pa11_real_r_metadata_collision_pending_exact_and_separate_process_recovery() {
+        const CASE: &str =
+            "pa11_real_r_metadata_collision_pending_exact_and_separate_process_recovery";
+        run(CASE, || {
+            if let Some(root) = std::env::var_os(RECOVER) {
+                let root = PathBuf::from(root);
+                let pending = fs::read(root.join(PENDING)).unwrap();
+                let value: Value = serde_json::from_slice(&pending).unwrap();
+                assert_eq!(value["kind"], "history_restore");
+                let storage =
+                    Storage::at(root.clone()).expect("fresh process reacquires real app lock");
+                let saved = storage
+                    .load()
+                    .expect("existing production startup recovery completes");
+                assert_eq!(
+                    wire(&saved),
+                    value["transaction"]["progress"]
+                        .as_str()
+                        .unwrap()
+                        .as_bytes()
+                );
+                assert_eq!(
+                    fs::read(root.join("custom.tsv")).unwrap(),
+                    value["transaction"]["deck"].as_str().unwrap().as_bytes()
+                );
+                assert!(!root.join(PENDING).exists());
+                assert!(
+                    tree(&root).values().any(|bytes| bytes == &pending),
+                    "exact pending archived, not lost"
+                );
+                let after = tree(&root);
+                storage.load().unwrap();
+                assert_eq!(tree(&root), after, "recovery retry no-op");
+                return;
+            }
+            let f = Fixture::new();
+            // Established before preview; read-only handle permits CAS/read and
+            // denies rename/replace. No mutation is injected inside C.
+            let lock = fs::OpenOptions::new()
+                .read(true)
+                .share_mode(1)
+                .open(f.storage.dir.join("custom.tsv"))
+                .expect("FIXTURE: read-only share READ lock");
+            assert_eq!(
+                fs::read(f.storage.dir.join("custom.tsv")).unwrap(),
+                f.old_deck
+            );
+            let p = f.preview();
+            let before = tree(&f.temp.root);
+            let source_before = tree(&f.source);
+            let reached = RefCell::new(Vec::new());
+            let c = CommitObservation::default();
+            let result = apply(
+                &f,
+                p,
+                &mut |event| {
+                    reached.borrow_mut().push(point(&event));
+                    Ok(())
+                },
+                &mut |_, n| Ok(n),
+                &c,
+            );
+            let error = result
+                .err()
+                .expect("real OS metadata replacement must fail");
+            assert_eq!(
+                c.calls.get(),
+                1,
+                "FIXTURE: must reach real R, not preflight rejection"
+            );
+            assert_eq!(
+                *c.returned.borrow(),
+                Some(Err(error)),
+                "P returns real R failure"
+            );
+            assert_eq!(reached.borrow().last(), Some(&Point::BeforeCommit));
+            f.old_metadata();
+            f.memory_exact();
+            f.staged_exact();
+            let pending =
+                fs::read(f.storage.dir.join(PENDING)).expect("FIXTURE: real R pending must exist");
+            let expected = json!({"version":2,"kind":"history_restore","transaction":{
+                "old_deck":String::from_utf8(f.old_deck.clone()).unwrap(),
+                "old_progress":String::from_utf8(f.old_progress.clone()).unwrap(),
+                "deck":f.deck,"progress":String::from_utf8(wire(&f.candidate)).unwrap()},
+                "history":{"base":f.base,"incoming":f.incoming,"next":f.next}});
+            assert_eq!(serde_json::from_slice::<Value>(&pending).unwrap(), expected);
+            // Match the specified compact envelope's member order, independently
+            // of serde_json::Value map ordering (which is alphabetical).
+            let transaction = &expected["transaction"];
+            let expected_bytes = format!("{{\"version\":2,\"kind\":\"history_restore\",\"transaction\":{{\"old_deck\":{},\"old_progress\":{},\"deck\":{},\"progress\":{}}},\"history\":{{\"base\":{},\"incoming\":{},\"next\":{}}}}}",
+                transaction["old_deck"], transaction["old_progress"], transaction["deck"], transaction["progress"],
+                serde_json::to_string(&Some(&f.base)).unwrap(), serde_json::to_string(&Some(&f.incoming)).unwrap(),
+                serde_json::to_string(&Some(&f.next)).unwrap()).into_bytes();
+            assert_eq!(
+                pending, expected_bytes,
+                "exact pending bytes survive real-R failure"
+            );
+            assert_eq!(tree(&f.source), source_before);
+            preserve_existing(&before, &tree(&f.temp.root));
+            let after_failure = tree(&f.storage.dir);
+            let root = f.storage.dir.clone();
+            drop(lock);
+            drop(f.storage);
+            child(CASE, Some(&root));
+            assert_eq!(
+                fs::read(root.join("custom.tsv")).unwrap(),
+                f.deck.as_bytes()
+            );
+            assert_eq!(
+                fs::read(root.join("progress.json")).unwrap(),
+                wire(&f.candidate)
+            );
+            for (path, bytes) in after_failure {
+                if [
+                    Path::new("custom.tsv"),
+                    Path::new("progress.json"),
+                    Path::new(PENDING),
+                ]
+                .contains(&path.as_path())
+                {
+                    continue;
+                }
+                assert_eq!(
+                    tree(&root).get(&path),
+                    Some(&bytes),
+                    "recovery preserves all other paths"
+                );
+            }
+            assert_eq!(tree(&f.source), source_before);
+        });
+    }
+
+    fn completed_memory_group(case: &str, wanted: Point, mode: i32) {
+        run(case, || {
+            for callback_error in [false, true] {
+                eprintln!("PA_ROW_BEGIN:case={case};point={wanted:?};mode={mode};callback_error={callback_error}");
+                let f = Fixture::new();
+                let p = f.preview();
+                let mut injected = None;
+                let mut hits = 0;
+                let c = CommitObservation::default();
+                let result = apply(
+                    &f,
+                    p,
+                    &mut |event| {
+                        if point(&event) == wanted {
+                            hits += 1;
+                            let paths = f.memory_paths();
+                            assert_eq!(paths.len(), 1);
+                            let original = &paths[0];
+                            let bytes = fs::read(original).unwrap();
+                            fs::rename(original, f.storage.dir.join("backups/parked-memory"))
+                                .expect("FIXTURE: completed memory read handles must be closed");
+                            match mode {
+                                0 => fs::write(original, &bytes).unwrap(),
+                                1 => assert!(!original.exists()),
+                                _ => fs::create_dir(original).unwrap(),
+                            }
+                            injected = Some(tree(&f.temp.root));
+                            if callback_error {
+                                return Err(FAULT.into());
+                            }
+                        }
+                        Ok(())
+                    },
+                    &mut |_, n| Ok(n),
+                    &c,
+                );
+                assert_eq!(hits, 1);
+                if mode == 0 && !callback_error {
+                    f.success(result, &c);
+                } else {
+                    let message = no_more_writes(&f, injected.unwrap(), result, &c);
+                    f.old_metadata();
+                    if mode == 0 {
+                        assert_eq!(message, FAULT, "completed memory seal is content-only");
+                    } else {
+                        assert_ne!(message, FAULT, "memory seal failure precedes callback Err");
+                    }
+                }
+                eprintln!("PA_ROW_END:case={case};point={wanted:?};mode={mode};callback_error={callback_error}");
+            }
+        });
+    }
+
+    #[test]
+    fn pa12_after_memory_same_bytes_replacement_ok_and_err() {
+        completed_memory_group(
+            "pa12_after_memory_same_bytes_replacement_ok_and_err",
+            Point::AfterMemory,
+            0,
+        );
+    }
+
+    #[test]
+    fn pa12_after_memory_missing_ok_and_err() {
+        completed_memory_group(
+            "pa12_after_memory_missing_ok_and_err",
+            Point::AfterMemory,
+            1,
+        );
+    }
+
+    #[test]
+    fn pa12_after_memory_directory_ok_and_err() {
+        completed_memory_group(
+            "pa12_after_memory_directory_ok_and_err",
+            Point::AfterMemory,
+            2,
+        );
+    }
+
+    #[test]
+    fn pa12_before_commit_same_bytes_replacement_ok_and_err() {
+        completed_memory_group(
+            "pa12_before_commit_same_bytes_replacement_ok_and_err",
+            Point::BeforeCommit,
+            0,
+        );
+    }
+
+    #[test]
+    fn pa12_before_commit_missing_ok_and_err() {
+        completed_memory_group(
+            "pa12_before_commit_missing_ok_and_err",
+            Point::BeforeCommit,
+            1,
+        );
+    }
+
+    #[test]
+    fn pa12_before_commit_directory_ok_and_err() {
+        completed_memory_group(
+            "pa12_before_commit_directory_ok_and_err",
+            Point::BeforeCommit,
+            2,
         );
     }
 }
