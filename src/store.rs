@@ -2420,6 +2420,90 @@ pub(crate) struct ExternalExportGuard {
     _guard: ProgressWriteGuard,
 }
 
+pub(crate) struct RestoreTarget<'s, 'g> {
+    storage: &'s Storage,
+    guard: &'g ProgressWriteGuard,
+    #[cfg(windows)]
+    state: external_destination_windows::RestoreState,
+    _local: std::marker::PhantomData<std::rc::Rc<()>>,
+}
+
+pub(crate) fn observe_restore_target_under_guard<'s, 'g>(
+    storage: &'s Storage,
+    guard: &'g ProgressWriteGuard,
+) -> Result<RestoreTarget<'s, 'g>, String> {
+    #[cfg(all(windows, not(feature = "early-trial")))]
+    {
+        guard
+            .ensure_writable()
+            .map_err(ProgressGateError::message)?;
+        let state = external_destination_windows::RestoreState::observe(storage)
+            .map_err(|_| "復元先の安全性を確認できません。".to_owned())?;
+        let target = RestoreTarget {
+            storage,
+            guard,
+            state,
+            _local: std::marker::PhantomData,
+        };
+        target.recheck()?;
+        Ok(target)
+    }
+    #[cfg(any(not(windows), feature = "early-trial"))]
+    {
+        let _ = (storage, guard);
+        Err("この環境では復元先を利用できません。".into())
+    }
+}
+
+impl RestoreTarget<'_, '_> {
+    pub(crate) fn recheck(&self) -> Result<(), String> {
+        #[cfg(all(windows, not(feature = "early-trial")))]
+        {
+            self.state.recheck(self.storage, self.guard)
+        }
+        #[cfg(any(not(windows), feature = "early-trial"))]
+        Err("この環境では復元先を利用できません。".into())
+    }
+
+    pub(crate) fn available_bytes(&self) -> Result<u64, String> {
+        #[cfg(all(windows, not(feature = "early-trial")))]
+        {
+            restore_available_bytes_with(self, external_destination_windows::available_on_directory)
+        }
+        #[cfg(any(not(windows), feature = "early-trial"))]
+        Err("この環境では復元先を利用できません。".into())
+    }
+}
+
+fn check_restore_access(guard: &ProgressWriteGuard, root: &Path) -> Result<(), String> {
+    guard
+        .ensure_writable()
+        .map_err(ProgressGateError::message)?;
+    if crate::commit::pending_checked(root).map_err(|error| error.message())? {
+        return Err("未完了の教材保存があるため復元を開始できません。".into());
+    }
+    Ok(())
+}
+
+fn restore_available_bytes_with<Q>(target: &RestoreTarget<'_, '_>, query: Q) -> Result<u64, String>
+where
+    Q: FnOnce(&Path) -> std::io::Result<u64>,
+{
+    target.recheck()?;
+    #[cfg(all(windows, not(feature = "early-trial")))]
+    {
+        // A failed query must not skip revocation for changes made during it.
+        let result = query(target.state.path());
+        target.recheck()?;
+        result.map_err(|error| error.to_string())
+    }
+    #[cfg(any(not(windows), feature = "early-trial"))]
+    {
+        let _ = query;
+        Err("この環境では復元先を利用できません。".into())
+    }
+}
+
 pub(crate) struct NewExternalDirectory<'g> {
     checked: CheckedExternalDestination<'g>,
     invalid: Cell<bool>,
@@ -3229,6 +3313,213 @@ mod external_destination_windows {
                 return Err(Error::Changed);
             }
             Ok(())
+        }
+    }
+
+    pub(super) struct RestoreState {
+        observations: Vec<Observation>,
+        directories: Vec<BoundEntry>,
+        invalid: Cell<bool>,
+        lock_fingerprint: Fingerprint,
+        original_lock_path: PathBuf,
+        expected_lock_path: PathBuf,
+        storage_dir_at_capture: PathBuf,
+        cwd_at_capture: Option<PathBuf>,
+        absolute_at_capture: PathBuf,
+    }
+
+    impl RestoreState {
+        pub(super) fn observe(storage: &Storage) -> Result<Self, Error> {
+            validate_path(&storage.dir)?;
+            let storage_dir_at_capture = storage.dir.clone();
+            let cwd_at_capture = if storage.dir.is_absolute() {
+                None
+            } else {
+                Some(std::env::current_dir().map_err(|_| Error::Io)?)
+            };
+            let absolute = match &cwd_at_capture {
+                Some(cwd) => absolute_unobserved(&storage.dir, cwd)?,
+                None => storage.dir.clone(),
+            };
+            validate_path(&absolute)?;
+            let mut observations = Vec::new();
+            let original = walk(&absolute, true, false, &mut observations)?;
+            let root = observations.last().ok_or(Error::IdentityUnavailable)?;
+            let fingerprint = root.fingerprint.ok_or(Error::IdentityUnavailable)?;
+            let resolved = final_path(root.handle.as_ref().ok_or(Error::IdentityUnavailable)?)?;
+            validate_path(&resolved)?;
+            walk(&resolved, true, false, &mut observations)?;
+            if observations.last().and_then(|entry| entry.fingerprint) != Some(fingerprint) {
+                return Err(Error::Changed);
+            }
+
+            // Observe canonical leaves with attributes-only handles. The live
+            // exclusive handle remains owned by Storage throughout the token.
+            let lock_fingerprint = fingerprint_handle(&storage._lock)?;
+            let original_lock_path = original.join("app.lock");
+            let expected_lock_path = resolved.join("app.lock");
+            observations.extend(Self::observe_lock(
+                storage,
+                lock_fingerprint,
+                &original_lock_path,
+                &expected_lock_path,
+            )?);
+            let lock_parent = expected_lock_path.parent().ok_or(Error::UnsafePath)?;
+            walk(lock_parent, true, false, &mut observations)?;
+            if observations.last().and_then(|entry| entry.fingerprint) != Some(fingerprint) {
+                return Err(Error::Changed);
+            }
+
+            let mut directories = vec![BoundEntry::created(
+                resolved.clone(),
+                open_bound_parent(&resolved, fingerprint.identity).map_err(|_| Error::Io)?,
+                true,
+            )?];
+            for relative in ["assets", "audio-history", "audio-history/assets", "backups"] {
+                let original_entry = observe(&original.join(relative))?;
+                let resolved_path = resolved.join(relative);
+                let resolved_entry = observe(&resolved_path)?;
+                if original_entry.fingerprint != resolved_entry.fingerprint {
+                    return Err(Error::Changed);
+                }
+                if let Some(fingerprint) = resolved_entry.fingerprint {
+                    if !fingerprint.directory {
+                        return Err(Error::UnsafePath);
+                    }
+                    directories.push(BoundEntry::created(
+                        resolved_path.clone(),
+                        open_bound_parent(&resolved_path, fingerprint.identity)
+                            .map_err(|_| Error::Io)?,
+                        true,
+                    )?);
+                }
+                observations.push(original_entry);
+                observations.push(resolved_entry);
+            }
+            Ok(Self {
+                observations,
+                directories,
+                invalid: Cell::new(false),
+                lock_fingerprint,
+                original_lock_path,
+                expected_lock_path,
+                storage_dir_at_capture,
+                cwd_at_capture,
+                absolute_at_capture: absolute,
+            })
+        }
+
+        fn same_lock_path(actual: &Path, expected: &Path) -> Result<bool, Error> {
+            validate_path(actual)?;
+            validate_path(expected)?;
+            let mut expected_parts = expected.components();
+            for actual_part in actual.components() {
+                let Some(expected_part) = expected_parts.next() else {
+                    return Ok(false);
+                };
+                if !same_planned_name(actual_part.as_os_str(), expected_part.as_os_str())? {
+                    return Ok(false);
+                }
+            }
+            Ok(expected_parts.next().is_none())
+        }
+
+        fn observe_lock(
+            storage: &Storage,
+            expected: Fingerprint,
+            original_path: &Path,
+            resolved_path: &Path,
+        ) -> Result<[Observation; 2], Error> {
+            let check_live = || {
+                let fingerprint = fingerprint_handle(&storage._lock)?;
+                if fingerprint.directory
+                    || fingerprint.links != 1
+                    || fingerprint != expected
+                    || !Self::same_lock_path(&final_path(&storage._lock)?, resolved_path)?
+                {
+                    return Err(Error::Changed);
+                }
+                Ok(())
+            };
+            check_live()?;
+            let original = observe(original_path)?;
+            let resolved = observe(resolved_path)?;
+            if original.fingerprint != Some(expected) || resolved.fingerprint != Some(expected) {
+                return Err(Error::Changed);
+            }
+            // Bracket canonical path observation with the same live handle/name
+            // checks, including when the lock is renamed within the same root.
+            check_live()?;
+            Ok([original, resolved])
+        }
+
+        fn check_storage_path(&self, storage: &Storage) -> Result<(), Error> {
+            if storage.dir != self.storage_dir_at_capture {
+                return Err(Error::Changed);
+            }
+            let absolute = match &self.cwd_at_capture {
+                Some(captured) => {
+                    let current = std::env::current_dir().map_err(|_| Error::Io)?;
+                    if current != *captured {
+                        return Err(Error::Changed);
+                    }
+                    absolute_unobserved(&storage.dir, &current)?
+                }
+                None => storage.dir.clone(),
+            };
+            if absolute != self.absolute_at_capture {
+                return Err(Error::Changed);
+            }
+            Ok(())
+        }
+
+        pub(super) fn path(&self) -> &Path {
+            &self.directories[0].path
+        }
+
+        fn check_identity(&self, storage: &Storage) -> Result<(), Error> {
+            recheck_observations(&self.observations)?;
+            for prior in &self.observations {
+                if let Some(handle) = &prior.handle {
+                    if Some(fingerprint_handle(handle)?) != prior.fingerprint {
+                        return Err(Error::Changed);
+                    }
+                }
+            }
+            for entry in &self.directories {
+                entry.check_at(&entry.path)?;
+            }
+            Self::observe_lock(
+                storage,
+                self.lock_fingerprint,
+                &self.original_lock_path,
+                &self.expected_lock_path,
+            )?;
+            Ok(())
+        }
+
+        pub(super) fn recheck(
+            &self,
+            storage: &Storage,
+            guard: &ProgressWriteGuard,
+        ) -> Result<(), String> {
+            if self.invalid.get() {
+                return Err("復元先が変更されたため、この復元処理は継続できません。".into());
+            }
+            let result = (|| {
+                self.check_storage_path(storage)
+                    .map_err(|_| "復元先の基準経路が変更されました。".to_owned())?;
+                check_restore_access(guard, self.path())?;
+                self.check_identity(storage)
+                    .map_err(|_| "復元先の安全性を確認できません。".to_owned())?;
+                check_restore_access(guard, self.path())?;
+                self.check_storage_path(storage)
+                    .map_err(|_| "復元先の基準経路が変更されました。".to_owned())
+            })();
+            if result.is_err() {
+                self.invalid.set(true);
+            }
+            result
         }
     }
 
@@ -4580,6 +4871,1583 @@ mod external_destination_windows {
                 eprintln!("I3_ED_R4_SLOT_MATRIX:completed={};expected={};original={original_count};bound={bound_count};physical_rename=false", completed.len(), planned.len());
             });
         }
+    }
+    #[cfg(all(test, not(feature = "early-trial")))]
+    mod i3_pi2_adapter_tests {
+        use super::*;
+        use crate::store::i2_gate_tests::Temp;
+        use crate::store::i3_ed_tests::{identity, isolated};
+        use crate::store::i3_pi2_fixtures::ledger;
+        use crate::store::i3_pi2_tests::{assert_revoked, fixture, DIRECTORIES};
+        use std::collections::BTreeSet;
+
+        #[derive(Clone, Copy, Debug)]
+        enum Slot {
+            Observation(usize),
+            Directory(usize),
+        }
+
+        fn slot_path(state: &RestoreState, slot: Slot) -> &Path {
+            match slot {
+                Slot::Observation(index) => &state.observations[index].path,
+                Slot::Directory(index) => &state.directories[index].path,
+            }
+        }
+
+        fn replace_path(state: &mut RestoreState, slot: Slot, path: PathBuf) -> PathBuf {
+            match slot {
+                Slot::Observation(index) => {
+                    std::mem::replace(&mut state.observations[index].path, path)
+                }
+                Slot::Directory(index) => {
+                    std::mem::replace(&mut state.directories[index].path, path)
+                }
+            }
+        }
+
+        // Check coverage as a set: ordering and harmless duplicate observations are not contracts.
+        fn all_slots(target: &RestoreTarget<'_, '_>, root: &Path, mask: u8) -> Vec<Slot> {
+            let state = &target.state;
+            let root_id = identity(root);
+            let bound_root = state
+                .directories
+                .iter()
+                .find(|entry| {
+                    let fp = entry.fingerprint.identity;
+                    (fp.volume_serial, fp.file_id) == (root_id.volume, root_id.id)
+                })
+                .expect("P-I2 root must retain a bound native directory handle");
+            let resolved = &bound_root.path;
+            assert!(resolved
+                .as_os_str()
+                .to_string_lossy()
+                .starts_with(r"\\?\Volume{"));
+            assert_eq!(identity(resolved), root_id);
+            let observed_paths: BTreeSet<_> = state
+                .observations
+                .iter()
+                .map(|entry| entry.path.clone())
+                .collect();
+            for base in [root, resolved.as_path()] {
+                for ancestor in base.ancestors() {
+                    assert!(
+                        observed_paths.contains(ancestor),
+                        "all original/resolved ancestor paths required: {ancestor:?}"
+                    );
+                }
+                for (index, relative) in DIRECTORIES.iter().enumerate() {
+                    let path = base.join(relative);
+                    let matches = state
+                        .observations
+                        .iter()
+                        .filter(|entry| entry.path == path)
+                        .collect::<Vec<_>>();
+                    assert!(
+                        !matches.is_empty(),
+                        "each permitted original/resolved path must be observed: {path:?}"
+                    );
+                    for entry in matches {
+                        assert_eq!(entry.fingerprint.is_some(), mask & (1 << index) != 0);
+                        assert_eq!(entry.handle.is_some(), entry.fingerprint.is_some());
+                    }
+                }
+            }
+            let expected_dirs: BTreeSet<_> = std::iter::once(resolved.clone())
+                .chain(
+                    DIRECTORIES
+                        .iter()
+                        .enumerate()
+                        .filter(|(index, _)| mask & (1 << index) != 0)
+                        .map(|(_, relative)| resolved.join(relative)),
+                )
+                .collect();
+            assert_eq!(
+                state
+                    .directories
+                    .iter()
+                    .map(|entry| entry.path.clone())
+                    .collect::<BTreeSet<_>>(),
+                expected_dirs
+            );
+            let mut slots = (0..state.observations.len())
+                .map(Slot::Observation)
+                .collect::<Vec<_>>();
+            slots.extend((0..state.directories.len()).map(Slot::Directory));
+            slots
+        }
+
+        fn check_every_slot(mask: u8) {
+            let expected_count = {
+                let temp = Temp::new();
+                let storage = fixture(&temp, mask);
+                let guard = acquire_progress_write().unwrap();
+                let target = observe_restore_target_under_guard(&storage, &guard).unwrap();
+                all_slots(&target, &storage.dir, mask).len()
+            };
+            assert!(expected_count > 0);
+            let mut completed = 0;
+            for selected in 0..expected_count {
+                // New real state for every slot: an earlier revocation cannot mask a comparison.
+                let temp = Temp::new();
+                let storage = fixture(&temp, mask);
+                let guard = acquire_progress_write().unwrap();
+                let mut target = observe_restore_target_under_guard(&storage, &guard).unwrap();
+                let slots = all_slots(&target, &storage.dir, mask);
+                assert_eq!(
+                    slots.len(),
+                    expected_count,
+                    "fixture topology must remain stable"
+                );
+                let slot = slots[selected];
+                let prior = slot_path(&target.state, slot).to_owned();
+                let donor = temp.root.join("donor");
+                fs::create_dir(&donor).unwrap();
+                if prior.exists() {
+                    assert_ne!(identity(&prior), identity(&donor));
+                }
+                target.recheck().unwrap();
+                let fingerprints = target
+                    .state
+                    .observations
+                    .iter()
+                    .map(|entry| entry.fingerprint)
+                    .collect::<Vec<_>>();
+                let bound_fingerprints = target
+                    .state
+                    .directories
+                    .iter()
+                    .map(|entry| entry.fingerprint)
+                    .collect::<Vec<_>>();
+                let handles = target
+                    .state
+                    .observations
+                    .iter()
+                    .map(|entry| entry.handle.as_ref().map(AsRawHandle::as_raw_handle))
+                    .collect::<Vec<_>>();
+                let bound_handles = target
+                    .state
+                    .directories
+                    .iter()
+                    .map(|entry| entry.handle.as_raw_handle())
+                    .collect::<Vec<_>>();
+                let before = ledger(&temp.root);
+                let saved = replace_path(&mut target.state, slot, donor.clone());
+                assert_eq!(saved, prior);
+                assert!(
+                    !target.state.invalid.get(),
+                    "test injection changes only a path"
+                );
+                assert!(
+                    target
+                        .state
+                        .observations
+                        .iter()
+                        .map(|entry| entry.fingerprint)
+                        .collect::<Vec<_>>()
+                        == fingerprints
+                );
+                assert!(
+                    target
+                        .state
+                        .directories
+                        .iter()
+                        .map(|entry| entry.fingerprint)
+                        .collect::<Vec<_>>()
+                        == bound_fingerprints
+                );
+                assert_eq!(
+                    target
+                        .state
+                        .observations
+                        .iter()
+                        .map(|entry| entry.handle.as_ref().map(AsRawHandle::as_raw_handle))
+                        .collect::<Vec<_>>(),
+                    handles
+                );
+                assert_eq!(
+                    target
+                        .state
+                        .directories
+                        .iter()
+                        .map(|entry| entry.handle.as_raw_handle())
+                        .collect::<Vec<_>>(),
+                    bound_handles
+                );
+                assert!(
+                    target.recheck().is_err(),
+                    "native identity/existence comparison required for {slot:?}, {prior:?}"
+                );
+                assert!(
+                    target.state.invalid.get(),
+                    "production comparison must revoke {slot:?}"
+                );
+                assert_eq!(ledger(&temp.root), before);
+                assert_eq!(replace_path(&mut target.state, slot, saved), donor);
+                assert_revoked(&target);
+                assert_eq!(ledger(&temp.root), before);
+                assert_eq!(guard.ensure_writable(), Ok(()));
+                completed += 1;
+                eprintln!("PI2_SLOT_COMPLETE:mask={mask};index={selected};slot={slot:?};path={prior:?};physical_move=false;permanent=true;ledger_unchanged=true");
+            }
+            assert_eq!(completed, expected_count);
+            eprintln!(
+                "PI2_SLOT_MATRIX:mask={mask};completed={completed};expected={expected_count}"
+            );
+        }
+
+        #[test]
+        fn pi2a_01_every_existing_original_resolved_ancestor_root_and_bound_slot_compares_identity()
+        {
+            isolated("store::external_destination_windows::i3_pi2_adapter_tests::pi2a_01_every_existing_original_resolved_ancestor_root_and_bound_slot_compares_identity", || {
+                check_every_slot(15);
+            });
+        }
+
+        #[test]
+        fn pi2a_02_every_missing_original_and_resolved_allowed_path_is_retained_and_compared() {
+            isolated("store::external_destination_windows::i3_pi2_adapter_tests::pi2a_02_every_missing_original_and_resolved_allowed_path_is_retained_and_compared", || {
+                check_every_slot(0);
+            });
+        }
+
+        #[test]
+        fn pi2a_03_capacity_error_still_marks_new_guard_violation_permanently_invalid() {
+            isolated("store::external_destination_windows::i3_pi2_adapter_tests::pi2a_03_capacity_error_still_marks_new_guard_violation_permanently_invalid", || {
+                guard_postcheck(true);
+            });
+        }
+
+        #[test]
+        fn pi2a_04_capacity_ok_marks_new_guard_violation_permanently_invalid() {
+            isolated("store::external_destination_windows::i3_pi2_adapter_tests::pi2a_04_capacity_ok_marks_new_guard_violation_permanently_invalid", || {
+                guard_postcheck(false);
+            });
+        }
+
+        fn guard_postcheck(query_fails: bool) {
+            let temp = Temp::new();
+            let storage = fixture(&temp, 15);
+            let guard = acquire_progress_write().unwrap();
+            let target = observe_restore_target_under_guard(&storage, &guard).unwrap();
+            let before = ledger(&temp.root);
+            let mut calls = 0;
+            assert!(restore_available_bytes_with(&target, |path| {
+                calls += 1;
+                let available = available_on_directory(path).unwrap();
+                guard.block_writes();
+                if query_fails {
+                    Err(std::io::Error::other(
+                        "synthetic capacity error after blocking",
+                    ))
+                } else {
+                    Ok(available)
+                }
+            })
+            .is_err());
+            assert_eq!(calls, 1);
+            // Inspect immediately, before another recheck could mask a skipped postcheck.
+            assert!(target.state.invalid.get());
+            assert_eq!(ledger(&temp.root), before);
+            assert_eq!(
+                guard.ensure_writable(),
+                Err(ProgressGateError::WriteBlocked)
+            );
+        }
+    }
+    #[cfg(all(test, not(feature = "early-trial")))]
+    mod i3_pi2_lock_adapter_tests {
+        use super::*;
+        use crate::store::i2_gate_tests::Temp;
+        use crate::store::i3_ed_tests::{identity, isolated};
+        use crate::store::i3_pi2_lock_cwd_tests::ledger_for_locks;
+        use crate::store::i3_pi2_tests::{assert_revoked, fixture};
+
+        #[repr(C)]
+        struct ObjectBasicInformation {
+            attributes: u32,
+            granted_access: u32,
+            handle_count: u32,
+            pointer_count: u32,
+            reserved: [u32; 10],
+        }
+
+        #[link(name = "ntdll")]
+        extern "system" {
+            fn NtQueryObject(
+                handle: *mut c_void,
+                class: i32,
+                information: *mut c_void,
+                information_length: u32,
+                return_length: *mut u32,
+            ) -> i32;
+        }
+
+        fn granted_access(file: &File) -> u32 {
+            // PUBLIC_OBJECT_BASIC_INFORMATION: documented ULONG/ACCESS_MASK layout.
+            // https://learn.microsoft.com/en-us/windows/win32/api/winternl/nf-winternl-ntqueryobject
+            assert_eq!(std::mem::size_of::<ObjectBasicInformation>(), 56);
+            assert_eq!(std::mem::align_of::<ObjectBasicInformation>(), 4);
+            let mut info = ObjectBasicInformation {
+                attributes: 0,
+                granted_access: 0,
+                handle_count: 0,
+                pointer_count: 0,
+                reserved: [0; 10],
+            };
+            let mut returned = 0;
+            // SAFETY: live handle and correctly sized/aligned writable integer-only
+            // buffer; ObjectBasicInformation is class 0, with synchronous output.
+            let status = unsafe {
+                NtQueryObject(
+                    file.as_raw_handle(),
+                    0,
+                    (&mut info as *mut ObjectBasicInformation).cast(),
+                    56,
+                    &mut returned,
+                )
+            };
+            assert_eq!(
+                status, 0,
+                "FIXTURE_FAILURE: NtQueryObject basic information"
+            );
+            assert_eq!(
+                returned, 56,
+                "FIXTURE_FAILURE: object basic information length"
+            );
+            info.granted_access
+        }
+
+        #[test]
+        fn lca01_original_and_resolved_canonical_lock_observations_hold_attribute_only_handles() {
+            isolated("store::external_destination_windows::i3_pi2_lock_adapter_tests::lca01_original_and_resolved_canonical_lock_observations_hold_attribute_only_handles", || {
+                let temp = Temp::new();
+                let storage = fixture(&temp, 15);
+                let canonical = storage.dir.join("app.lock");
+                let independent_id = identity(&canonical);
+                let guard = acquire_progress_write().unwrap();
+                let before = ledger_for_locks(&temp.root, &[independent_id]);
+                let target = observe_restore_target_under_guard(&storage, &guard).unwrap();
+                let resolved = target.state.path().join("app.lock");
+                assert_ne!(canonical, resolved, "FIXTURE_FAILURE: input and Volume GUID paths differ");
+                assert_eq!(final_path(&storage._lock).unwrap(), resolved);
+                for path in [&canonical, &resolved] {
+                    let observations = target.state.observations.iter().filter(|entry| entry.path == *path).collect::<Vec<_>>();
+                    assert!(!observations.is_empty(), "canonical lock leaf must be retained: {path:?}");
+                    for entry in observations {
+                        let fp = entry.fingerprint.expect("canonical file fingerprint required");
+                        assert!(!fp.directory);
+                        assert_eq!(fp.links, 1);
+                        assert_eq!((fp.identity.volume_serial, fp.identity.file_id), (independent_id.volume, independent_id.id));
+                        let handle = entry.handle.as_ref().expect("canonical attribute handle must remain live");
+                        let access = granted_access(handle);
+                        assert_ne!(access & 0x80, 0, "FILE_READ_ATTRIBUTES is required");
+                        // SYNCHRONIZE may accompany a synchronous Windows handle; no
+                        // content-read, content-write, append, delete or other rights.
+                        assert_eq!(access & !0x0010_0080, 0, "canonical observation must not request content/relock authority: {access:#x}");
+                        eprintln!("PI2_LC_ATTRIBUTE_HANDLE:path={path:?};granted_access={access:#x};content_access=false");
+                    }
+                }
+                target.recheck().unwrap();
+                target.available_bytes().unwrap();
+                assert_eq!(ledger_for_locks(&temp.root, &[independent_id]), before);
+                assert_eq!(guard.ensure_writable(), Ok(()));
+            });
+        }
+
+        #[repr(C)]
+        struct Disposition {
+            delete_file: u8,
+        }
+
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn SetFileInformationByHandle(
+                handle: *mut c_void,
+                class: i32,
+                information: *mut c_void,
+                length: u32,
+            ) -> i32;
+        }
+
+        struct PendingDeletion {
+            file: File,
+            active: bool,
+        }
+
+        impl PendingDeletion {
+            fn set(&self, active: bool) -> std::io::Result<()> {
+                let mut info = Disposition {
+                    delete_file: u8::from(active),
+                };
+                // SAFETY: live DELETE handle, class 4 FILE_DISPOSITION_INFO has a
+                // one-byte BOOLEAN, and this stack buffer lives through the call.
+                let ok = unsafe {
+                    SetFileInformationByHandle(
+                        self.file.as_raw_handle(),
+                        4,
+                        (&mut info as *mut Disposition).cast(),
+                        std::mem::size_of::<Disposition>() as u32,
+                    )
+                };
+                if ok == 0 {
+                    Err(std::io::Error::last_os_error())
+                } else {
+                    Ok(())
+                }
+            }
+
+            fn new(path: &Path) -> std::io::Result<Self> {
+                let file = OpenOptions::new()
+                    .access_mode(0x0001_0000)
+                    .share_mode(7)
+                    .open(path)?;
+                let mut pending = Self {
+                    file,
+                    active: false,
+                };
+                pending.set(true)?;
+                pending.active = true;
+                Ok(pending)
+            }
+
+            fn restore(&mut self) -> std::io::Result<()> {
+                if self.active {
+                    self.set(false)?;
+                    self.active = false;
+                }
+                Ok(())
+            }
+        }
+
+        impl Drop for PendingDeletion {
+            fn drop(&mut self) {
+                if let Err(error) = self.restore() {
+                    eprintln!(
+                        "FIXTURE_FAILURE: clear reversible lock disposition before close: {error}"
+                    );
+                    if !std::thread::panicking() {
+                        panic!("FIXTURE_FAILURE: lock disposition restoration");
+                    }
+                }
+            }
+        }
+
+        fn open_attributes(path: &Path) -> std::io::Result<File> {
+            OpenOptions::new()
+                .access_mode(0x80)
+                .share_mode(7)
+                .custom_flags(0x0020_0000 | 0x0200_0000)
+                .open(path)
+        }
+
+        fn attribute_denial(after_acquisition: bool) {
+            let temp = Temp::new();
+            let storage = fixture(&temp, 15);
+            let canonical = storage.dir.join("app.lock");
+            let original_id = identity(&canonical);
+            let guard = acquire_progress_write().unwrap();
+            drop(
+                open_attributes(&canonical).expect(
+                    "FIXTURE_FAILURE: normal attribute-only open with exclusive lock alive",
+                ),
+            );
+            let target = if after_acquisition {
+                Some(observe_restore_target_under_guard(&storage, &guard).unwrap())
+            } else {
+                None
+            };
+            let before = ledger_for_locks(&temp.root, &[original_id]);
+            let mut pending = PendingDeletion::new(&canonical)
+                .expect("FIXTURE_FAILURE: reversible app.lock deletion-pending state");
+            let denial = match open_attributes(&canonical) {
+                Err(error) => error,
+                Ok(handle) => {
+                    drop(handle);
+                    pending.restore().expect(
+                        "FIXTURE_FAILURE: restore disposition after unsupported denial fixture",
+                    );
+                    panic!("FIXTURE_FAILURE: independent FILE_READ_ATTRIBUTES did not fail");
+                }
+            };
+            if denial.raw_os_error() != Some(5) {
+                pending
+                    .restore()
+                    .expect("FIXTURE_FAILURE: restore disposition after unexpected denial");
+                panic!("FIXTURE_FAILURE: expected Win32 5 attribute denial, got {denial}");
+            }
+            eprintln!("PI2_LC_ATTRIBUTE_DENIAL:canonical_name=true;old_lock_alive=true;READ_ATTRIBUTES_win32=5;after_acquisition={after_acquisition}");
+            let calls = Cell::new(0);
+            let refused = if let Some(target) = &target {
+                restore_available_bytes_with(target, |_| {
+                    calls.set(calls.get() + 1);
+                    Ok(1)
+                })
+                .is_err()
+            } else {
+                observe_restore_target_under_guard(&storage, &guard).is_err()
+            };
+            pending
+                .restore()
+                .expect("FIXTURE_FAILURE: restore canonical lock before result assertions");
+            drop(pending);
+            assert_eq!(identity(&canonical), original_id);
+            assert_eq!(ledger_for_locks(&temp.root, &[original_id]), before);
+            assert!(
+                refused,
+                "unobservable canonical lock cannot authorize restore"
+            );
+            assert_eq!(calls.get(), 0);
+            if let Some(target) = &target {
+                assert_revoked(target);
+            }
+            observe_restore_target_under_guard(&storage, &guard)
+                .unwrap()
+                .recheck()
+                .unwrap();
+            assert_eq!(guard.ensure_writable(), Ok(()));
+        }
+
+        #[test]
+        fn lca02_canonical_lock_attribute_denial_refuses_acquisition_without_repair() {
+            isolated("store::external_destination_windows::i3_pi2_lock_adapter_tests::lca02_canonical_lock_attribute_denial_refuses_acquisition_without_repair", || attribute_denial(false));
+        }
+
+        #[test]
+        fn lca03_canonical_lock_attribute_denial_revokes_even_after_restoration() {
+            isolated("store::external_destination_windows::i3_pi2_lock_adapter_tests::lca03_canonical_lock_attribute_denial_revokes_even_after_restoration", || attribute_denial(true));
+        }
+    }
+}
+
+// Independent P-I2 acceptance tests. Production/stub ownership is separate.
+#[cfg(all(test, windows))]
+mod i3_pi2_fixtures {
+    use super::*;
+    use crate::store::i3_ed_tests::{identity, Identity, Ledger};
+    use std::{collections::BTreeMap, os::windows::fs::MetadataExt};
+
+    #[derive(Debug, PartialEq, Eq)]
+    pub(super) enum Entry {
+        Directory(Identity),
+        EmptyLockedFile(Identity),
+        Leaf(Ledger),
+    }
+
+    // The live exclusive app.lock cannot be read, even by its owning process.
+    // Its ordinary-file type and zero length prove exact empty bytes; keep its
+    // independent identity as well. All other leaves retain the existing oracle.
+    pub(super) fn ledger(base: &Path) -> BTreeMap<PathBuf, Entry> {
+        fn visit(base: &Path, path: &Path, output: &mut BTreeMap<PathBuf, Entry>) {
+            let metadata = fs::symlink_metadata(path).unwrap();
+            let ordinary = metadata.file_attributes() & 0x400 == 0;
+            let relative = path.strip_prefix(base).unwrap().to_owned();
+            if ordinary && metadata.is_dir() {
+                output.insert(relative, Entry::Directory(identity(path)));
+                for child in fs::read_dir(path).unwrap() {
+                    visit(base, &child.unwrap().path(), output);
+                }
+            } else if path.file_name() == Some(std::ffi::OsStr::new("app.lock")) {
+                assert!(
+                    ordinary && metadata.is_file(),
+                    "P-I2 app.lock must remain an ordinary file"
+                );
+                assert_eq!(
+                    metadata.len(),
+                    0,
+                    "P-I2 app.lock must retain exact empty bytes"
+                );
+                output.insert(relative, Entry::EmptyLockedFile(identity(path)));
+            } else {
+                output.insert(
+                    relative,
+                    Entry::Leaf(crate::store::i3_ed_tests::ledger(path)),
+                );
+            }
+        }
+        let mut result = BTreeMap::new();
+        visit(base, base, &mut result);
+        result
+    }
+}
+
+#[cfg(all(test, windows, not(feature = "early-trial")))]
+mod i3_pi2_tests {
+    use super::*;
+    use crate::store::i2_gate_tests::Temp;
+    use crate::store::i3_ed_tests::{identity, isolated};
+    use crate::store::i3_pi2_fixtures::ledger;
+    use std::io;
+
+    pub(super) const DIRECTORIES: [&str; 4] =
+        ["assets", "audio-history", "audio-history/assets", "backups"];
+
+    pub(super) fn fixture(temp: &Temp, mask: u8) -> Storage {
+        assert!(mask & 4 == 0 || mask & 2 != 0);
+        let storage = Storage::at(temp.root.join("host"))
+            .expect("FIXTURE_FAILURE: isolated Storage with real exclusive app.lock");
+        for (index, relative) in DIRECTORIES.iter().enumerate() {
+            if mask & (1 << index) != 0 {
+                fs::create_dir(storage.dir.join(relative)).unwrap();
+            }
+        }
+        for (relative, bytes) in [
+            ("progress.json", b"synthetic progress preserved".as_slice()),
+            (
+                "custom.tsv",
+                b"synthetic teaching material preserved".as_slice(),
+            ),
+            ("recording", b"synthetic unsaved audio preserved".as_slice()),
+            ("ink", b"synthetic ink preserved".as_slice()),
+        ] {
+            fs::write(storage.dir.join(relative), bytes).unwrap();
+        }
+        storage
+    }
+
+    fn query_error() -> io::Error {
+        io::Error::other("P-I2 synthetic error after real capacity query")
+    }
+
+    pub(super) fn assert_revoked(target: &RestoreTarget<'_, '_>) {
+        assert!(target.recheck().is_err(), "revocation must survive repair");
+        let calls = Cell::new(0);
+        assert!(restore_available_bytes_with(target, |_| {
+            calls.set(calls.get() + 1);
+            Ok(123)
+        })
+        .is_err());
+        assert_eq!(calls.get(), 0, "revoked token must refuse before query");
+        assert!(target.available_bytes().is_err());
+    }
+
+    #[test]
+    fn pi2_01_observe_all_valid_directory_presence_states_is_read_only() {
+        isolated(
+            "store::i3_pi2_tests::pi2_01_observe_all_valid_directory_presence_states_is_read_only",
+            || {
+                let mut completed = 0;
+                for mask in 0..16 {
+                    if mask & 4 != 0 && mask & 2 == 0 {
+                        continue;
+                    }
+                    let temp = Temp::new();
+                    let storage = fixture(&temp, mask);
+                    let guard = acquire_progress_write().unwrap();
+                    let before = ledger(&temp.root);
+                    let target = observe_restore_target_under_guard(&storage, &guard).expect(
+                        "P-I2 behavior: ordinary root with valid existing/missing directories",
+                    );
+                    target.recheck().unwrap();
+                    target.recheck().unwrap();
+                    assert_eq!(
+                        ledger(&temp.root),
+                        before,
+                        "observe/recheck must not mkdir: mask={mask}"
+                    );
+                    assert_eq!(guard.ensure_writable(), Ok(()));
+                    completed += 1;
+                }
+                assert_eq!(completed, 12);
+            },
+        );
+    }
+
+    #[test]
+    fn pi2_02_live_lock_parent_must_match_root_even_when_app_lock_path_exists() {
+        isolated("store::i3_pi2_tests::pi2_02_live_lock_parent_must_match_root_even_when_app_lock_path_exists", || {
+            let temp = Temp::new();
+            let mut storage = fixture(&temp, 15);
+            let mut other = Storage::at(temp.root.join("other-host")).unwrap();
+            let guard = acquire_progress_write().unwrap();
+            observe_restore_target_under_guard(&storage, &guard).unwrap().recheck().unwrap();
+            assert_ne!(identity(&storage.dir), identity(&other.dir));
+            // Both on-disk app.lock paths remain valid. Only the actual held handles differ.
+            std::mem::swap(&mut storage._lock, &mut other._lock);
+            let before = ledger(&temp.root);
+            assert!(observe_restore_target_under_guard(&storage, &guard).is_err());
+            assert_eq!(ledger(&temp.root), before);
+            std::mem::swap(&mut storage._lock, &mut other._lock);
+            observe_restore_target_under_guard(&storage, &guard).unwrap().recheck().unwrap();
+            assert_eq!(guard.ensure_writable(), Ok(()));
+        });
+    }
+
+    #[test]
+    fn pi2_03_missing_file_reparse_and_wrong_root_are_rejected_without_writes() {
+        isolated("store::i3_pi2_tests::pi2_03_missing_file_reparse_and_wrong_root_are_rejected_without_writes", || {
+            for kind in ["missing", "file", "junction", "ancestor-junction", "other-root"] {
+                let mut temp = Temp::new();
+                let mut storage = fixture(&temp, 15);
+                let real_root = storage.dir.clone();
+                let candidate = temp.root.join("candidate");
+                match kind {
+                    "missing" => {},
+                    "file" => fs::write(&candidate, b"do not replace").unwrap(),
+                    "junction" => temp.junction(&candidate, &real_root),
+                    "ancestor-junction" => {
+                        let actual = temp.root.join("actual");
+                        fs::create_dir(&actual).unwrap();
+                        fs::create_dir(actual.join("child")).unwrap();
+                        temp.junction(&candidate, &actual);
+                    },
+                    "other-root" => { fs::create_dir(&candidate).unwrap(); },
+                    _ => unreachable!(),
+                }
+                storage.dir = if kind == "ancestor-junction" { candidate.join("child") } else { candidate };
+                let guard = acquire_progress_write().unwrap();
+                let before = ledger(&temp.root);
+                assert!(observe_restore_target_under_guard(&storage, &guard).is_err(), "kind={kind}");
+                assert_eq!(ledger(&temp.root), before);
+                storage.dir = real_root;
+                observe_restore_target_under_guard(&storage, &guard).unwrap().recheck().unwrap();
+            }
+        });
+    }
+
+    #[test]
+    fn pi2_04_every_allowed_directory_rejects_file_and_reparse_on_observation() {
+        isolated("store::i3_pi2_tests::pi2_04_every_allowed_directory_rejects_file_and_reparse_on_observation", || {
+            for relative in DIRECTORIES {
+                for junction in [false, true] {
+                    let mut temp = Temp::new();
+                    let storage = fixture(&temp, if relative == "audio-history/assets" { 2 } else { 0 });
+                    let candidate = storage.dir.join(relative);
+                    if junction {
+                        let donor = temp.root.join("donor");
+                        fs::create_dir(&donor).unwrap();
+                        fs::write(donor.join("preserved"), b"synthetic donor").unwrap();
+                        temp.junction(&candidate, &donor);
+                    } else {
+                        fs::write(&candidate, b"never replace this file").unwrap();
+                    }
+                    let before = ledger(&temp.root);
+                    let guard = acquire_progress_write().unwrap();
+                    assert!(observe_restore_target_under_guard(&storage, &guard).is_err(), "{relative};junction={junction}");
+                    assert_eq!(ledger(&temp.root), before);
+                    assert_eq!(guard.ensure_writable(), Ok(()));
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn pi2_05_known_missing_directory_appearance_revokes_even_after_removal() {
+        isolated("store::i3_pi2_tests::pi2_05_known_missing_directory_appearance_revokes_even_after_removal", || {
+            for relative in DIRECTORIES {
+                let temp = Temp::new();
+                let storage = fixture(&temp, if relative == "audio-history/assets" { 2 } else { 0 });
+                let guard = acquire_progress_write().unwrap();
+                let target = observe_restore_target_under_guard(&storage, &guard).unwrap();
+                target.recheck().unwrap();
+                let path = storage.dir.join(relative);
+                fs::create_dir(&path).unwrap();
+                let injected = ledger(&temp.root);
+                assert!(target.recheck().is_err(), "external creation must not be adopted: {relative}");
+                assert_eq!(ledger(&temp.root), injected);
+                fs::remove_dir(&path).unwrap();
+                let repaired = ledger(&temp.root);
+                assert_revoked(&target);
+                assert_eq!(ledger(&temp.root), repaired);
+                assert_eq!(guard.ensure_writable(), Ok(()));
+            }
+        });
+    }
+
+    #[test]
+    fn pi2_06_pending_file_directory_and_reparse_refuse_observe_without_recovery() {
+        isolated("store::i3_pi2_tests::pi2_06_pending_file_directory_and_reparse_refuse_observe_without_recovery", || {
+            for kind in ["file", "directory", "junction"] {
+                let mut temp = Temp::new();
+                let storage = fixture(&temp, 15);
+                let pending = storage.dir.join("pending-material-commit.json");
+                match kind {
+                    "file" => fs::write(&pending, b"malformed pending must not be recovered").unwrap(),
+                    "directory" => fs::create_dir(&pending).unwrap(),
+                    "junction" => {
+                        let donor = temp.root.join("donor");
+                        fs::create_dir(&donor).unwrap();
+                        temp.junction(&pending, &donor);
+                    },
+                    _ => unreachable!(),
+                }
+                let guard = acquire_progress_write().unwrap();
+                let before = ledger(&temp.root);
+                assert!(observe_restore_target_under_guard(&storage, &guard).is_err());
+                assert_eq!(ledger(&temp.root), before);
+                assert_eq!(guard.ensure_writable(), Ok(()));
+            }
+        });
+    }
+
+    #[test]
+    fn pi2_07_pending_precheck_skips_query_and_permanently_revokes() {
+        isolated(
+            "store::i3_pi2_tests::pi2_07_pending_precheck_skips_query_and_permanently_revokes",
+            || {
+                let temp = Temp::new();
+                let storage = fixture(&temp, 15);
+                let guard = acquire_progress_write().unwrap();
+                let target = observe_restore_target_under_guard(&storage, &guard).unwrap();
+                let pending = storage.dir.join("pending-material-commit.json");
+                fs::write(&pending, b"preserve pending bytes").unwrap();
+                let before = ledger(&temp.root);
+                let calls = Cell::new(0);
+                assert!(restore_available_bytes_with(&target, |_| {
+                    calls.set(calls.get() + 1);
+                    Ok(7)
+                })
+                .is_err());
+                assert_eq!(
+                    calls.get(),
+                    0,
+                    "pending must refuse before the capacity query"
+                );
+                assert_revoked(&target);
+                assert_eq!(ledger(&temp.root), before);
+                fs::remove_file(pending).unwrap();
+                let repaired = ledger(&temp.root);
+                assert_revoked(&target);
+                assert_eq!(ledger(&temp.root), repaired);
+                assert_eq!(guard.ensure_writable(), Ok(()));
+            },
+        );
+    }
+
+    #[test]
+    fn pi2_08_existing_write_block_refuses_observe_and_existing_token() {
+        isolated(
+            "store::i3_pi2_tests::pi2_08_existing_write_block_refuses_observe_and_existing_token",
+            || {
+                let temp = Temp::new();
+                let storage = fixture(&temp, 15);
+                let guard = acquire_progress_write().unwrap();
+                let target = observe_restore_target_under_guard(&storage, &guard).unwrap();
+                guard.block_writes();
+                let before = ledger(&temp.root);
+                assert!(observe_restore_target_under_guard(&storage, &guard).is_err());
+                assert_revoked(&target);
+                assert_eq!(ledger(&temp.root), before);
+                assert_eq!(
+                    guard.ensure_writable(),
+                    Err(ProgressGateError::WriteBlocked)
+                );
+            },
+        );
+    }
+
+    #[test]
+    fn pi2_09_real_capacity_success_zero_and_error_preserve_tree_and_allow_retry() {
+        isolated("store::i3_pi2_tests::pi2_09_real_capacity_success_zero_and_error_preserve_tree_and_allow_retry", || {
+            let temp = Temp::new();
+            let storage = fixture(&temp, 15);
+            let guard = acquire_progress_write().unwrap();
+            let target = observe_restore_target_under_guard(&storage, &guard).unwrap();
+            let before = ledger(&temp.root);
+            let mut calls = 0;
+            let mut observed = None;
+            let got = restore_available_bytes_with(&target, |path| {
+                calls += 1;
+                assert_eq!(identity(path), identity(&storage.dir));
+                assert!(path.as_os_str().to_string_lossy().starts_with(r"\\?\Volume{"));
+                let bytes = external_destination_windows::available_on_directory(path)
+                    .expect("FIXTURE_FAILURE: real GetDiskFreeSpaceExW must succeed");
+                observed = Some(bytes);
+                Ok(bytes)
+            }).unwrap();
+            assert_eq!(calls, 1);
+            assert_eq!(Some(got), observed, "return the exact query result, no second sample comparison");
+            assert_eq!(restore_available_bytes_with(&target, |path| {
+                external_destination_windows::available_on_directory(path)?;
+                Ok(0)
+            }).unwrap(), 0);
+            let error = restore_available_bytes_with(&target, |path| {
+                external_destination_windows::available_on_directory(path)?;
+                Err(query_error())
+            }).unwrap_err();
+            assert!(error.contains("P-I2 synthetic error"), "preserve query failure: {error}");
+            target.recheck().unwrap();
+            target.available_bytes().expect("a query error with unchanged state allows retry");
+            assert_eq!(ledger(&temp.root), before);
+            assert_eq!(guard.ensure_writable(), Ok(()));
+        });
+    }
+
+    #[test]
+    fn pi2_10_query_ok_and_err_recheck_real_replaced_leaf_directories() {
+        isolated(
+            "store::i3_pi2_tests::pi2_10_query_ok_and_err_recheck_real_replaced_leaf_directories",
+            || {
+                for relative in ["assets", "audio-history/assets", "backups"] {
+                    for query_fails in [false, true] {
+                        let temp = Temp::new();
+                        let storage = fixture(&temp, 15);
+                        let path = storage.dir.join(relative);
+                        fs::write(path.join("sentinel"), b"same synthetic contents").unwrap();
+                        let parked = temp.root.join("parked");
+                        let donor = temp.root.join("donor");
+                        crate::store::i3_ed_tests::copy_plain_directory(&path, &donor);
+                        assert_eq!(
+                            crate::store::i3_ed_tests::plain_contents(&path),
+                            crate::store::i3_ed_tests::plain_contents(&donor)
+                        );
+                        let old_identity = identity(&path);
+                        assert_ne!(old_identity, identity(&donor));
+                        let guard = acquire_progress_write().unwrap();
+                        let target = observe_restore_target_under_guard(&storage, &guard).unwrap();
+                        let mut calls = 0;
+                        let mut after_injection = None;
+                        let result = restore_available_bytes_with(&target, |resolved| {
+                            calls += 1;
+                            let available =
+                                external_destination_windows::available_on_directory(resolved)
+                                    .expect(
+                                        "FIXTURE_FAILURE: real capacity query before replacement",
+                                    );
+                            fs::rename(&path, &parked).expect("FIXTURE_FAILURE: real terminal directory rename; do not retry or relax sharing");
+                            fs::rename(&donor, &path).expect("FIXTURE_FAILURE: donor installation");
+                            assert_eq!(identity(&parked), old_identity);
+                            assert_ne!(identity(&path), old_identity);
+                            after_injection = Some(ledger(&temp.root));
+                            if query_fails {
+                                Err(query_error())
+                            } else {
+                                Ok(available)
+                            }
+                        });
+                        assert_eq!(calls, 1);
+                        assert!(
+                            result.is_err(),
+                            "postcheck must override query result: {relative};err={query_fails}"
+                        );
+                        assert_eq!(ledger(&temp.root), after_injection.unwrap());
+                        fs::rename(&path, &donor).unwrap();
+                        fs::rename(&parked, &path).unwrap();
+                        assert_eq!(identity(&path), old_identity);
+                        let repaired = ledger(&temp.root);
+                        assert_revoked(&target);
+                        assert_eq!(ledger(&temp.root), repaired);
+                        assert_eq!(guard.ensure_writable(), Ok(()));
+                        eprintln!("PI2_REAL_SWAP_COMPLETE:leaf={relative};query_err={query_fails};calls=1;permanent=true;ledger_unchanged=true");
+                    }
+                }
+            },
+        );
+    }
+
+    #[test]
+    fn pi2_11_query_ok_and_err_recheck_pending_then_refuse_retry() {
+        isolated(
+            "store::i3_pi2_tests::pi2_11_query_ok_and_err_recheck_pending_then_refuse_retry",
+            || {
+                for query_fails in [false, true] {
+                    let temp = Temp::new();
+                    let storage = fixture(&temp, 15);
+                    let guard = acquire_progress_write().unwrap();
+                    let target = observe_restore_target_under_guard(&storage, &guard).unwrap();
+                    let pending = storage.dir.join("pending-material-commit.json");
+                    let mut after_injection = None;
+                    let mut calls = 0;
+                    assert!(restore_available_bytes_with(&target, |path| {
+                        calls += 1;
+                        let available =
+                            external_destination_windows::available_on_directory(path).unwrap();
+                        fs::write(&pending, b"pending appeared in capacity query").unwrap();
+                        after_injection = Some(ledger(&temp.root));
+                        if query_fails {
+                            Err(query_error())
+                        } else {
+                            Ok(available)
+                        }
+                    })
+                    .is_err());
+                    assert_eq!(calls, 1);
+                    assert_eq!(ledger(&temp.root), after_injection.unwrap());
+                    fs::remove_file(&pending).unwrap();
+                    let repaired = ledger(&temp.root);
+                    assert_revoked(&target);
+                    assert_eq!(ledger(&temp.root), repaired);
+                    assert_eq!(guard.ensure_writable(), Ok(()));
+                }
+            },
+        );
+    }
+
+    #[test]
+    fn pi2_12_query_ok_rechecks_new_write_block_without_clearing_it() {
+        isolated(
+            "store::i3_pi2_tests::pi2_12_query_ok_rechecks_new_write_block_without_clearing_it",
+            || {
+                query_blocks_writes(false);
+            },
+        );
+    }
+
+    #[test]
+    fn pi2_13_query_err_rechecks_new_write_block_without_clearing_it() {
+        isolated(
+            "store::i3_pi2_tests::pi2_13_query_err_rechecks_new_write_block_without_clearing_it",
+            || {
+                query_blocks_writes(true);
+            },
+        );
+    }
+
+    fn query_blocks_writes(query_fails: bool) {
+        let temp = Temp::new();
+        let storage = fixture(&temp, 15);
+        let guard = acquire_progress_write().unwrap();
+        let target = observe_restore_target_under_guard(&storage, &guard).unwrap();
+        let before = ledger(&temp.root);
+        let mut calls = 0;
+        assert!(restore_available_bytes_with(&target, |path| {
+            calls += 1;
+            let available = external_destination_windows::available_on_directory(path).unwrap();
+            guard.block_writes();
+            if query_fails {
+                Err(query_error())
+            } else {
+                Ok(available)
+            }
+        })
+        .is_err());
+        assert_eq!(calls, 1);
+        assert_revoked(&target);
+        assert_eq!(ledger(&temp.root), before);
+        assert_eq!(
+            guard.ensure_writable(),
+            Err(ProgressGateError::WriteBlocked)
+        );
+    }
+
+    #[test]
+    fn pi2_15_existing_directory_disappearance_file_and_reparse_skip_query_and_revoke() {
+        isolated("store::i3_pi2_tests::pi2_15_existing_directory_disappearance_file_and_reparse_skip_query_and_revoke", || {
+            for relative in DIRECTORIES {
+                for kind in ["missing", "file", "junction"] {
+                    let mut temp = Temp::new();
+                    // audio-history has no open child: root/ancestor moves are not assumed.
+                    let storage = fixture(&temp, if relative == "audio-history" { 2 } else { 15 });
+                    let path = storage.dir.join(relative);
+                    let parked = temp.root.join("parked");
+                    let donor = temp.root.join("donor");
+                    fs::create_dir(&donor).unwrap();
+                    let original_id = identity(&path);
+                    let guard = acquire_progress_write().unwrap();
+                    let target = observe_restore_target_under_guard(&storage, &guard).unwrap();
+                    fs::rename(&path, &parked).expect("FIXTURE_FAILURE: terminal directory rename must succeed");
+                    match kind {
+                        "missing" => {},
+                        "file" => fs::write(&path, b"new file must remain intact").unwrap(),
+                        "junction" => temp.junction(&path, &donor),
+                        _ => unreachable!(),
+                    }
+                    let injected = ledger(&temp.root);
+                    let calls = Cell::new(0);
+                    assert!(restore_available_bytes_with(&target, |_| {
+                        calls.set(calls.get() + 1);
+                        Ok(9)
+                    }).is_err(), "{relative};{kind}");
+                    assert_eq!(calls.get(), 0);
+                    assert_eq!(ledger(&temp.root), injected);
+                    match kind {
+                        "missing" => {},
+                        "file" => fs::remove_file(&path).unwrap(),
+                        "junction" => fs::remove_dir(&path).unwrap(),
+                        _ => unreachable!(),
+                    }
+                    fs::rename(&parked, &path).unwrap();
+                    assert_eq!(identity(&path), original_id);
+                    let repaired = ledger(&temp.root);
+                    assert_revoked(&target);
+                    assert_eq!(ledger(&temp.root), repaired);
+                    assert_eq!(guard.ensure_writable(), Ok(()));
+                }
+            }
+        });
+    }
+}
+
+#[cfg(all(test, windows, not(feature = "early-trial")))]
+mod i3_pi2_lock_cwd_tests {
+    use super::*;
+    use crate::store::i2_gate_tests::Temp;
+    use crate::store::i3_ed_tests::{identity, isolated, Identity};
+    use crate::store::i3_pi2_fixtures::Entry;
+    use crate::store::i3_pi2_tests::{assert_revoked, fixture};
+    use std::{collections::BTreeMap, io, os::windows::fs::MetadataExt};
+
+    // A live lock may no longer be named app.lock. Identify the known, empty
+    // locked objects by their independently captured IDs, never by their names.
+    pub(super) fn ledger_for_locks(base: &Path, locks: &[Identity]) -> BTreeMap<PathBuf, Entry> {
+        fn visit(base: &Path, path: &Path, locks: &[Identity], out: &mut BTreeMap<PathBuf, Entry>) {
+            let metadata = fs::symlink_metadata(path).unwrap();
+            let ordinary = metadata.file_attributes() & 0x400 == 0;
+            let relative = path.strip_prefix(base).unwrap().to_owned();
+            let id = identity(path);
+            if ordinary && metadata.is_dir() {
+                out.insert(relative, Entry::Directory(id));
+                for child in fs::read_dir(path).unwrap() {
+                    visit(base, &child.unwrap().path(), locks, out);
+                }
+            } else if locks.contains(&id) {
+                assert!(
+                    ordinary && metadata.is_file(),
+                    "known lock must remain an ordinary file"
+                );
+                assert_eq!(
+                    metadata.len(),
+                    0,
+                    "known lock must retain exact empty bytes"
+                );
+                out.insert(relative, Entry::EmptyLockedFile(id));
+            } else {
+                out.insert(
+                    relative,
+                    Entry::Leaf(crate::store::i3_ed_tests::ledger(path)),
+                );
+            }
+        }
+        let mut output = BTreeMap::new();
+        visit(base, base, locks, &mut output);
+        output
+    }
+
+    struct ReplacedLock {
+        // Both Storage objects keep their real exclusive locks throughout repair.
+        _second: Storage,
+        original: Identity,
+        replacement: Identity,
+        canonical: PathBuf,
+        retired: PathBuf,
+        displaced: PathBuf,
+    }
+
+    impl ReplacedLock {
+        fn install(storage: &Storage) -> Self {
+            let canonical = storage.dir.join("app.lock");
+            let original = identity(&canonical);
+            let retired = storage.dir.join("retired-app.lock");
+            let displaced = storage.dir.join("second-app.lock");
+            fs::rename(&canonical, &retired).expect(
+                "FIXTURE_FAILURE: same-parent rename with the original exclusive lock alive",
+            );
+            assert_eq!(identity(&retired), original);
+            let second = Storage::at(storage.dir.clone()).expect(
+                "FIXTURE_FAILURE: a second Storage must acquire the new canonical exclusive lock",
+            );
+            let replacement = identity(&canonical);
+            assert_ne!(
+                replacement, original,
+                "FIXTURE_FAILURE: two distinct live lock files"
+            );
+            eprintln!("PI2_LC_LOCK_REPLACED:same_parent=true;old_lock_alive=true;new_exclusive_lock_acquired=true");
+            Self {
+                _second: second,
+                original,
+                replacement,
+                canonical,
+                retired,
+                displaced,
+            }
+        }
+
+        fn ids(&self) -> [Identity; 2] {
+            [self.original, self.replacement]
+        }
+
+        fn restore(&self) {
+            fs::rename(&self.canonical, &self.displaced)
+                .expect("FIXTURE_FAILURE: move second locked file without closing it");
+            fs::rename(&self.retired, &self.canonical).expect(
+                "FIXTURE_FAILURE: restore original canonical lock without closing either lock",
+            );
+            assert_eq!(identity(&self.canonical), self.original);
+            assert_eq!(identity(&self.displaced), self.replacement);
+            eprintln!("PI2_LC_LOCK_RESTORED:both_exclusive_locks_alive=true;original_identity_restored=true");
+        }
+    }
+
+    #[test]
+    fn lc01_same_parent_rename_and_new_exclusive_lock_refuse_old_storage_observation() {
+        isolated("store::i3_pi2_lock_cwd_tests::lc01_same_parent_rename_and_new_exclusive_lock_refuse_old_storage_observation", || {
+            let temp = Temp::new();
+            let storage = fixture(&temp, 15);
+            let guard = acquire_progress_write().unwrap();
+            let changed = ReplacedLock::install(&storage);
+            let injected = ledger_for_locks(&temp.root, &changed.ids());
+            observe_restore_target_under_guard(&changed._second, &guard).unwrap().recheck().unwrap();
+            let old_rejected = observe_restore_target_under_guard(&storage, &guard).is_err();
+            assert_eq!(ledger_for_locks(&temp.root, &changed.ids()), injected);
+            changed.restore();
+            let repaired = ledger_for_locks(&temp.root, &changed.ids());
+            observe_restore_target_under_guard(&storage, &guard).unwrap().recheck().unwrap();
+            assert_eq!(ledger_for_locks(&temp.root, &changed.ids()), repaired);
+            assert!(old_rejected, "a matching parent does not authorize a renamed live lock");
+            assert_eq!(guard.ensure_writable(), Ok(()));
+        });
+    }
+
+    fn exercise_lock_replacement(query_fails: Option<bool>) {
+        let temp = Temp::new();
+        let storage = fixture(&temp, 15);
+        let guard = acquire_progress_write().unwrap();
+        let target = observe_restore_target_under_guard(&storage, &guard).unwrap();
+        let mut changed = None;
+        let mut injected = None;
+        let mut calls = 0;
+        let result = if let Some(query_fails) = query_fails {
+            restore_available_bytes_with(&target, |path| {
+                calls += 1;
+                let available = external_destination_windows::available_on_directory(path)
+                    .expect("FIXTURE_FAILURE: real capacity query before same-parent lock rename");
+                changed = Some(ReplacedLock::install(&storage));
+                injected = Some(ledger_for_locks(
+                    &temp.root,
+                    &changed.as_ref().unwrap().ids(),
+                ));
+                if query_fails {
+                    Err(io::Error::other(
+                        "LC synthetic query error after lock rename",
+                    ))
+                } else {
+                    Ok(available)
+                }
+            })
+            .map(|_| ())
+        } else {
+            changed = Some(ReplacedLock::install(&storage));
+            injected = Some(ledger_for_locks(
+                &temp.root,
+                &changed.as_ref().unwrap().ids(),
+            ));
+            restore_available_bytes_with(&target, |_| {
+                calls += 1;
+                Ok(1)
+            })
+            .map(|_| ())
+        };
+        let changed = changed.unwrap();
+        assert_eq!(
+            ledger_for_locks(&temp.root, &changed.ids()),
+            injected.unwrap()
+        );
+        changed.restore();
+        let repaired = ledger_for_locks(&temp.root, &changed.ids());
+        assert!(
+            result.is_err(),
+            "renamed lock must invalidate before returning a capacity result"
+        );
+        assert_eq!(calls, usize::from(query_fails.is_some()));
+        assert_revoked(&target);
+        observe_restore_target_under_guard(&storage, &guard)
+            .unwrap()
+            .recheck()
+            .unwrap();
+        assert_eq!(ledger_for_locks(&temp.root, &changed.ids()), repaired);
+        assert_eq!(guard.ensure_writable(), Ok(()));
+    }
+
+    #[test]
+    fn lc02_renamed_lock_precheck_skips_query_and_remains_revoked_after_repair() {
+        isolated("store::i3_pi2_lock_cwd_tests::lc02_renamed_lock_precheck_skips_query_and_remains_revoked_after_repair", || exercise_lock_replacement(None));
+    }
+
+    #[test]
+    fn lc03_query_ok_after_real_lock_rename_and_relock_permanently_revokes() {
+        isolated("store::i3_pi2_lock_cwd_tests::lc03_query_ok_after_real_lock_rename_and_relock_permanently_revokes", || exercise_lock_replacement(Some(false)));
+    }
+
+    #[test]
+    fn lc04_query_err_after_real_lock_rename_and_relock_permanently_revokes() {
+        isolated("store::i3_pi2_lock_cwd_tests::lc04_query_err_after_real_lock_rename_and_relock_permanently_revokes", || exercise_lock_replacement(Some(true)));
+    }
+
+    fn reject_canonical_leaf(kind: &str) {
+        let mut temp = Temp::new();
+        let storage = fixture(&temp, 15);
+        let canonical = storage.dir.join("app.lock");
+        let original = identity(&canonical);
+        let guard = acquire_progress_write().unwrap();
+        let target = observe_restore_target_under_guard(&storage, &guard).unwrap();
+        let retired = storage.dir.join("retired-app.lock");
+        fs::rename(&canonical, &retired)
+            .expect("FIXTURE_FAILURE: same-parent live-lock rename for canonical-leaf fixture");
+        assert_eq!(identity(&retired), original);
+        match kind {
+            "missing" => {}
+            "file" => {
+                fs::write(&canonical, b"new canonical file must survive").unwrap();
+            }
+            "directory" => {
+                fs::create_dir(&canonical).unwrap();
+            }
+            "junction" => {
+                let donor = temp.root.join("junction-donor");
+                fs::create_dir(&donor).unwrap();
+                fs::write(donor.join("sentinel"), b"preserved junction target").unwrap();
+                temp.junction(&canonical, &donor);
+            }
+            "hardlink" => {
+                let donor = temp.root.join("hardlink-donor");
+                fs::write(&donor, b"shared canonical bytes").unwrap();
+                fs::hard_link(&donor, &canonical)
+                    .expect("FIXTURE_FAILURE: real canonical hardlink");
+                assert_eq!(identity(&donor), identity(&canonical));
+            }
+            _ => unreachable!(),
+        }
+        let injected = ledger_for_locks(&temp.root, &[original]);
+        let new_rejected = observe_restore_target_under_guard(&storage, &guard).is_err();
+        let calls = Cell::new(0);
+        let old_rejected = restore_available_bytes_with(&target, |_| {
+            calls.set(calls.get() + 1);
+            Ok(1)
+        })
+        .is_err();
+        assert_eq!(ledger_for_locks(&temp.root, &[original]), injected);
+        assert!(
+            new_rejected,
+            "canonical leaf must refuse acquisition: {kind}"
+        );
+        assert!(
+            old_rejected,
+            "canonical leaf must revoke the old token: {kind}"
+        );
+        assert_eq!(calls.get(), 0);
+        assert_revoked(&target);
+        assert_eq!(guard.ensure_writable(), Ok(()));
+    }
+
+    #[test]
+    fn lc05_missing_canonical_leaf_refuses_acquisition_and_old_token() {
+        isolated("store::i3_pi2_lock_cwd_tests::lc05_missing_canonical_leaf_refuses_acquisition_and_old_token", || reject_canonical_leaf("missing"));
+    }
+
+    #[test]
+    fn lc06_different_canonical_file_refuses_acquisition_and_old_token() {
+        isolated("store::i3_pi2_lock_cwd_tests::lc06_different_canonical_file_refuses_acquisition_and_old_token", || reject_canonical_leaf("file"));
+    }
+
+    #[test]
+    fn lc07_canonical_directory_refuses_acquisition_and_old_token() {
+        isolated("store::i3_pi2_lock_cwd_tests::lc07_canonical_directory_refuses_acquisition_and_old_token", || reject_canonical_leaf("directory"));
+    }
+
+    #[test]
+    fn lc08_canonical_junction_refuses_acquisition_and_old_token() {
+        isolated("store::i3_pi2_lock_cwd_tests::lc08_canonical_junction_refuses_acquisition_and_old_token", || reject_canonical_leaf("junction"));
+    }
+
+    #[test]
+    fn lc09_canonical_hardlink_refuses_acquisition_and_old_token() {
+        isolated("store::i3_pi2_lock_cwd_tests::lc09_canonical_hardlink_refuses_acquisition_and_old_token", || reject_canonical_leaf("hardlink"));
+    }
+
+    struct CwdRestore(PathBuf);
+    impl Drop for CwdRestore {
+        fn drop(&mut self) {
+            if let Err(error) = std::env::set_current_dir(&self.0) {
+                eprintln!("FIXTURE_FAILURE: restore isolated child CWD: {error}");
+                if !std::thread::panicking() {
+                    panic!("FIXTURE_FAILURE: CWD restoration");
+                }
+            }
+        }
+    }
+
+    fn cwd_fixture(
+        temp: &Temp,
+        relative: bool,
+    ) -> (CwdRestore, Storage, Storage, PathBuf, PathBuf) {
+        let a = temp.root.join("A");
+        let b = temp.root.join("B");
+        fs::create_dir(&a).unwrap();
+        fs::create_dir(&b).unwrap();
+        let restore = CwdRestore(std::env::current_dir().unwrap());
+        std::env::set_current_dir(&a).expect("FIXTURE_FAILURE: set isolated CWD A");
+        let input = if relative {
+            PathBuf::from("host")
+        } else {
+            a.join("host")
+        };
+        let storage = Storage::at(input).expect("FIXTURE_FAILURE: original Storage A/host");
+        let peer =
+            Storage::at(b.join("host")).expect("FIXTURE_FAILURE: independent Storage B/host");
+        for root in [a.join("host"), b.join("host")] {
+            fs::write(
+                root.join("sentinel"),
+                b"same synthetic contents in both hosts",
+            )
+            .unwrap();
+        }
+        assert_eq!(
+            fs::read(a.join("host/sentinel")).unwrap(),
+            fs::read(b.join("host/sentinel")).unwrap()
+        );
+        assert_ne!(identity(&a.join("host")), identity(&b.join("host")));
+        (restore, storage, peer, a, b)
+    }
+
+    #[test]
+    fn lc11_relative_root_without_cwd_change_preserves_query_ok_and_err_retry() {
+        isolated("store::i3_pi2_lock_cwd_tests::lc11_relative_root_without_cwd_change_preserves_query_ok_and_err_retry", || {
+            for query_fails in [false, true] {
+                let temp = Temp::new();
+                let (_cwd, storage, _peer, a, b) = cwd_fixture(&temp, true);
+                let ids = [identity(&a.join("host/app.lock")), identity(&b.join("host/app.lock"))];
+                let before = ledger_for_locks(&temp.root, &ids);
+                let guard = acquire_progress_write().unwrap();
+                let target = observe_restore_target_under_guard(&storage, &guard).unwrap();
+                let mut calls = 0;
+                let mut measured = None;
+                let result = restore_available_bytes_with(&target, |path| {
+                    calls += 1;
+                    assert_eq!(identity(path), identity(&a.join("host")));
+                    let value = external_destination_windows::available_on_directory(path)
+                        .expect("FIXTURE_FAILURE: relative root real capacity query");
+                    measured = Some(value);
+                    if query_fails { Err(io::Error::other("LC unchanged CWD query error")) }
+                    else { Ok(value) }
+                });
+                assert_eq!(calls, 1);
+                if query_fails { assert!(result.unwrap_err().contains("LC unchanged CWD query error")); }
+                else { assert_eq!(Some(result.unwrap()), measured); }
+                target.recheck().unwrap();
+                target.available_bytes().unwrap();
+                assert_eq!(storage.dir, PathBuf::from("host"));
+                assert_eq!(ledger_for_locks(&temp.root, &ids), before);
+                assert_eq!(guard.ensure_writable(), Ok(()));
+            }
+        });
+    }
+
+    fn exercise_cwd_change(relative: bool, query_fails: Option<bool>) {
+        let temp = Temp::new();
+        let (_cwd, storage, _peer, a, b) = cwd_fixture(&temp, relative);
+        let original_input = storage.dir.clone();
+        let ids = [
+            identity(&a.join("host/app.lock")),
+            identity(&b.join("host/app.lock")),
+        ];
+        let before = ledger_for_locks(&temp.root, &ids);
+        let guard = acquire_progress_write().unwrap();
+        let target = observe_restore_target_under_guard(&storage, &guard).unwrap();
+        let mut calls = 0;
+        let mut measured = None;
+        let result = if let Some(query_fails) = query_fails {
+            restore_available_bytes_with(&target, |path| {
+                calls += 1;
+                assert_eq!(identity(path), identity(&a.join("host")));
+                let value = external_destination_windows::available_on_directory(path)
+                    .expect("FIXTURE_FAILURE: real capacity query before CWD change");
+                measured = Some(value);
+                std::env::set_current_dir(&b).expect("FIXTURE_FAILURE: move isolated CWD to B");
+                if query_fails {
+                    Err(io::Error::other("LC query error after CWD change"))
+                } else {
+                    Ok(value)
+                }
+            })
+        } else {
+            std::env::set_current_dir(&b).expect("FIXTURE_FAILURE: move isolated CWD to B");
+            target.recheck().map(|()| 0)
+        };
+        assert_eq!(std::env::current_dir().unwrap(), b);
+        let fresh_at_b_rejected = observe_restore_target_under_guard(&storage, &guard).is_err();
+        assert_eq!(ledger_for_locks(&temp.root, &ids), before);
+        std::env::set_current_dir(&a)
+            .expect("FIXTURE_FAILURE: restore CWD A before checking permanent invalidation");
+        assert_eq!(calls, usize::from(query_fails.is_some()));
+        if relative {
+            assert!(
+                result.is_err(),
+                "relative Storage cannot outlive its captured CWD"
+            );
+            assert!(
+                fresh_at_b_rejected,
+                "new preview must not adopt B/host using A's lock"
+            );
+            assert_revoked(&target);
+        } else {
+            assert!(
+                !fresh_at_b_rejected,
+                "absolute Storage must not depend on unrelated CWD"
+            );
+            match query_fails {
+                Some(true) => assert!(result
+                    .unwrap_err()
+                    .contains("LC query error after CWD change")),
+                Some(false) => assert_eq!(Some(result.unwrap()), measured),
+                None => assert_eq!(result.unwrap(), 0),
+            }
+            target.recheck().unwrap();
+            target.available_bytes().unwrap();
+        }
+        observe_restore_target_under_guard(&storage, &guard)
+            .unwrap()
+            .recheck()
+            .unwrap();
+        assert_eq!(storage.dir, original_input);
+        assert_eq!(ledger_for_locks(&temp.root, &ids), before);
+        assert_eq!(guard.ensure_writable(), Ok(()));
+        eprintln!("PI2_LC_CWD_COMPLETE:relative={relative};query={query_fails:?};calls={calls};cwd_restored=true;tree_unchanged=true");
+    }
+
+    #[test]
+    fn lc12_relative_root_cwd_change_revokes_old_token_and_refuses_new_preview() {
+        isolated("store::i3_pi2_lock_cwd_tests::lc12_relative_root_cwd_change_revokes_old_token_and_refuses_new_preview", || exercise_cwd_change(true, None));
+    }
+
+    #[test]
+    fn lc13_relative_root_query_ok_cwd_change_permanently_revokes() {
+        isolated("store::i3_pi2_lock_cwd_tests::lc13_relative_root_query_ok_cwd_change_permanently_revokes", || exercise_cwd_change(true, Some(false)));
+    }
+
+    #[test]
+    fn lc14_relative_root_query_err_cwd_change_permanently_revokes() {
+        isolated("store::i3_pi2_lock_cwd_tests::lc14_relative_root_query_err_cwd_change_permanently_revokes", || exercise_cwd_change(true, Some(true)));
+    }
+
+    #[test]
+    fn lc15_absolute_root_ignores_unrelated_cwd_change_and_query_ok() {
+        isolated("store::i3_pi2_lock_cwd_tests::lc15_absolute_root_ignores_unrelated_cwd_change_and_query_ok", || {
+            exercise_cwd_change(false, None);
+            exercise_cwd_change(false, Some(false));
+        });
+    }
+
+    #[test]
+    fn lc16_absolute_root_query_err_after_cwd_change_allows_retry() {
+        isolated("store::i3_pi2_lock_cwd_tests::lc16_absolute_root_query_err_after_cwd_change_allows_retry", || exercise_cwd_change(false, Some(true)));
+    }
+}
+
+#[cfg(all(test, windows, feature = "early-trial"))]
+mod i3_pi2_early_trial_tests {
+    use super::*;
+    use crate::store::i2_gate_tests::Temp;
+    use crate::store::i3_ed_tests::isolated;
+    use crate::store::i3_pi2_fixtures::ledger;
+
+    #[test]
+    fn pi2_14_early_trial_build_refuses_open_and_explicit_storage() {
+        isolated("store::i3_pi2_early_trial_tests::pi2_14_early_trial_build_refuses_open_and_explicit_storage", || {
+            let temp = Temp::new();
+            let trial = Storage::open().expect("FIXTURE_FAILURE: isolated real early-trial open");
+            let explicit = Storage::at(temp.root.join("explicit-host"))
+                .expect("FIXTURE_FAILURE: isolated explicit Storage with real app.lock");
+            assert!(trial.early_trial);
+            assert!(!explicit.early_trial);
+            let guard = acquire_progress_write().unwrap();
+            let before_trial = ledger(&trial.dir);
+            let before_explicit = ledger(&temp.root);
+            assert!(observe_restore_target_under_guard(&trial, &guard).is_err());
+            assert!(observe_restore_target_under_guard(&explicit, &guard).is_err(),
+                "the entire early-trial build refuses tokens, including Storage::at");
+            assert_eq!(ledger(&trial.dir), before_trial);
+            assert_eq!(ledger(&temp.root), before_explicit);
+            assert_eq!(guard.ensure_writable(), Ok(()));
+        });
     }
 }
 
