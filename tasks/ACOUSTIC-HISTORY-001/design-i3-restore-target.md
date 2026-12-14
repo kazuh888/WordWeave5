@@ -223,3 +223,49 @@ identity・型・観測不能・検証済み内容seal不一致は既定どお�
 独立作者はstore.rs専用cfg(test)からcheck_media_withの正常/安全な欠損/AfterRead同identity改変Ok・Err/無変更Errを直接呼ぶ。Windows adapter内専用cfg(test)はshared readとfile stepのnative到達、12点の正確なpath、Before Errのaction/After0、native Err時のAfter1、作成handle採用・非採用と恒久失効を確認する。publish既存leafとcheck_mediaの両方が同じAfterRead再読bodyへ通る証拠を残す。fixtureの変更直後をledger基準として追加write/cleanup0を判定し、通常readが通らないfixtureを改変検出成功へ数えない。
 
 追加所有・公開APIは不要である。追加Pre後もP-I2所有返却/独立Postと既定開始条件を待ち、作者→最小API→独立RED→実装→runner/Postを維持する。本追補では本体/試験の変更・実行・git書込を行っていない。usage/model実行metadataは未取得である。
+
+## 8. P-I3限定訂正：保持identityと実readonly openの直接照合
+
+2026-12-15、designer指定 `gpt-6-astra/high`。HEAD `8eed72b`、作業中src/store.rs SHA-256 `9D80BF9F18E1D7739EFE916463ACE8554170CE6C5AA3B11FBB9A5CAE6E2A8202` の固定本体を静的照合した。親・独立PostのP2は同一である。現read_observed_restore_leafと新規publishの公開後readbackは、外側で保持Aを前後検査する一方、内側read_restore_leaf_withで実openしたBをAへ直接照合していない。同名・同内容で外側A→内側B→外側Aとなると、各範囲内のpath/handle一致とexact bytesだけでは欠落を補えない。§7以前の署名・12点・既存試験を維持し、以下を追加Preへ返す。訂正の所有は引き続きsrc/store.rs一本である。
+
+### 8.1 必須条件付きshared body
+
+Windows adapter内privateに次を追加する。既存read_restore_leaf_withの署名は残すが、そのbodyを下記へ一本化する。新bodyはidentity条件を省略できず、open差替え口も実際の本体にだけ置く。productionのopen引数は常に既存open_restore_read_atであり、公開API、global hook、試験専用の別読取bodyは作らない。
+
+```rust
+enum RestoreReadIdentity { Held(Fingerprint), ContentOnly }
+fn read_restore_leaf_bound_with<F, O>(
+    target: &RestoreTarget<'_, '_>, parent: &BoundEntry, leaf: &OsStr,
+    expected: &[u8], identity: RestoreReadIdentity,
+    observer: &mut F, open: O,
+) -> Result<(), String>
+where F: FnMut(RestoreIoPoint, &Path) -> io::Result<()>,
+      O: FnOnce(&File, &OsStr) -> io::Result<File>;
+```
+
+| 呼出し元 | 必須identity / 保持期間 |
+| --- | --- |
+| read_observed_restore_leaf（check_media、既存media/history publish共通） | Held(observed.fingerprintのSome値)。None/handleなしは失効Err。元Observationと属性handleを外側後検査完了まで保持し、open時に観測した値へ期待値を差し替えない |
+| 新規media/history/memoryのnative rename成功後 | Held(entry.fingerprint)。実FILE_CREATE由来の局所entry.handleを従来どおり保持する。rename stepの結果Ok/Err双方に適用し、Err後のreadbackも同じ条件＋no-op observerを渡す |
+| memory seal完了後のrecheck_restore_memory | 既存read_restore_leaf_withがContentOnly＋open_restore_read_atで委譲する。完了済みsealのcap/hash/length/固定名・保持backups検査は先に行う。過去file IDをsealへ追加しない |
+
+旧read_restore_leaf_withを既存leaf・初回公開後照合の代用には使わない。旧署名を直接呼ぶ既存private試験は維持し、identityの追加受入は下記new helperに追加する。Heldは保持元のfingerprintのコピーだけであり、元handleの寿命を短縮しない。
+
+順序はtarget/保持parentの既存前検査→open(parent.handle, leaf)を一度→open結果の保持とtarget後検査→成功した**そのFile**のfingerprint取得→通常file/非reparse/links=1検査→Heldなら期待fingerprintとの完全一致→同じFileをBoundEntryに採用してpath/handle検査→既存BeforeRead/初回exact比較/AfterRead/同一handle再読と全後検査である。ContentOnlyも通常file等の検査と当該読取中のidentity維持を省かない。直接一致検査を別のpath観測や別openのfingerprintで代替しない。新しく採用したentryのfingerprintもその成功Fileから得た同じ値でなければならない。
+
+fingerprint取得不能・型違反・Held不一致は既存restore_checkedを通じて恒久失効し、BeforeRead/AfterRead・exact read・再openを行わない。open自体のErrも従来どおり失効する。既存のidentity/内容後検査、AfterRead Err時の同handle再読、外側Observation/公開状態の後検査は残す。安全な単独observer Errは既存規則のままであるが、実openの不一致を検出した場合は保持中のobserver/native結果がOk/Errのいずれでも失効を優先する。pathをAへ戻しても同tokenは復活しない。追加write、元に戻す処理、temp/公開物cleanupは行わず、memoryのcompleteはrename stepとHeld readbackの両方が成功した場合だけ立つ。
+
+### 8.2 実open地点の最小seamと独立oracle
+
+追加private open引数は戻すFileを検査せず採用するための口ではない。通常と同じshared body内の、保持parent前検査後・実readonly openの一箇所だけを制御する。Windows adapter専用cfg(test)から、実AのObservationまたは実作成/公開entryを保持したまま、そのfingerprintをHeldへ渡す。open closureは同じparent/leafを受け、Aを別名へ実rename→同内容・別identityのBをそのleaf名へ実rename→**既存open_restore_read_at(parent, leaf)**を一度実行してFileを返す。Bを正規名のまま内側検査終了まで置き、戻った後にfixture側でBを退避しAを正規名へ戻す。sleep、競合thread、OS拒否の握り潰し、fingerprintの捏造は使わない。
+
+この内側fixtureではBの通常file/links/parent/path/exact bytesは全て有効なので、Held比較を欠くbodyならBのreadが成功する。Aへ早く戻してpath照合だけで失敗させるfixtureにはしない。Aの保持handleを通して実renameが成立し、Bを実readonly openできたことを先にassertする。不成立はfixture failureであり拒否PASSに数えない。独立FileIdInfo照会でA≠B・returned File=Bを確認し、期待値Aは保持元から渡されたままであること、Held不一致でreadイベント0、復帰A後もtoken失効を検証する。fixtureの実rename以外のwrite/cleanupは0である。
+
+| 追加受入 | 独立証拠と既存試験の分担 |
+| --- | --- |
+| 元Observationとの直結 | check_mediaと既存media/history publishがread_observed_restore_leaf経由で元Some fingerprintを渡すことをcall siteで静的照合し、上記Observation保持fixtureで実open Bの拒否を実測する。既存正常/欠損/AfterRead改変の試験はそのまま通す |
+| 公開entryとの直結 | 実temp write/sync/native renameで得たentryを保持し、上記公開entry fixtureを実施する。rename observer Okと、native rename成功＋observer Errの二経路が同じHeld値を渡すことを照合する。Err経路のno-op readbackをcontent-onlyへ落とさない。media/history/memoryの既存publish到達試験と接合する |
+| Ok/Errと恒久失効 | read observerがOkを返すcase、呼ばれればErrを返すcaseを分け、不一致検出では両方ともcallback0・失効をassertする。公開後observer Errを既に保持しているcaseでも不一致後は失効する。A復帰後の再check/publish/memoryは拒否され、fixture復帰直後ledgerから追加write/cleanup0を確認する |
+| 正常対照とmemory境界 | 同じAを返すHeldは従来の2 readイベント・exact再読を通る。ContentOnlyは同じbackups内の同内容別file Bを許可する既存pi3_26を維持し、初回memory readbackのHeld不一致はcomplete=falseのまま拒否する。backups自体の差替え・違うbytes・readonly拒否等の既存試験は緩めない |
+
+全外側A→内側B→外側Aの非同期競合を実時間で再現したと主張しない。独立oracleは、外側が保持する実Aとshared bodyの実open Bを直接比較する欠落分岐、同じcall siteでの期待値受渡し、復帰後の恒久失効を分けて証明する。初回open Fileと読むFileの同一性、Err後の後検査/再読、readonly access/share、no cleanup、memory完了後のfile handle解放は一切弱めない。追加Pre→作者の限定回帰→独立RED→実装→runner/Postの既定gateを維持する。本追補は設計のみであり、本体・試験編集/実行・Git書込・委譲はしていない。

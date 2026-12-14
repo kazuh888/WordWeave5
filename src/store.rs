@@ -2475,6 +2475,160 @@ impl RestoreTarget<'_, '_> {
     }
 }
 
+impl RestoreTarget<'_, '_> {
+    pub(crate) fn publish_history(
+        &mut self,
+        reference: &practice_history::BlobRef,
+        bytes: &[u8],
+    ) -> Result<(), String> {
+        publish_restore_leaf_with(
+            self,
+            RestoreLeaf::History(reference),
+            bytes,
+            chrono::Utc::now().timestamp_nanos_opt(),
+            &mut |_, _| Ok(()),
+        )
+    }
+
+    pub(crate) fn publish_media(
+        &mut self,
+        reference: &crate::assets::AssetRef,
+        bytes: &[u8],
+    ) -> Result<(), String> {
+        publish_restore_leaf_with(
+            self,
+            RestoreLeaf::Media(reference),
+            bytes,
+            chrono::Utc::now().timestamp_nanos_opt(),
+            &mut |_, _| Ok(()),
+        )
+    }
+
+    pub(crate) fn preserve_memory(&mut self, bytes: &[u8]) -> Result<(), String> {
+        publish_restore_leaf_with(
+            self,
+            RestoreLeaf::Memory,
+            bytes,
+            chrono::Utc::now().timestamp_nanos_opt(),
+            &mut |_, _| Ok(()),
+        )
+    }
+
+    pub(crate) fn recheck_memory(&self, expected: &[u8]) -> Result<(), String> {
+        self.recheck()?;
+        #[cfg(all(windows, not(feature = "early-trial")))]
+        {
+            external_destination_windows::recheck_restore_memory(self, expected)
+        }
+        #[cfg(any(not(windows), feature = "early-trial"))]
+        {
+            let _ = expected;
+            Err("この環境では復元先を利用できません。".into())
+        }
+    }
+
+    pub(crate) fn check_media(
+        &self,
+        reference: &crate::assets::AssetRef,
+        expected: &[u8],
+    ) -> Result<bool, String> {
+        check_media_with(self, reference, expected, &mut |_, _| Ok(()))
+    }
+}
+
+enum RestoreIoPoint {
+    BeforeDirectoryCreate,
+    AfterDirectoryCreate,
+    BeforeTempCreate,
+    AfterTempCreate,
+    BeforeWrite,
+    AfterWrite,
+    BeforeSync,
+    AfterSync,
+    BeforeRename,
+    AfterRename,
+    BeforeRead,
+    AfterRead,
+}
+
+enum RestoreLeaf<'a> {
+    Media(&'a crate::assets::AssetRef),
+    History(&'a practice_history::BlobRef),
+    Memory,
+}
+
+fn validate_restore_memory(bytes: &[u8]) -> Result<(), String> {
+    if bytes.is_empty() || bytes.len() as u64 > crate::commit::PROGRESS_LIMIT {
+        return Err("復元前の学習状態のサイズが不正です。".into());
+    }
+    Ok(())
+}
+
+fn publish_restore_leaf_with<F>(
+    target: &mut RestoreTarget<'_, '_>,
+    leaf: RestoreLeaf<'_>,
+    bytes: &[u8],
+    stamp: Option<i64>,
+    observer: &mut F,
+) -> Result<(), String>
+where
+    F: FnMut(RestoreIoPoint, &Path) -> std::io::Result<()>,
+{
+    target.recheck()?;
+    let input = match &leaf {
+        RestoreLeaf::Media(reference) => crate::assets::validate_asset_bytes(reference, bytes),
+        RestoreLeaf::History(reference) => reference
+            .validate()
+            .map_err(|_| "履歴の参照が不正です。".to_owned())
+            .and_then(|()| {
+                crate::assets::validate_asset_bytes(
+                    &crate::assets::AssetRef {
+                        id: reference.sha256.as_str().to_owned(),
+                        kind: crate::assets::AssetKind::FileBlob,
+                        bytes: reference.bytes,
+                    },
+                    bytes,
+                )
+            }),
+        RestoreLeaf::Memory => validate_restore_memory(bytes),
+    };
+    target.recheck()?;
+    input?;
+    #[cfg(all(windows, not(feature = "early-trial")))]
+    {
+        external_destination_windows::publish_restore_leaf(target, leaf, bytes, stamp, observer)
+    }
+    #[cfg(any(not(windows), feature = "early-trial"))]
+    {
+        let _ = (leaf, stamp, observer);
+        Err("この環境では復元先を利用できません。".into())
+    }
+}
+
+fn check_media_with<F>(
+    target: &RestoreTarget<'_, '_>,
+    reference: &crate::assets::AssetRef,
+    expected: &[u8],
+    observer: &mut F,
+) -> Result<bool, String>
+where
+    F: FnMut(RestoreIoPoint, &Path) -> std::io::Result<()>,
+{
+    target.recheck()?;
+    let input = crate::assets::validate_asset_bytes(reference, expected);
+    target.recheck()?;
+    input?;
+    #[cfg(all(windows, not(feature = "early-trial")))]
+    {
+        external_destination_windows::check_restore_media(target, reference, expected, observer)
+    }
+    #[cfg(any(not(windows), feature = "early-trial"))]
+    {
+        let _ = observer;
+        Err("この環境では復元先を利用できません。".into())
+    }
+}
+
 fn check_restore_access(guard: &ProgressWriteGuard, root: &Path) -> Result<(), String> {
     guard
         .ensure_writable()
@@ -3316,6 +3470,696 @@ mod external_destination_windows {
         }
     }
 
+    fn open_restore_read_at(parent: &File, leaf: &OsStr) -> std::io::Result<File> {
+        let mut name = native_leaf(leaf)?;
+        let length = native_name_bytes(&name)?;
+        let mut unicode = UnicodeString {
+            length,
+            maximum_length: length,
+            buffer: name.as_mut_ptr(),
+        };
+        let mut attributes = ObjectAttributes {
+            length: std::mem::size_of::<ObjectAttributes>() as u32,
+            root_directory: parent.as_raw_handle(),
+            object_name: &mut unicode,
+            attributes: 0x40,
+            security_descriptor: std::ptr::null_mut(),
+            security_quality_of_service: std::ptr::null_mut(),
+        };
+        let mut status = IoStatusBlock {
+            status: IoStatus { status: 0x103 },
+            information: 0,
+        };
+        let mut handle = std::ptr::null_mut();
+        // SAFETY: counted leaf, parent and ABI buffers remain live until synchronous completion.
+        let raw = unsafe {
+            NtCreateFile(
+                &mut handle,
+                0x0010_0081, // READ_DATA | READ_ATTRIBUTES | SYNCHRONIZE
+                &mut attributes,
+                &mut status,
+                std::ptr::null(),
+                0,
+                7,
+                1,           // FILE_OPEN
+                0x0020_0060, // OPEN_REPARSE_POINT | NON_DIRECTORY_FILE | SYNCHRONOUS_IO_NONALERT
+                std::ptr::null(),
+                0,
+            )
+        };
+        let file = if raw >= 0 && !handle.is_null() && handle as isize != -1 {
+            // SAFETY: this successful native open transferred one owned handle.
+            Some(unsafe { File::from_raw_handle(handle) })
+        } else {
+            None
+        };
+        // SAFETY: the status arm was initialized and used by the synchronous call.
+        let completion = unsafe { status.status.status };
+        if raw != 0 || completion != 0 || status.information != 1 {
+            return Err(std::io::Error::other(format!(
+                "復元先の読取に失敗しました: NTSTATUS=0x{:08X}, completion=0x{:08X}",
+                raw as u32, completion as u32,
+            )));
+        }
+        let file = file.ok_or_else(|| io_path_error(Error::IdentityUnavailable))?;
+        let fingerprint = fingerprint_handle(&file).map_err(io_path_error)?;
+        if fingerprint.directory || fingerprint.links != 1 {
+            return Err(io_path_error(Error::UnsafePath));
+        }
+        Ok(file)
+    }
+
+    fn restore_checked<T>(
+        target: &RestoreTarget<'_, '_>,
+        result: Result<T, String>,
+    ) -> Result<T, String> {
+        if result.is_err() {
+            target.state.invalid.set(true);
+        }
+        result
+    }
+
+    fn restore_parent<'a, 's, 'g>(
+        target: &'a RestoreTarget<'s, 'g>,
+        path: &Path,
+    ) -> Result<&'a BoundEntry, String> {
+        restore_checked(
+            target,
+            target
+                .state
+                .directories
+                .iter()
+                .find(|entry| entry.path == path)
+                .ok_or_else(|| Error::Changed.message()),
+        )
+    }
+
+    fn check_restore_entry(
+        target: &RestoreTarget<'_, '_>,
+        entry: &BoundEntry,
+        path: &Path,
+    ) -> Result<(), String> {
+        target.recheck()?;
+        let result = entry.check_at(path);
+        target.recheck()?;
+        restore_checked(target, result.map_err(Error::message))
+    }
+
+    fn observe_restore_leaf(
+        target: &RestoreTarget<'_, '_>,
+        path: &Path,
+    ) -> Result<Observation, String> {
+        target.recheck()?;
+        let result = observe(path);
+        target.recheck()?;
+        restore_checked(target, result.map_err(Error::message))
+    }
+
+    fn check_restore_observation(
+        target: &RestoreTarget<'_, '_>,
+        prior: &Observation,
+    ) -> Result<(), String> {
+        target.recheck()?;
+        let result = check_restore_observation_identity(prior);
+        target.recheck()?;
+        restore_checked(target, result.map_err(Error::message))
+    }
+
+    fn read_restore_exact(file: &File, expected: &[u8]) -> std::io::Result<()> {
+        use std::io::{Read, Seek, SeekFrom};
+        let mut reader = file;
+        reader.seek(SeekFrom::Start(0))?;
+        if reader.metadata()?.len() != expected.len() as u64 {
+            return Err(io_path_error(Error::Changed));
+        }
+        let mut buffer = [0u8; 64 * 1024];
+        for chunk in expected.chunks(buffer.len()) {
+            reader.read_exact(&mut buffer[..chunk.len()])?;
+            if &buffer[..chunk.len()] != chunk {
+                return Err(io_path_error(Error::Changed));
+            }
+        }
+        if reader.read(&mut buffer[..1])? != 0 {
+            return Err(io_path_error(Error::Changed));
+        }
+        Ok(())
+    }
+
+    enum RestoreReadIdentity {
+        Held(Fingerprint),
+        ContentOnly,
+    }
+
+    fn read_restore_leaf_with<F>(
+        target: &RestoreTarget<'_, '_>,
+        parent: &BoundEntry,
+        leaf: &OsStr,
+        expected: &[u8],
+        observer: &mut F,
+    ) -> Result<(), String>
+    where
+        F: FnMut(RestoreIoPoint, &Path) -> std::io::Result<()>,
+    {
+        read_restore_leaf_bound_with(
+            target,
+            parent,
+            leaf,
+            expected,
+            RestoreReadIdentity::ContentOnly,
+            observer,
+            open_restore_read_at,
+        )
+    }
+
+    fn read_restore_leaf_bound_with<F, O>(
+        target: &RestoreTarget<'_, '_>,
+        parent: &BoundEntry,
+        leaf: &OsStr,
+        expected: &[u8],
+        identity: RestoreReadIdentity,
+        observer: &mut F,
+        open: O,
+    ) -> Result<(), String>
+    where
+        F: FnMut(RestoreIoPoint, &Path) -> std::io::Result<()>,
+        O: FnOnce(&File, &OsStr) -> std::io::Result<File>,
+    {
+        target.recheck()?;
+        let held = restore_parent(target, &parent.path)?;
+        restore_checked(
+            target,
+            if held.fingerprint == parent.fingerprint {
+                Ok(())
+            } else {
+                Err(Error::Changed.message())
+            },
+        )?;
+        check_restore_entry(target, parent, &parent.path)?;
+        let opened = open(&parent.handle, leaf);
+        target.recheck()?;
+        let file = restore_checked(target, opened.map_err(|error| error.to_string()))?;
+        let fingerprint =
+            restore_checked(target, fingerprint_handle(&file).map_err(Error::message))?;
+        restore_checked(
+            target,
+            if fingerprint.directory
+                || fingerprint.links != 1
+                || matches!(identity, RestoreReadIdentity::Held(expected) if expected != fingerprint)
+            {
+                Err(Error::Changed.message())
+            } else {
+                Ok(())
+            },
+        )?;
+        let entry = BoundEntry {
+            path: parent.path.join(leaf),
+            fingerprint,
+            handle: file,
+        };
+        check_restore_entry(target, &entry, &entry.path)?;
+        let before = observer(RestoreIoPoint::BeforeRead, &entry.path);
+        check_restore_entry(target, &entry, &entry.path)?;
+        before.map_err(|error| error.to_string())?;
+        let first = read_restore_exact(&entry.handle, expected);
+        let after = observer(RestoreIoPoint::AfterRead, &entry.path);
+        check_restore_entry(target, &entry, &entry.path)?;
+        // Same identity does not imply the same bytes, including after observer Err.
+        let second = read_restore_exact(&entry.handle, expected);
+        check_restore_entry(target, &entry, &entry.path)?;
+        restore_checked(target, first.map_err(|error| error.to_string()))?;
+        restore_checked(target, second.map_err(|error| error.to_string()))?;
+        after.map_err(|error| error.to_string())
+    }
+
+    fn read_observed_restore_leaf<F>(
+        target: &RestoreTarget<'_, '_>,
+        observed: &Observation,
+        expected: &[u8],
+        observer: &mut F,
+    ) -> Result<(), String>
+    where
+        F: FnMut(RestoreIoPoint, &Path) -> std::io::Result<()>,
+    {
+        check_restore_observation(target, observed)?;
+        let fingerprint = restore_checked(
+            target,
+            observed
+                .fingerprint
+                .filter(|_| observed.handle.is_some())
+                .ok_or_else(|| Error::Changed.message()),
+        )?;
+        let parent_path = observed
+            .path
+            .parent()
+            .ok_or_else(|| Error::UnsafePath.message())?;
+        let leaf = observed
+            .path
+            .file_name()
+            .ok_or_else(|| Error::UnsafePath.message())?;
+        let result = read_restore_leaf_bound_with(
+            target,
+            restore_parent(target, parent_path)?,
+            leaf,
+            expected,
+            RestoreReadIdentity::Held(fingerprint),
+            observer,
+            open_restore_read_at,
+        );
+        check_restore_observation(target, observed)?;
+        result
+    }
+
+    pub(super) fn check_restore_media<F>(
+        target: &RestoreTarget<'_, '_>,
+        reference: &crate::assets::AssetRef,
+        expected: &[u8],
+        observer: &mut F,
+    ) -> Result<bool, String>
+    where
+        F: FnMut(RestoreIoPoint, &Path) -> std::io::Result<()>,
+    {
+        let observed = observe_restore_leaf(
+            target,
+            &target
+                .state
+                .path()
+                .join("assets")
+                .join(reference.filename()),
+        )?;
+        if observed.fingerprint.is_none() {
+            check_restore_observation(target, &observed)?;
+            return Ok(false);
+        }
+        read_observed_restore_leaf(target, &observed, expected, observer)?;
+        Ok(true)
+    }
+
+    enum RestoreFilePhase {
+        Write,
+        Sync,
+        Rename,
+    }
+
+    fn check_restore_file_state(
+        target: &RestoreTarget<'_, '_>,
+        entry: &BoundEntry,
+        destination: &Path,
+        published: bool,
+    ) -> Result<(), String> {
+        target.recheck()?;
+        let result = (|| {
+            let parent_path = destination.parent().ok_or(Error::UnsafePath)?;
+            if entry.path.parent() != Some(parent_path) {
+                return Err(Error::UnsafePath);
+            }
+            let parent = target
+                .state
+                .directories
+                .iter()
+                .find(|parent| parent.path == parent_path)
+                .ok_or(Error::Changed)?;
+            parent.check_at(parent_path)?;
+            if published {
+                entry.check_at(destination)?;
+                absent(&entry.path)?;
+            } else {
+                entry.check_at(&entry.path)?;
+                absent(destination)?;
+            }
+            Ok(())
+        })();
+        target.recheck()?;
+        restore_checked(target, result.map_err(Error::message))
+    }
+
+    fn restore_file_step<F, A>(
+        target: &RestoreTarget<'_, '_>,
+        entry: &BoundEntry,
+        destination: &Path,
+        phase: RestoreFilePhase,
+        observer: &mut F,
+        action: A,
+    ) -> Result<(), String>
+    where
+        F: FnMut(RestoreIoPoint, &Path) -> std::io::Result<()>,
+        A: FnOnce(&File) -> std::io::Result<()>,
+    {
+        let (before_point, after_point, rename) = match phase {
+            RestoreFilePhase::Write => (
+                RestoreIoPoint::BeforeWrite,
+                RestoreIoPoint::AfterWrite,
+                false,
+            ),
+            RestoreFilePhase::Sync => {
+                (RestoreIoPoint::BeforeSync, RestoreIoPoint::AfterSync, false)
+            }
+            RestoreFilePhase::Rename => (
+                RestoreIoPoint::BeforeRename,
+                RestoreIoPoint::AfterRename,
+                true,
+            ),
+        };
+        check_restore_file_state(target, entry, destination, false)?;
+        let path = if rename { destination } else { &entry.path };
+        let before = observer(before_point, path);
+        check_restore_file_state(target, entry, destination, false)?;
+        before.map_err(|error| error.to_string())?;
+        let result = action(&entry.handle);
+        let after = observer(after_point, path);
+        check_restore_file_state(target, entry, destination, rename && result.is_ok())?;
+        result.map_err(|error| error.to_string())?;
+        after.map_err(|error| error.to_string())
+    }
+
+    fn adopt_restore_directory(
+        target: &mut RestoreTarget<'_, '_>,
+        relative: &Path,
+        file: File,
+    ) -> Result<(), String> {
+        // The new leaf alone may differ from the captured absence. No other slot can move.
+        let result = (|| {
+            if target.state.invalid.get() {
+                return Err(Error::Changed.message());
+            }
+            target
+                .state
+                .check_storage_path(target.storage)
+                .map_err(Error::message)?;
+            check_restore_access(target.guard, target.state.path())?;
+            let path = target.state.path().join(relative);
+            let original = target
+                .state
+                .original_lock_path
+                .parent()
+                .ok_or_else(|| Error::UnsafePath.message())?
+                .join(relative);
+            let entry = BoundEntry::created(path.clone(), file, true).map_err(Error::message)?;
+            let mut replacements = Vec::new();
+            for (index, prior) in target.state.observations.iter().enumerate() {
+                if prior.path == path || prior.path == original {
+                    if prior.fingerprint.is_some() {
+                        return Err(Error::Changed.message());
+                    }
+                    let next = observe(&prior.path).map_err(Error::message)?;
+                    if next.fingerprint != Some(entry.fingerprint) {
+                        return Err(Error::Changed.message());
+                    }
+                    replacements.push((index, next));
+                } else {
+                    check_restore_observation_identity(prior).map_err(Error::message)?;
+                }
+            }
+            if replacements.len() != 2 {
+                return Err(Error::Changed.message());
+            }
+            for parent in &target.state.directories {
+                parent.check_at(&parent.path).map_err(Error::message)?;
+            }
+            RestoreState::observe_lock(
+                target.storage,
+                target.state.lock_fingerprint,
+                &target.state.original_lock_path,
+                &target.state.expected_lock_path,
+            )
+            .map_err(Error::message)?;
+            entry.check_at(&entry.path).map_err(Error::message)?;
+            check_restore_access(target.guard, target.state.path())?;
+            target
+                .state
+                .check_storage_path(target.storage)
+                .map_err(Error::message)?;
+            Ok((entry, replacements))
+        })();
+        let (entry, replacements) = restore_checked(target, result)?;
+        for (index, observation) in replacements {
+            target.state.observations[index] = observation;
+        }
+        target.state.directories.push(entry);
+        target.recheck()
+    }
+
+    fn check_restore_observation_identity(prior: &Observation) -> Result<(), Error> {
+        recheck_observations(std::slice::from_ref(prior))?;
+        if let Some(handle) = &prior.handle {
+            if Some(fingerprint_handle(handle)?) != prior.fingerprint {
+                return Err(Error::Changed);
+            }
+        }
+        Ok(())
+    }
+
+    fn ensure_restore_directory<F>(
+        target: &mut RestoreTarget<'_, '_>,
+        relative: &Path,
+        observer: &mut F,
+    ) -> Result<(), String>
+    where
+        F: FnMut(RestoreIoPoint, &Path) -> std::io::Result<()>,
+    {
+        target.recheck()?;
+        let path = target.state.path().join(relative);
+        if target
+            .state
+            .directories
+            .iter()
+            .any(|entry| entry.path == path)
+        {
+            return Ok(());
+        }
+        let parent_path = path.parent().ok_or_else(|| Error::UnsafePath.message())?;
+        let parent = restore_parent(target, parent_path)?;
+        let before = observer(RestoreIoPoint::BeforeDirectoryCreate, &path);
+        target.recheck()?;
+        before.map_err(|error| error.to_string())?;
+        let created = create_directory_at(
+            &parent.handle,
+            path.file_name()
+                .ok_or_else(|| Error::UnsafePath.message())?,
+        );
+        let after = observer(RestoreIoPoint::AfterDirectoryCreate, &path);
+        match created {
+            Ok(file) => adopt_restore_directory(target, relative, file)?,
+            Err(error) => {
+                target.recheck()?;
+                return Err(error.to_string());
+            }
+        }
+        after.map_err(|error| error.to_string())
+    }
+
+    fn check_restore_absences(
+        target: &RestoreTarget<'_, '_>,
+        paths: &[&Path],
+    ) -> Result<(), String> {
+        target.recheck()?;
+        let result = paths.iter().try_for_each(|path| absent(path));
+        target.recheck()?;
+        restore_checked(target, result.map_err(Error::message))
+    }
+
+    fn create_restore_temp<F>(
+        target: &RestoreTarget<'_, '_>,
+        parent: &BoundEntry,
+        destination: &Path,
+        stamp: i64,
+        observer: &mut F,
+    ) -> Result<BoundEntry, String>
+    where
+        F: FnMut(RestoreIoPoint, &Path) -> std::io::Result<()>,
+    {
+        let path = parent
+            .path
+            .join(format!(".tmp-restore-{}-{stamp}", std::process::id()));
+        check_restore_absences(target, &[&path, destination])?;
+        let before = observer(RestoreIoPoint::BeforeTempCreate, &path);
+        check_restore_absences(target, &[&path, destination])?;
+        before.map_err(|error| error.to_string())?;
+        let created = create_temp_at(
+            &parent.handle,
+            path.file_name()
+                .ok_or_else(|| Error::UnsafePath.message())?,
+        );
+        let after = observer(RestoreIoPoint::AfterTempCreate, &path);
+        target.recheck()?;
+        let file = match created {
+            Ok(file) => file,
+            Err(error) => {
+                check_restore_absences(target, &[&path, destination])?;
+                return Err(error.to_string());
+            }
+        };
+        let entry = restore_checked(
+            target,
+            BoundEntry::created(path, file, false).map_err(Error::message),
+        )?;
+        check_restore_file_state(target, &entry, destination, false)?;
+        after.map_err(|error| error.to_string())?;
+        Ok(entry)
+    }
+
+    struct MemorySeal {
+        leaf: OsString,
+        sha256: String,
+        bytes: u64,
+        complete: bool,
+    }
+
+    pub(super) fn publish_restore_leaf<F>(
+        target: &mut RestoreTarget<'_, '_>,
+        leaf: RestoreLeaf<'_>,
+        bytes: &[u8],
+        stamp: Option<i64>,
+        observer: &mut F,
+    ) -> Result<(), String>
+    where
+        F: FnMut(RestoreIoPoint, &Path) -> std::io::Result<()>,
+    {
+        target.recheck()?;
+        let memory = matches!(&leaf, RestoreLeaf::Memory);
+        let (relative, name) = match leaf {
+            RestoreLeaf::Media(reference) => ("assets", reference.filename()),
+            RestoreLeaf::History(reference) => (
+                "audio-history/assets",
+                format!("{}.bin", reference.sha256.as_str()),
+            ),
+            RestoreLeaf::Memory => {
+                if target.state.memory.is_some() {
+                    return Err("復元前の学習状態は既に保全を開始しています。".into());
+                }
+                let stamp =
+                    stamp.ok_or_else(|| "保全ファイルの時刻を取得できません。".to_owned())?;
+                (
+                    "backups",
+                    format!(
+                        "progress-memory-before-restore-{}-{stamp}.json",
+                        std::process::id()
+                    ),
+                )
+            }
+        };
+        let destination = target.state.path().join(relative).join(&name);
+        let observed = observe_restore_leaf(target, &destination)?;
+        if observed.fingerprint.is_some() {
+            if memory {
+                return Err("保全先ファイルが既に存在します。".into());
+            }
+            return read_observed_restore_leaf(target, &observed, bytes, observer);
+        }
+        let stamp = stamp.ok_or_else(|| "復元ファイルの時刻を取得できません。".to_owned())?;
+        if memory {
+            let hash = crate::assets::sha256(bytes)?;
+            target.recheck()?;
+            target.state.memory = Some(MemorySeal {
+                leaf: OsString::from(&name),
+                sha256: hash,
+                bytes: bytes.len() as u64,
+                complete: false,
+            });
+        }
+        if relative == "audio-history/assets" {
+            ensure_restore_directory(target, Path::new("audio-history"), observer)?;
+        }
+        ensure_restore_directory(target, Path::new(relative), observer)?;
+        check_restore_observation(target, &observed)?;
+        let parent = restore_parent(
+            target,
+            destination
+                .parent()
+                .ok_or_else(|| Error::UnsafePath.message())?,
+        )?;
+        let entry = create_restore_temp(target, parent, &destination, stamp, observer)?;
+        restore_file_step(
+            target,
+            &entry,
+            &destination,
+            RestoreFilePhase::Write,
+            observer,
+            |file| {
+                let mut writer = file;
+                writer.write_all(bytes)
+            },
+        )?;
+        restore_file_step(
+            target,
+            &entry,
+            &destination,
+            RestoreFilePhase::Sync,
+            observer,
+            File::sync_all,
+        )?;
+        let mut published = None;
+        let result = restore_file_step(
+            target,
+            &entry,
+            &destination,
+            RestoreFilePhase::Rename,
+            observer,
+            |file| {
+                let result = rename_new_at(file, &parent.handle, OsStr::new(&name));
+                published = Some(result.is_ok());
+                result
+            },
+        );
+        if published == Some(true) {
+            check_restore_file_state(target, &entry, &destination, true)?;
+            let mut read_observer = |point, path: &Path| {
+                if result.is_ok() {
+                    observer(point, path)
+                } else {
+                    Ok(())
+                }
+            };
+            let read = read_restore_leaf_bound_with(
+                target,
+                parent,
+                OsStr::new(&name),
+                bytes,
+                RestoreReadIdentity::Held(entry.fingerprint),
+                &mut read_observer,
+                open_restore_read_at,
+            );
+            check_restore_file_state(target, &entry, &destination, true)?;
+            read?;
+        }
+        result?;
+        if memory {
+            // File handles stay local; the completed seal retains content and its fixed name only.
+            let seal = target
+                .state
+                .memory
+                .as_mut()
+                .ok_or_else(|| Error::Changed.message())?;
+            seal.complete = true;
+        }
+        target.recheck()
+    }
+
+    pub(super) fn recheck_restore_memory(
+        target: &RestoreTarget<'_, '_>,
+        expected: &[u8],
+    ) -> Result<(), String> {
+        target.recheck()?;
+        let matched = (|| {
+            validate_restore_memory(expected)?;
+            let seal = target
+                .state
+                .memory
+                .as_ref()
+                .ok_or_else(|| "復元前の学習状態の保全が完了していません。".to_owned())?;
+            if !seal.complete
+                || seal.bytes != expected.len() as u64
+                || seal.sha256 != crate::assets::sha256(expected)?
+            {
+                return Err("保全した学習状態と確認内容が一致しません。".into());
+            }
+            Ok(seal)
+        })();
+        target.recheck()?;
+        let seal = restore_checked(target, matched)?;
+        let parent = restore_parent(target, &target.state.path().join("backups"))?;
+        read_restore_leaf_with(target, parent, &seal.leaf, expected, &mut |_, _| Ok(()))
+    }
+
     pub(super) struct RestoreState {
         observations: Vec<Observation>,
         directories: Vec<BoundEntry>,
@@ -3326,6 +4170,7 @@ mod external_destination_windows {
         storage_dir_at_capture: PathBuf,
         cwd_at_capture: Option<PathBuf>,
         absolute_at_capture: PathBuf,
+        memory: Option<MemorySeal>,
     }
 
     impl RestoreState {
@@ -3406,6 +4251,7 @@ mod external_destination_windows {
                 storage_dir_at_capture,
                 cwd_at_capture,
                 absolute_at_capture: absolute,
+                memory: None,
             })
         }
 
@@ -5415,6 +6261,1308 @@ mod external_destination_windows {
         #[test]
         fn lca03_canonical_lock_attribute_denial_revokes_even_after_restoration() {
             isolated("store::external_destination_windows::i3_pi2_lock_adapter_tests::lca03_canonical_lock_attribute_denial_revokes_even_after_restoration", || attribute_denial(true));
+        }
+    }
+    // P-I3 native adapter acceptance. This module owns tests only.
+    #[cfg(all(test, windows, not(feature = "early-trial")))]
+    mod i3_pi3_adapter_tests {
+        use super::*;
+        use crate::store::i2_gate_tests::Temp;
+        use crate::store::i3_ed_tests::{identity, isolated};
+        use crate::store::i3_pi2_fixtures::ledger;
+        use crate::store::i3_pi2_tests::fixture;
+        use crate::store::i3_pi3_tests::{
+            fault, history, media, point, rejected_without_more_writes, temp_name, BYTES, HASH,
+            STAMP,
+        };
+        use std::io::{self, Read, Seek, SeekFrom, Write};
+
+        fn run(name: &str, body: impl FnOnce()) {
+            isolated(
+                &format!("store::external_destination_windows::i3_pi3_adapter_tests::{name}"),
+                body,
+            );
+        }
+        fn assets<'a, 's, 'g>(target: &'a RestoreTarget<'s, 'g>) -> &'a BoundEntry {
+            target
+                .state
+                .directories
+                .iter()
+                .find(|entry| {
+                    entry.path.ends_with("assets")
+                        && entry.path.parent() == Some(target.state.path())
+                })
+                .expect("fixture assets parent held by actual RestoreTarget")
+        }
+        fn temporary(target: &RestoreTarget<'_, '_>) -> BoundEntry {
+            let parent = assets(target);
+            let name = temp_name(STAMP);
+            let mut statuses = Vec::new();
+            let file =
+                create_temp_at_observed(&parent.handle, OsStr::new(&name), |s| statuses.push(s))
+                    .expect("FIXTURE_FAILURE: native temporary file");
+            assert_eq!(statuses.len(), 1);
+            assert!(statuses[0] >= 0);
+            eprintln!(
+                "P-I3 native temp fixture NTSTATUS={:#x} calls=1",
+                statuses[0]
+            );
+            BoundEntry::created(parent.path.join(name), file, false)
+                .unwrap_or_else(|_| panic!("FIXTURE_FAILURE: created temp binding"))
+        }
+        fn final_path_for(target: &RestoreTarget<'_, '_>) -> PathBuf {
+            assets(target).path.join(format!("{HASH}.bin"))
+        }
+        fn phase(index: usize) -> RestoreFilePhase {
+            match index {
+                0 => RestoreFilePhase::Write,
+                1 => RestoreFilePhase::Sync,
+                2 => RestoreFilePhase::Rename,
+                _ => unreachable!(),
+            }
+        }
+        fn real_action(index: usize, file: &File, parent: &File, dest: &Path) -> io::Result<()> {
+            match index {
+                0 => {
+                    let mut file = file;
+                    file.write_all(BYTES)
+                }
+                1 => file.sync_all(),
+                2 => rename_new_at(file, parent, dest.file_name().unwrap()),
+                _ => unreachable!(),
+            }
+        }
+        fn initial_bytes(entry: &BoundEntry, phase: usize) {
+            if phase != 0 {
+                let mut writer = &entry.handle;
+                writer.write_all(BYTES).unwrap();
+            }
+        }
+
+        #[repr(C)]
+        struct AccessInformation {
+            granted: u32,
+        }
+        #[link(name = "ntdll")]
+        extern "system" {
+            fn NtQueryInformationFile(
+                file: *mut c_void,
+                status: *mut IoStatusBlock,
+                information: *mut c_void,
+                length: u32,
+                class: u32,
+            ) -> i32;
+        }
+
+        #[test]
+        fn pi3a_01_native_readonly_open_exact_access_real_read_and_write_delete_denial() {
+            run(
+                "pi3a_01_native_readonly_open_exact_access_real_read_and_write_delete_denial",
+                || {
+                    let temp = Temp::new();
+                    let storage = fixture(&temp, 15);
+                    let dest = storage.dir.join("assets").join(format!("{HASH}.bin"));
+                    fs::write(&dest, BYTES).unwrap();
+                    let guard = acquire_progress_write().unwrap();
+                    let target = observe_restore_target_under_guard(&storage, &guard).unwrap();
+                    let parent = assets(&target);
+                    let before = ledger(&temp.root);
+                    let mut file = open_restore_read_at(&parent.handle, dest.file_name().unwrap())
+                        .expect(
+                            "P-I3 native readonly FILE_OPEN must succeed with ordinary permissions",
+                        );
+                    let mut bytes = Vec::new();
+                    file.read_to_end(&mut bytes).unwrap();
+                    assert_eq!(bytes, BYTES);
+                    let independent = identity(&dest);
+                    let fp = fingerprint_handle(&file)
+                        .unwrap_or_else(|_| panic!("readonly handle fingerprint"));
+                    assert_eq!(
+                        (fp.identity.volume_serial, fp.identity.file_id),
+                        (independent.volume, independent.id)
+                    );
+                    assert!(!fp.directory);
+                    assert_eq!(fp.links, 1);
+                    let mut info = AccessInformation { granted: 0 };
+                    let mut status = IoStatusBlock {
+                        status: IoStatus { status: 0x103 },
+                        information: 0,
+                    };
+                    // SAFETY: live handle and SDK FILE_ACCESS_INFORMATION (u32), synchronous output storage.
+                    let raw = unsafe {
+                        NtQueryInformationFile(
+                            file.as_raw_handle(),
+                            &mut status,
+                            (&mut info as *mut AccessInformation).cast(),
+                            4,
+                            8,
+                        )
+                    };
+                    assert!(
+                        raw >= 0,
+                        "FIXTURE_FAILURE: query actual access NTSTATUS={raw:#x}"
+                    );
+                    assert_eq!(
+                        info.granted, 0x0010_0081,
+                        "exact FILE_READ_DATA|FILE_READ_ATTRIBUTES|SYNCHRONIZE access, no write/delete"
+                    );
+                    file.seek(SeekFrom::Start(0)).unwrap();
+                    assert_eq!(file.write(BYTES).unwrap_err().raw_os_error(), Some(5));
+                    let mut statuses = Vec::new();
+                    assert!(rename_new_at_observed(
+                        &file,
+                        &parent.handle,
+                        OsStr::new("must-not-rename"),
+                        |s| statuses.push(s)
+                    )
+                    .is_err());
+                    assert_eq!(statuses.len(), 1);
+                    assert_eq!(
+                        statuses[0] as u32, 0xc0000022,
+                        "real access denied for rename without DELETE"
+                    );
+                    assert_eq!(ledger(&temp.root), before);
+                    eprintln!(
+                        "P-I3 readonly access={:#x}, rename NTSTATUS={:#x}, reached=1",
+                        info.granted, statuses[0]
+                    );
+                },
+            );
+        }
+
+        #[test]
+        fn pi3a_02_native_create_and_no_replace_rename_collisions_reach_os_once() {
+            run(
+                "pi3a_02_native_create_and_no_replace_rename_collisions_reach_os_once",
+                || {
+                    for kind in 0..4 {
+                        let mut temp = Temp::new();
+                        let storage = fixture(&temp, 15);
+                        let occupied = storage.dir.join("assets/occupied");
+                        match kind {
+                            0 => fs::write(&occupied, BYTES).unwrap(),
+                            1 => {
+                                fs::create_dir(&occupied).unwrap();
+                                fs::write(occupied.join("sentinel"), BYTES).unwrap();
+                            }
+                            2 => {
+                                let source = temp.root.join("link-origin");
+                                fs::write(&source, BYTES).unwrap();
+                                fs::hard_link(&source, &occupied)
+                                    .expect("FIXTURE_FAILURE: hardlink collision");
+                            }
+                            3 => {
+                                let source = temp.root.join("junction-origin");
+                                fs::create_dir(&source).unwrap();
+                                fs::write(source.join("sentinel"), BYTES).unwrap();
+                                temp.junction(&occupied, &source);
+                            }
+                            _ => unreachable!(),
+                        }
+                        let guard = acquire_progress_write().unwrap();
+                        let target = observe_restore_target_under_guard(&storage, &guard).unwrap();
+                        let parent = assets(&target);
+                        let mut control_raw = Vec::new();
+                        let directory = create_directory_at_observed(
+                            &parent.handle,
+                            OsStr::new("normal-directory"),
+                            |s| control_raw.push(s),
+                        )
+                        .expect("normal directory control must succeed before collision evidence");
+                        drop(directory);
+                        let mut control = create_temp_at_observed(
+                            &parent.handle,
+                            OsStr::new("control-temp"),
+                            |s| control_raw.push(s),
+                        )
+                        .expect("normal temp control must succeed before collision evidence");
+                        control.write_all(BYTES).unwrap();
+                        let control_id = identity(&parent.path.join("control-temp"));
+                        rename_new_at_observed(
+                            &control,
+                            &parent.handle,
+                            OsStr::new("control-final"),
+                            |s| control_raw.push(s),
+                        )
+                        .expect("normal rename control must succeed before collision evidence");
+                        assert_eq!(control_raw, [0, 0, 0]);
+                        assert_eq!(identity(&parent.path.join("control-final")), control_id);
+                        assert_eq!(fs::read(parent.path.join("control-final")).unwrap(), BYTES);
+                        assert!(!parent.path.join("control-temp").exists());
+                        eprintln!("P-I3 native create/directory/rename controls={control_raw:?}");
+                        let entry = temporary(&target);
+                        let mut writer = &entry.handle;
+                        writer.write_all(b"temp original").unwrap();
+                        let before = ledger(&temp.root);
+                        for operation in 0..3 {
+                            let mut statuses = Vec::new();
+                            let result = match operation {
+                                0 => create_directory_at_observed(
+                                    &parent.handle,
+                                    OsStr::new("occupied"),
+                                    |s| statuses.push(s),
+                                )
+                                .map(drop),
+                                1 => create_temp_at_observed(
+                                    &parent.handle,
+                                    OsStr::new("occupied"),
+                                    |s| statuses.push(s),
+                                )
+                                .map(drop),
+                                2 => rename_new_at_observed(
+                                    &entry.handle,
+                                    &parent.handle,
+                                    OsStr::new("occupied"),
+                                    |s| statuses.push(s),
+                                ),
+                                _ => unreachable!(),
+                            };
+                            assert!(result.is_err());
+                            assert_eq!(
+                                statuses.len(),
+                                1,
+                                "must reach real syscall, not upper absence gate"
+                            );
+                            assert!(statuses[0] < 0, "native collision must fail");
+                            if operation == 2 {
+                                assert_eq!(statuses[0] as u32, 0xc0000035, "rename must report STATUS_OBJECT_NAME_COLLISION, not an unrelated API/access error");
+                            }
+                            assert_eq!(ledger(&temp.root), before);
+                            eprintln!("P-I3 real collision kind={kind} operation={operation} NTSTATUS={:#x} calls=1", statuses[0]);
+                        }
+                    }
+                },
+            );
+        }
+
+        #[test]
+        fn pi3a_03_file_step_before_error_has_zero_action_zero_after() {
+            run(
+                "pi3a_03_file_step_before_error_has_zero_action_zero_after",
+                || {
+                    for index in 0..3 {
+                        let temp = Temp::new();
+                        let storage = fixture(&temp, 15);
+                        let guard = acquire_progress_write().unwrap();
+                        let target = observe_restore_target_under_guard(&storage, &guard).unwrap();
+                        let entry = temporary(&target);
+                        initial_bytes(&entry, index);
+                        let dest = final_path_for(&target);
+                        let before = ledger(&temp.root);
+                        let mut actions = 0;
+                        let mut events = Vec::new();
+                        assert!(restore_file_step(
+                            &target,
+                            &entry,
+                            &dest,
+                            phase(index),
+                            &mut |p, path| {
+                                events.push(point(p));
+                                assert_eq!(path, if index == 2 { &dest } else { &entry.path });
+                                Err(fault())
+                            },
+                            |_| {
+                                actions += 1;
+                                Ok(())
+                            }
+                        )
+                        .is_err());
+                        assert_eq!(actions, 0);
+                        assert_eq!(events, [4 + index * 2]);
+                        assert_eq!(ledger(&temp.root), before);
+                        target.recheck().unwrap();
+                        assert_eq!(guard.ensure_writable(), Ok(()));
+                    }
+                },
+            );
+        }
+
+        #[test]
+        fn pi3a_04_real_partial_write_and_real_sync_then_error_fire_after_once() {
+            run(
+                "pi3a_04_real_partial_write_and_real_sync_then_error_fire_after_once",
+                || {
+                    for index in 0..2 {
+                        let mut returned = Vec::new();
+                        for observer_error in [false, true] {
+                            let temp = Temp::new();
+                            let storage = fixture(&temp, 15);
+                            let guard = acquire_progress_write().unwrap();
+                            let target =
+                                observe_restore_target_under_guard(&storage, &guard).unwrap();
+                            let entry = temporary(&target);
+                            initial_bytes(&entry, index);
+                            let dest = final_path_for(&target);
+                            let mut events = Vec::new();
+                            let mut actions = 0;
+                            let mut after = None;
+                            let result = restore_file_step(
+                                &target,
+                                &entry,
+                                &dest,
+                                phase(index),
+                                &mut |p, path| {
+                                    let p = point(p);
+                                    events.push(p);
+                                    assert_eq!(path, &entry.path);
+                                    if p == 5 + index * 2 {
+                                        after = Some(ledger(&temp.root));
+                                        if observer_error {
+                                            return Err(fault());
+                                        }
+                                    }
+                                    Ok(())
+                                },
+                                |file| {
+                                    actions += 1;
+                                    if index == 0 {
+                                        let mut writer = file;
+                                        writer.write_all(b"a")?;
+                                    } else {
+                                        file.sync_all()?;
+                                    }
+                                    Err(io::Error::other(
+                                        "P-I3 native-action synthetic failure after real effect",
+                                    ))
+                                },
+                            );
+                            let error = result.unwrap_err();
+                            returned.push(error);
+                            assert_eq!(actions, 1);
+                            assert_eq!(events, [4 + index * 2, 5 + index * 2]);
+                            assert_eq!(
+                                fs::read(&entry.path).unwrap(),
+                                if index == 0 { b"a".as_slice() } else { BYTES }
+                            );
+                            assert!(!dest.exists());
+                            assert_eq!(ledger(&temp.root), after.unwrap());
+                            target.recheck().unwrap();
+                            assert_eq!(guard.ensure_writable(), Ok(()));
+                        }
+                        assert_eq!(
+                            returned[0], returned[1],
+                            "After observer error must not replace the same native error"
+                        );
+                    }
+                },
+            );
+        }
+
+        #[test]
+        fn pi3a_05_real_action_success_then_after_error_preserves_actual_phase_state() {
+            run(
+                "pi3a_05_real_action_success_then_after_error_preserves_actual_phase_state",
+                || {
+                    for index in 0..3 {
+                        let temp = Temp::new();
+                        let storage = fixture(&temp, 15);
+                        let guard = acquire_progress_write().unwrap();
+                        let target = observe_restore_target_under_guard(&storage, &guard).unwrap();
+                        let entry = temporary(&target);
+                        initial_bytes(&entry, index);
+                        let dest = final_path_for(&target);
+                        let original = identity(&entry.path);
+                        let mut actions = 0;
+                        let mut events = Vec::new();
+                        let mut after = None;
+                        assert!(restore_file_step(
+                            &target,
+                            &entry,
+                            &dest,
+                            phase(index),
+                            &mut |p, path| {
+                                let p = point(p);
+                                events.push(p);
+                                assert_eq!(path, if index == 2 { &dest } else { &entry.path });
+                                if p == 5 + index * 2 {
+                                    after = Some(ledger(&temp.root));
+                                    Err(fault())
+                                } else {
+                                    Ok(())
+                                }
+                            },
+                            |file| {
+                                actions += 1;
+                                real_action(index, file, &assets(&target).handle, &dest)
+                            }
+                        )
+                        .is_err());
+                        assert_eq!(actions, 1);
+                        assert_eq!(events, [4 + index * 2, 5 + index * 2]);
+                        assert_eq!(ledger(&temp.root), after.unwrap());
+                        let actual = if index == 2 {
+                            assert!(!entry.path.exists());
+                            &dest
+                        } else {
+                            assert!(!dest.exists());
+                            &entry.path
+                        };
+                        assert_eq!(identity(actual), original);
+                        assert_eq!(fs::read(actual).unwrap(), BYTES);
+                        target.recheck().unwrap();
+                        assert_eq!(guard.ensure_writable(), Ok(()));
+                    }
+                },
+            );
+        }
+
+        #[test]
+        fn pi3a_06_rename_error_with_unchanged_temp_is_known_failure_not_revocation() {
+            run(
+                "pi3a_06_rename_error_with_unchanged_temp_is_known_failure_not_revocation",
+                || {
+                    let temp = Temp::new();
+                    let storage = fixture(&temp, 15);
+                    let guard = acquire_progress_write().unwrap();
+                    let target = observe_restore_target_under_guard(&storage, &guard).unwrap();
+                    let entry = temporary(&target);
+                    initial_bytes(&entry, 2);
+                    let dest = final_path_for(&target);
+                    let before = ledger(&temp.root);
+                    let mut actions = 0;
+                    let mut events = Vec::new();
+                    assert!(restore_file_step(
+                        &target,
+                        &entry,
+                        &dest,
+                        RestoreFilePhase::Rename,
+                        &mut |p, _| {
+                            events.push(point(p));
+                            Ok(())
+                        },
+                        |_| {
+                            actions += 1;
+                            Err(fault())
+                        }
+                    )
+                    .is_err());
+                    assert_eq!(actions, 1);
+                    assert_eq!(events, [8, 9]);
+                    target.recheck().unwrap();
+                    assert_eq!(ledger(&temp.root), before);
+                },
+            );
+        }
+
+        #[test]
+        fn pi3a_07_real_rename_then_reported_error_is_uncertain_and_permanently_revokes() {
+            run(
+                "pi3a_07_real_rename_then_reported_error_is_uncertain_and_permanently_revokes",
+                || {
+                    for observer_error in [false, true] {
+                        let temp = Temp::new();
+                        let storage = fixture(&temp, 15);
+                        let guard = acquire_progress_write().unwrap();
+                        let mut target =
+                            observe_restore_target_under_guard(&storage, &guard).unwrap();
+                        let entry = temporary(&target);
+                        initial_bytes(&entry, 2);
+                        let dest = final_path_for(&target);
+                        let id = identity(&entry.path);
+                        let mut actions = 0;
+                        let mut events = Vec::new();
+                        let mut after = None;
+                        assert!(restore_file_step(
+                            &target,
+                            &entry,
+                            &dest,
+                            RestoreFilePhase::Rename,
+                            &mut |p, _| {
+                                let p = point(p);
+                                events.push(p);
+                                if p == 9 {
+                                    after = Some(ledger(&temp.root));
+                                    if observer_error {
+                                        return Err(fault());
+                                    }
+                                }
+                                Ok(())
+                            },
+                            |file| {
+                                actions += 1;
+                                rename_new_at(
+                                    file,
+                                    &assets(&target).handle,
+                                    dest.file_name().unwrap(),
+                                )?;
+                                Err(io::Error::other(
+                                    "synthetic reported failure after actual rename",
+                                ))
+                            }
+                        )
+                        .is_err());
+                        assert_eq!(actions, 1);
+                        assert_eq!(events, [8, 9]);
+                        assert!(!entry.path.exists());
+                        assert_eq!(identity(&dest), id);
+                        assert_eq!(ledger(&temp.root), after.unwrap());
+                        rejected_without_more_writes(&mut target, &temp.root);
+                        assert_eq!(guard.ensure_writable(), Ok(()));
+                    }
+                },
+            );
+        }
+
+        #[test]
+        fn pi3a_08_real_rename_collision_inside_action_still_fires_after_and_preserves_both() {
+            run(
+                "pi3a_08_real_rename_collision_inside_action_still_fires_after_and_preserves_both",
+                || {
+                    for error in [false, true] {
+                        let temp = Temp::new();
+                        let storage = fixture(&temp, 15);
+                        let guard = acquire_progress_write().unwrap();
+                        let mut target =
+                            observe_restore_target_under_guard(&storage, &guard).unwrap();
+                        let entry = temporary(&target);
+                        initial_bytes(&entry, 2);
+                        let dest = final_path_for(&target);
+                        let mut native = Vec::new();
+                        let mut events = Vec::new();
+                        let mut after = None;
+                        assert!(restore_file_step(
+                            &target,
+                            &entry,
+                            &dest,
+                            RestoreFilePhase::Rename,
+                            &mut |p, _| {
+                                let p = point(p);
+                                events.push(p);
+                                if p == 9 {
+                                    after = Some(ledger(&temp.root));
+                                    if error {
+                                        return Err(fault());
+                                    }
+                                }
+                                Ok(())
+                            },
+                            |file| {
+                                fs::write(&dest, b"intruder bytes")?;
+                                rename_new_at_observed(
+                                    file,
+                                    &assets(&target).handle,
+                                    dest.file_name().unwrap(),
+                                    |s| native.push(s),
+                                )
+                            }
+                        )
+                        .is_err());
+                        assert_eq!(native.len(), 1);
+                        assert_eq!(native[0] as u32, 0xc0000035);
+                        assert_eq!(events, [8, 9]);
+                        assert_eq!(fs::read(&entry.path).unwrap(), BYTES);
+                        assert_eq!(fs::read(&dest).unwrap(), b"intruder bytes");
+                        assert_eq!(ledger(&temp.root), after.unwrap());
+                        rejected_without_more_writes(&mut target, &temp.root);
+                        eprintln!("P-I3 step rename collision native={:#x} after=1", native[0]);
+                    }
+                },
+            );
+        }
+
+        #[test]
+        fn pi3a_09_file_step_before_ok_and_err_recheck_temp_and_other_directory() {
+            run(
+                "pi3a_09_file_step_before_ok_and_err_recheck_temp_and_other_directory",
+                || {
+                    for index in 0..3 {
+                        for change_temp in [false, true] {
+                            for error in [false, true] {
+                                let temp = Temp::new();
+                                let storage = fixture(&temp, 15);
+                                let guard = acquire_progress_write().unwrap();
+                                let mut target =
+                                    observe_restore_target_under_guard(&storage, &guard).unwrap();
+                                let entry = temporary(&target);
+                                initial_bytes(&entry, index);
+                                let dest = final_path_for(&target);
+                                let mut actions = 0;
+                                let mut events = Vec::new();
+                                let mut injected = None;
+                                assert!(restore_file_step(
+                                    &target,
+                                    &entry,
+                                    &dest,
+                                    phase(index),
+                                    &mut |p, _| {
+                                        events.push(point(p));
+                                        if change_temp {
+                                            fs::rename(&entry.path, temp.root.join("parked"))
+                                                .expect("FIXTURE_FAILURE: temp rename");
+                                            fs::write(&entry.path, b"intruder").unwrap();
+                                        } else {
+                                            crate::store::i3_pi3_tests::swap(
+                                                &storage.dir.join("backups"),
+                                            );
+                                        }
+                                        injected = Some(ledger(&temp.root));
+                                        if error {
+                                            Err(fault())
+                                        } else {
+                                            Ok(())
+                                        }
+                                    },
+                                    |_| {
+                                        actions += 1;
+                                        Ok(())
+                                    }
+                                )
+                                .is_err());
+                                assert_eq!(actions, 0);
+                                assert_eq!(events, [4 + index * 2]);
+                                assert_eq!(ledger(&temp.root), injected.unwrap());
+                                rejected_without_more_writes(&mut target, &temp.root);
+                            }
+                        }
+                    }
+                },
+            );
+        }
+
+        #[test]
+        fn pi3a_10_shared_read_body_exact_read_and_after_mutation_ok_err_rechecks() {
+            run(
+                "pi3a_10_shared_read_body_exact_read_and_after_mutation_ok_err_rechecks",
+                || {
+                    for change in [false, true] {
+                        for error in [false, true] {
+                            let temp = Temp::new();
+                            let storage = fixture(&temp, 15);
+                            let dest = storage.dir.join("assets").join(format!("{HASH}.bin"));
+                            fs::write(&dest, BYTES).unwrap();
+                            let guard = acquire_progress_write().unwrap();
+                            let mut target =
+                                observe_restore_target_under_guard(&storage, &guard).unwrap();
+                            let id = identity(&dest);
+                            let mut events = Vec::new();
+                            let mut injected = None;
+                            let result = read_restore_leaf_with(
+                                &target,
+                                assets(&target),
+                                dest.file_name().unwrap(),
+                                BYTES,
+                                &mut |p, path| {
+                                    let p = point(p);
+                                    events.push(p);
+                                    if p == 11 {
+                                        assert_eq!(fs::read(path).unwrap(), BYTES);
+                                        if change {
+                                            fs::write(path, b"xyz").unwrap();
+                                            assert_eq!(identity(path), id);
+                                        }
+                                        injected = Some(ledger(&temp.root));
+                                        if error {
+                                            return Err(fault());
+                                        }
+                                    }
+                                    Ok(())
+                                },
+                            );
+                            assert_eq!(events, [10, 11]);
+                            assert_eq!(result.is_err(), change || error);
+                            assert_eq!(ledger(&temp.root), injected.unwrap());
+                            if change {
+                                rejected_without_more_writes(&mut target, &temp.root);
+                            } else {
+                                target.recheck().unwrap();
+                            }
+                        }
+                    }
+                },
+            );
+        }
+
+        #[test]
+        fn pi3a_11_successful_directory_creation_adopts_only_created_handle_and_slot() {
+            run(
+                "pi3a_11_successful_directory_creation_adopts_only_created_handle_and_slot",
+                || {
+                    for fail_after in [false, true] {
+                        let temp = Temp::new();
+                        let storage = fixture(&temp, 0);
+                        let guard = acquire_progress_write().unwrap();
+                        let mut target =
+                            observe_restore_target_under_guard(&storage, &guard).unwrap();
+                        let mut seen = Vec::new();
+                        let result = publish_restore_leaf_with(
+                            &mut target,
+                            RestoreLeaf::History(&history()),
+                            BYTES,
+                            Some(STAMP),
+                            &mut |p, path| {
+                                if point(p) == 1 {
+                                    seen.push((path.to_owned(), identity(path)));
+                                    if fail_after {
+                                        return Err(fault());
+                                    }
+                                }
+                                Ok(())
+                            },
+                        );
+                        assert_eq!(result.is_err(), fail_after);
+                        assert_eq!(seen.len(), if fail_after { 1 } else { 2 });
+                        for (path, id) in seen {
+                            let entry = target.state.directories.iter().find(|entry| entry.path == path).expect("created directory must be adopted from returned handle even on observer Err");
+                            let fp = fingerprint_handle(&entry.handle)
+                                .unwrap_or_else(|_| panic!("created directory handle"));
+                            assert_eq!(
+                                (fp.identity.volume_serial, fp.identity.file_id),
+                                (id.volume, id.id)
+                            );
+                            assert_eq!(identity(&path), id);
+                            let original = storage
+                                .dir
+                                .join(path.strip_prefix(target.state.path()).unwrap());
+                            let observations: Vec<_> = target
+                                .state
+                                .observations
+                                .iter()
+                                .filter(|o| o.path == path || o.path == original)
+                                .collect();
+                            assert_eq!(
+                                observations.len(),
+                                2,
+                                "both original/resolved absence slots updated"
+                            );
+                            assert!(observations.iter().all(|o| o.fingerprint == Some(fp)));
+                        }
+                        for relative in ["assets", "backups"] {
+                            let wanted = target.state.path().join(relative);
+                            assert!(!target.state.directories.iter().any(|e| e.path == wanted));
+                            assert!(
+                                target
+                                    .state
+                                    .observations
+                                    .iter()
+                                    .filter(|o| o.path == wanted
+                                        || o.path == storage.dir.join(relative))
+                                    .all(|o| o.fingerprint.is_none())
+                            );
+                        }
+                        target.recheck().unwrap();
+                        assert_eq!(guard.ensure_writable(), Ok(()));
+                    }
+                },
+            );
+        }
+
+        #[test]
+        fn pi3a_13_partial_write_or_sync_error_still_checks_after_observer_identity_change() {
+            run(
+                "pi3a_13_partial_write_or_sync_error_still_checks_after_observer_identity_change",
+                || {
+                    for index in 0..2 {
+                        for error in [false, true] {
+                            let temp = Temp::new();
+                            let storage = fixture(&temp, 15);
+                            let guard = acquire_progress_write().unwrap();
+                            let mut target =
+                                observe_restore_target_under_guard(&storage, &guard).unwrap();
+                            let entry = temporary(&target);
+                            initial_bytes(&entry, index);
+                            let dest = final_path_for(&target);
+                            let backups = storage.dir.join("backups");
+                            let mut parked = None;
+                            let mut injected = None;
+                            let mut actions = 0;
+                            let mut events = Vec::new();
+                            assert!(restore_file_step(
+                                &target,
+                                &entry,
+                                &dest,
+                                phase(index),
+                                &mut |p, _| {
+                                    let p = point(p);
+                                    events.push(p);
+                                    if p == 5 + index * 2 {
+                                        parked = Some(crate::store::i3_pi3_tests::swap(&backups));
+                                        injected = Some(ledger(&temp.root));
+                                        if error {
+                                            return Err(fault());
+                                        }
+                                    }
+                                    Ok(())
+                                },
+                                |file| {
+                                    actions += 1;
+                                    if index == 0 {
+                                        let mut file = file;
+                                        file.write_all(b"a")?;
+                                    } else {
+                                        file.sync_all()?;
+                                    }
+                                    Err(io::Error::other(
+                                        "synthetic failure after real partial write or sync",
+                                    ))
+                                }
+                            )
+                            .is_err());
+                            assert_eq!(actions, 1);
+                            assert_eq!(events, [4 + index * 2, 5 + index * 2]);
+                            assert!(target.state.invalid.get());
+                            assert_eq!(ledger(&temp.root), injected.unwrap());
+                            rejected_without_more_writes(&mut target, &temp.root);
+                            crate::store::i3_pi3_tests::repair(&backups, &parked.unwrap());
+                            rejected_without_more_writes(&mut target, &temp.root);
+                            assert_eq!(guard.ensure_writable(), Ok(()));
+                        }
+                    }
+                },
+            );
+        }
+
+        #[test]
+        fn pi3a_12_all_original_resolved_ancestor_root_and_directory_slots_block_publish_after_restore(
+        ) {
+            run("pi3a_12_all_original_resolved_ancestor_root_and_directory_slots_block_publish_after_restore", || {
+                    // Deliberate in-memory observation-path mismatch, not a claim that an open root was moved.
+                    let count = {
+                        let temp = Temp::new(); let storage = fixture(&temp, 15); let guard = acquire_progress_write().unwrap(); let target = observe_restore_target_under_guard(&storage, &guard).unwrap();
+                        target.state.observations.iter().filter(|o| o.fingerprint.is_some_and(|f| f.directory)).count()
+                    };
+                    assert!(count >= 10, "original/resolved ancestors and allowed directories must be present");
+                    for selected in 0..count {
+                        let temp = Temp::new(); let storage = fixture(&temp, 15); let donor = temp.root.join("different-directory"); fs::create_dir(&donor).unwrap(); let guard = acquire_progress_write().unwrap(); let mut target = observe_restore_target_under_guard(&storage, &guard).unwrap(); let slot = target.state.observations.iter().enumerate().filter(|(_, o)| o.fingerprint.is_some_and(|f| f.directory)).nth(selected).unwrap().0;
+                        let old = target.state.observations[slot].path.clone(); assert_ne!(identity(&old), identity(&donor)); target.state.observations[slot].path = donor; let before = ledger(&temp.root);
+                        assert!(target.publish_media(&media(), BYTES).is_err()); assert!(target.state.invalid.get()); assert_eq!(ledger(&temp.root), before); target.state.observations[slot].path = old; rejected_without_more_writes(&mut target, &temp.root);
+                    }
+                    eprintln!("P-I3 tested observation path comparison slots={count}; physical ancestor/root move not claimed");
+                });
+        }
+    }
+    // Independent P-I3 §8: retained A must be compared directly to the actual open B.
+    #[cfg(all(test, windows, not(feature = "early-trial")))]
+    mod i3_pi3_aba_tests {
+        use super::*;
+        use crate::store::i2_gate_tests::Temp;
+        use crate::store::i3_ed_tests::{identity, isolated, Identity};
+        use crate::store::i3_pi2_fixtures::ledger;
+        use crate::store::i3_pi2_tests::fixture;
+        use crate::store::i3_pi3_tests::{
+            fault, memory_name, point, rejected_without_more_writes, temp_name, BYTES, HASH, STAMP,
+        };
+        use std::io::{self, Write};
+
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GetFileInformationByHandleEx(
+                handle: *mut c_void,
+                class: i32,
+                buffer: *mut c_void,
+                size: u32,
+            ) -> i32;
+        }
+
+        // Independent FileIdInfo of the exact File returned by real readonly open.
+        // Neither production fingerprint_handle nor a second path-open supplies this oracle.
+        fn opened_identity(file: &File) -> Identity {
+            let mut result = Identity {
+                volume: 0,
+                id: [0; 16],
+            };
+            assert_eq!(std::mem::size_of::<Identity>(), 24);
+            // SAFETY: the live File and initialized SDK-layout FileIdInfo buffer outlive this call.
+            let ok = unsafe {
+                GetFileInformationByHandleEx(
+                    file.as_raw_handle(),
+                    18,
+                    (&mut result as *mut Identity).cast(),
+                    24,
+                )
+            };
+            assert_ne!(
+                ok,
+                0,
+                "FIXTURE_FAILURE: exact opened handle FileIdInfo: {}",
+                io::Error::last_os_error()
+            );
+            result
+        }
+
+        fn run(name: &str, body: impl FnOnce()) {
+            isolated(
+                &format!("store::external_destination_windows::i3_pi3_aba_tests::{name}"),
+                body,
+            );
+        }
+
+        fn destination(target: &RestoreTarget<'_, '_>, kind: usize) -> PathBuf {
+            match kind {
+                0 => target
+                    .state
+                    .path()
+                    .join("assets")
+                    .join(format!("{HASH}.bin")),
+                1 => target
+                    .state
+                    .path()
+                    .join("audio-history/assets")
+                    .join(format!("{HASH}.bin")),
+                2 => target.state.path().join("backups").join(memory_name(STAMP)),
+                _ => unreachable!(),
+            }
+        }
+
+        fn retained_matches(expected: Fingerprint, id: Identity) {
+            assert_eq!(
+                (expected.identity.volume_serial, expected.identity.file_id),
+                (id.volume, id.id)
+            );
+            assert!(!expected.directory);
+            assert_eq!(expected.links, 1);
+        }
+
+        // A is genuinely held by an Observation or the native-created published entry.
+        // B stays at the canonical name until the shared body has returned.
+        fn exercise_read(
+            target: &mut RestoreTarget<'_, '_>,
+            root: &Path,
+            selected: &Path,
+            held_a: &File,
+            expected_a: Fingerprint,
+            replace: bool,
+            observer_error: bool,
+            content_only: bool,
+            label: &str,
+        ) {
+            let parent = target
+                .state
+                .directories
+                .iter()
+                .find(|entry| Some(entry.path.as_path()) == selected.parent())
+                .unwrap();
+            let a = identity(selected);
+            assert_eq!(opened_identity(held_a), a);
+            retained_matches(expected_a, a);
+            assert_eq!(fs::read(selected).unwrap(), BYTES);
+            let donor = root.join("aba-donor-b.bin");
+            let parked = root.join("aba-retained-a.bin");
+            fs::write(&donor, BYTES).unwrap();
+            let b = identity(&donor);
+            assert_ne!(
+                a, b,
+                "FIXTURE_FAILURE: two live ordinary files must have different identity"
+            );
+            assert_eq!(fs::read(&donor).unwrap(), BYTES);
+            let before = ledger(root);
+            let mut opens = 0;
+            let mut returned = None;
+            let mut events = Vec::new();
+            let mut injected = None;
+            let mode = if content_only {
+                RestoreReadIdentity::ContentOnly
+            } else {
+                RestoreReadIdentity::Held(expected_a)
+            };
+            let result = read_restore_leaf_bound_with(
+                target,
+                parent,
+                selected.file_name().unwrap(),
+                BYTES,
+                mode,
+                &mut |p, path| {
+                    let p = point(p);
+                    events.push(p);
+                    assert_eq!(path, selected);
+                    if observer_error {
+                        Err(fault())
+                    } else {
+                        Ok(())
+                    }
+                },
+                |opened_parent, leaf| {
+                    opens += 1;
+                    assert_eq!(opened_parent.as_raw_handle(), parent.handle.as_raw_handle());
+                    assert_eq!(leaf, selected.file_name().unwrap());
+                    assert_eq!(opened_identity(held_a), a);
+                    if replace {
+                        fs::rename(selected, &parked).expect(
+                            "FIXTURE_FAILURE: real A rename while its original handle remains held",
+                        );
+                        fs::rename(&donor, selected)
+                            .expect("FIXTURE_FAILURE: real same-bytes B rename to canonical name");
+                        assert_eq!(identity(&parked), a);
+                        assert_eq!(identity(selected), b);
+                        assert_eq!(opened_identity(held_a), a);
+                        assert_eq!(fs::read(selected).unwrap(), BYTES);
+                    }
+                    let file = open_restore_read_at(opened_parent, leaf).expect(
+                        "FIXTURE_FAILURE: real native readonly open of canonical ordinary file",
+                    );
+                    let actual = opened_identity(&file);
+                    assert_eq!(
+                        actual,
+                        if replace { b } else { a },
+                        "returned File itself must be the intended A or B"
+                    );
+                    returned = Some(actual);
+                    injected = Some(ledger(root));
+                    eprintln!("PI3_ABA {label} open_calls={opens} retained_A={a:?} actual_open={actual:?} B={b:?} replace={replace} content_only={content_only}");
+                    Ok(file)
+                },
+            );
+            assert_eq!(
+                opens, 1,
+                "actual open may not be repeated to repair mismatch"
+            );
+            assert_eq!(returned, Some(if replace { b } else { a }));
+            retained_matches(expected_a, a);
+            assert_eq!(
+                opened_identity(held_a),
+                a,
+                "the original A holder remains live through the body"
+            );
+            assert_eq!(
+                identity(selected),
+                if replace { b } else { a },
+                "B must stay canonical until inner inspection has returned"
+            );
+            assert_eq!(
+                ledger(root),
+                injected.unwrap(),
+                "read body must not write/restore/delete either tree"
+            );
+            if replace {
+                fs::rename(selected, &donor)
+                    .expect("FIXTURE_FAILURE: restore B to its donor name after body returns");
+                fs::rename(&parked, selected)
+                    .expect("FIXTURE_FAILURE: restore held A to canonical name after body returns");
+                assert_eq!(identity(selected), a);
+                assert_eq!(identity(&donor), b);
+                assert_eq!(
+                    ledger(root),
+                    before,
+                    "fixture alone restores the exact original ledger"
+                );
+            }
+            let restored = ledger(root);
+            let revoked = target.recheck().is_err();
+            eprintln!("PI3_ABA {label} restored_A=true result={result:?} events={events:?} revoked={revoked} observer_error={observer_error}");
+            if replace && !content_only {
+                assert!(
+                    result.is_err(),
+                    "{label}: same bytes do not authorize an opened file different from held A"
+                );
+                assert_eq!(events, Vec::<usize>::new(), "{label}: Held mismatch must precede BeforeRead/AfterRead, including an Err callback");
+                assert!(revoked, "{label}: restoring A must not resurrect the token");
+                rejected_without_more_writes(target, root);
+            } else {
+                assert_eq!(
+                    result.is_err(),
+                    observer_error,
+                    "{label}: valid same-A/content-only result"
+                );
+                assert_eq!(
+                    events,
+                    if observer_error {
+                        vec![10]
+                    } else {
+                        vec![10, 11]
+                    },
+                    "{label}: normal read has one event pair; BeforeRead Err stops before AfterRead"
+                );
+                assert!(
+                    !revoked,
+                    "{label}: a safe standalone observer error does not revoke"
+                );
+            }
+            assert_eq!(
+                ledger(root),
+                restored,
+                "post-restoration checks must not write or clean up"
+            );
+            eprintln!("PI3_ABA {label} complete");
+        }
+
+        fn observed_case(replace: bool, observer_error: bool) {
+            for kind in [0, 1] {
+                let temp = Temp::new();
+                let storage = fixture(&temp, 15);
+                let guard = acquire_progress_write().unwrap();
+                let mut target = observe_restore_target_under_guard(&storage, &guard).unwrap();
+                let selected = destination(&target, kind);
+                fs::write(&selected, BYTES).unwrap();
+                let observation =
+                    observe(&selected).expect("FIXTURE_FAILURE: original A observation");
+                let expected = observation
+                    .fingerprint
+                    .expect("FIXTURE_FAILURE: original observed file exists");
+                let held = observation.handle.as_ref().expect(
+                    "FIXTURE_FAILURE: original observation must retain its attribute handle",
+                );
+                exercise_read(
+                    &mut target,
+                    &temp.root,
+                    &selected,
+                    held,
+                    expected,
+                    replace,
+                    observer_error,
+                    false,
+                    &format!("observation-kind-{kind}"),
+                );
+                assert_eq!(opened_identity(held), identity(&selected));
+                assert_eq!(guard.ensure_writable(), Ok(()));
+            }
+        }
+
+        fn published_case(
+            replace: bool,
+            read_observer_error: bool,
+            rename_observer_error: bool,
+            content_only: bool,
+        ) {
+            for kind in if content_only { vec![2] } else { vec![0, 1, 2] } {
+                let temp = Temp::new();
+                let storage = fixture(&temp, 15);
+                let guard = acquire_progress_write().unwrap();
+                let mut target = observe_restore_target_under_guard(&storage, &guard).unwrap();
+                let selected = destination(&target, kind);
+                let parent = target
+                    .state
+                    .directories
+                    .iter()
+                    .find(|entry| Some(entry.path.as_path()) == selected.parent())
+                    .unwrap();
+                let mut native_create = Vec::new();
+                let file = create_temp_at_observed(
+                    &parent.handle,
+                    OsStr::new(&temp_name(STAMP)),
+                    |status| native_create.push(status),
+                )
+                .expect("FIXTURE_FAILURE: FILE_CREATE for original published A");
+                assert_eq!(native_create, [0]);
+                let entry =
+                    BoundEntry::created(parent.path.join(temp_name(STAMP)), file, false).unwrap();
+                let a = opened_identity(&entry.handle);
+                retained_matches(entry.fingerprint, a);
+                let mut writer = &entry.handle;
+                writer.write_all(BYTES).unwrap();
+                entry.handle.sync_all().unwrap();
+                let mut native_rename = Vec::new();
+                let mut rename_events = Vec::new();
+                let renamed = restore_file_step(
+                    &target,
+                    &entry,
+                    &selected,
+                    RestoreFilePhase::Rename,
+                    &mut |p, path| {
+                        let p = point(p);
+                        rename_events.push(p);
+                        assert_eq!(path, &selected);
+                        if p == 9 && rename_observer_error {
+                            Err(fault())
+                        } else {
+                            Ok(())
+                        }
+                    },
+                    |file| {
+                        rename_new_at_observed(
+                            file,
+                            &parent.handle,
+                            selected.file_name().unwrap(),
+                            |status| native_rename.push(status),
+                        )
+                    },
+                );
+                assert_eq!(
+                    native_rename,
+                    [0],
+                    "actual native rename must succeed independently of observer result"
+                );
+                assert_eq!(rename_events, [8, 9]);
+                assert_eq!(renamed.is_err(), rename_observer_error);
+                assert!(!entry.path.exists());
+                assert_eq!(identity(&selected), a);
+                assert_eq!(fs::read(&selected).unwrap(), BYTES);
+                target.recheck().unwrap();
+                eprintln!("PI3_ABA published-kind-{kind} native_create={native_create:?} native_rename={native_rename:?} rename_observer_error={rename_observer_error} kept_result={renamed:?}");
+                // Retain the exact FILE_CREATE-owned entry handle and fingerprint through readback.
+                // When rename observer failed, the readback callback is no-op apart from observation.
+                exercise_read(
+                    &mut target,
+                    &temp.root,
+                    &selected,
+                    &entry.handle,
+                    entry.fingerprint,
+                    replace,
+                    read_observer_error,
+                    content_only,
+                    &format!("published-kind-{kind}-rename-error-{rename_observer_error}"),
+                );
+                assert_eq!(
+                    renamed.is_err(),
+                    rename_observer_error,
+                    "readback must not synthesize a success from an already-held rename observer error"
+                );
+                assert_eq!(opened_identity(&entry.handle), a);
+                assert_eq!(guard.ensure_writable(), Ok(()));
+                // This fixture owns an actual published file, not the production memory-completion
+                // transition. That call-site guard and existing pi3_26 are separate acceptance evidence.
+            }
+        }
+
+        #[test]
+        fn aba01_observed_same_a_passes_and_safe_observer_err_keeps_token() {
+            run(
+                "aba01_observed_same_a_passes_and_safe_observer_err_keeps_token",
+                || {
+                    observed_case(false, false);
+                    observed_case(false, true);
+                },
+            );
+        }
+        #[test]
+        fn aba02_observed_a_opened_same_bytes_b_ok_callback_is_rejected_before_read() {
+            run(
+                "aba02_observed_a_opened_same_bytes_b_ok_callback_is_rejected_before_read",
+                || observed_case(true, false),
+            );
+        }
+        #[test]
+        fn aba03_observed_a_opened_same_bytes_b_err_callback_is_never_called() {
+            run(
+                "aba03_observed_a_opened_same_bytes_b_err_callback_is_never_called",
+                || observed_case(true, true),
+            );
+        }
+        #[test]
+        fn aba04_published_same_a_passes_with_rename_ok_and_preserved_observer_err() {
+            run(
+                "aba04_published_same_a_passes_with_rename_ok_and_preserved_observer_err",
+                || {
+                    published_case(false, false, false, false);
+                    published_case(false, false, true, false);
+                },
+            );
+        }
+        #[test]
+        fn aba05_published_a_opened_same_bytes_b_ok_callback_is_rejected_before_read() {
+            run(
+                "aba05_published_a_opened_same_bytes_b_ok_callback_is_rejected_before_read",
+                || published_case(true, false, false, false),
+            );
+        }
+        #[test]
+        fn aba06_published_a_opened_same_bytes_b_err_callback_is_never_called() {
+            run(
+                "aba06_published_a_opened_same_bytes_b_err_callback_is_never_called",
+                || published_case(true, true, false, false),
+            );
+        }
+        #[test]
+        fn aba07_published_a_rename_observer_err_does_not_allow_opened_b() {
+            run(
+                "aba07_published_a_rename_observer_err_does_not_allow_opened_b",
+                || published_case(true, false, true, false),
+            );
+        }
+        #[test]
+        fn aba08_content_only_same_backups_same_bytes_opened_b_is_allowed() {
+            run(
+                "aba08_content_only_same_backups_same_bytes_opened_b_is_allowed",
+                || published_case(true, false, false, true),
+            );
         }
     }
 }
@@ -13702,5 +15850,1550 @@ mod i2_pointer_commit_tests {
             drop(storage);
             writable();
         });
+    }
+}
+
+// Independent P-I3 / AH-AC14–16 tests. Only synthetic data; no production ownership.
+#[cfg(all(test, windows, not(feature = "early-trial")))]
+mod i3_pi3_tests {
+    use super::*;
+    use crate::assets::{AssetKind, AssetRef};
+    use crate::store::i2_gate_tests::Temp;
+    use crate::store::i3_ed_tests::{copy_plain_directory, identity, isolated, plain_contents};
+    use crate::store::i3_pi2_fixtures::ledger;
+    use crate::store::i3_pi2_tests::fixture;
+    use practice_history::{BlobRef, Sha256};
+    use std::{io, os::windows::fs::OpenOptionsExt};
+
+    pub(super) const BYTES: &[u8] = b"abc";
+    pub(super) const HASH: &str =
+        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+    pub(super) const STAMP: i64 = 123456789;
+    pub(super) fn media() -> AssetRef {
+        AssetRef {
+            id: HASH.into(),
+            kind: AssetKind::FileBlob,
+            bytes: 3,
+        }
+    }
+    pub(super) fn history() -> BlobRef {
+        BlobRef {
+            sha256: Sha256::parse(HASH).unwrap(),
+            bytes: 3,
+        }
+    }
+    pub(super) fn fault() -> io::Error {
+        io::Error::other("P-I3 independent observer fault")
+    }
+    pub(super) fn run(name: &str, body: impl FnOnce()) {
+        isolated(&format!("store::i3_pi3_tests::{name}"), body);
+    }
+    pub(super) fn point(point: RestoreIoPoint) -> usize {
+        match point {
+            RestoreIoPoint::BeforeDirectoryCreate => 0,
+            RestoreIoPoint::AfterDirectoryCreate => 1,
+            RestoreIoPoint::BeforeTempCreate => 2,
+            RestoreIoPoint::AfterTempCreate => 3,
+            RestoreIoPoint::BeforeWrite => 4,
+            RestoreIoPoint::AfterWrite => 5,
+            RestoreIoPoint::BeforeSync => 6,
+            RestoreIoPoint::AfterSync => 7,
+            RestoreIoPoint::BeforeRename => 8,
+            RestoreIoPoint::AfterRename => 9,
+            RestoreIoPoint::BeforeRead => 10,
+            RestoreIoPoint::AfterRead => 11,
+        }
+    }
+    pub(super) fn memory_name(stamp: i64) -> String {
+        format!(
+            "progress-memory-before-restore-{}-{stamp}.json",
+            std::process::id()
+        )
+    }
+    pub(super) fn temp_name(stamp: i64) -> String {
+        format!(".tmp-restore-{}-{stamp}", std::process::id())
+    }
+    pub(super) fn rejected_without_more_writes(target: &mut RestoreTarget<'_, '_>, root: &Path) {
+        let before = ledger(root);
+        assert!(
+            target.recheck().is_err(),
+            "permanent token revocation required"
+        );
+        assert!(target.publish_media(&media(), BYTES).is_err());
+        assert!(target.publish_history(&history(), BYTES).is_err());
+        assert!(target.preserve_memory(BYTES).is_err());
+        assert!(target.recheck_memory(BYTES).is_err());
+        assert!(target.check_media(&media(), BYTES).is_err());
+        let mut events = 0;
+        assert!(publish_restore_leaf_with(
+            target,
+            RestoreLeaf::Media(&media()),
+            BYTES,
+            Some(STAMP + 1),
+            &mut |_, _| {
+                events += 1;
+                Ok(())
+            }
+        )
+        .is_err());
+        assert_eq!(
+            events, 0,
+            "invalid token must refuse before any observer/action"
+        );
+        assert_eq!(ledger(root), before, "invalid token wrote or cleaned up");
+    }
+    pub(super) fn swap(path: &Path) -> PathBuf {
+        let parked = path.with_extension("pi3-parked");
+        let prior = identity(path);
+        let bytes = plain_contents(path);
+        fs::rename(path, &parked)
+            .expect("FIXTURE_FAILURE: real directory rename; no retry or privilege workaround");
+        copy_plain_directory(&parked, path);
+        assert_eq!(identity(&parked), prior);
+        assert_ne!(identity(path), prior);
+        assert_eq!(plain_contents(path), bytes);
+        parked
+    }
+    pub(super) fn repair(path: &Path, parked: &Path) {
+        fs::rename(path, path.with_extension("pi3-replacement"))
+            .expect("FIXTURE_FAILURE: park replacement");
+        fs::rename(parked, path).expect("FIXTURE_FAILURE: restore original directory");
+    }
+    fn publish(
+        target: &mut RestoreTarget<'_, '_>,
+        kind: usize,
+        stamp: Option<i64>,
+        observer: &mut impl FnMut(RestoreIoPoint, &Path) -> io::Result<()>,
+    ) -> Result<(), String> {
+        match kind {
+            0 => publish_restore_leaf_with(
+                target,
+                RestoreLeaf::Media(&media()),
+                BYTES,
+                stamp,
+                observer,
+            ),
+            1 => publish_restore_leaf_with(
+                target,
+                RestoreLeaf::History(&history()),
+                BYTES,
+                stamp,
+                observer,
+            ),
+            2 => publish_restore_leaf_with(target, RestoreLeaf::Memory, BYTES, stamp, observer),
+            _ => unreachable!(),
+        }
+    }
+    fn destination(root: &Path, kind: usize) -> PathBuf {
+        match kind {
+            0 => root.join("assets").join(format!("{HASH}.bin")),
+            1 => root
+                .join("audio-history/assets")
+                .join(format!("{HASH}.bin")),
+            2 => root.join("backups").join(memory_name(STAMP)),
+            _ => unreachable!(),
+        }
+    }
+
+    #[test]
+    fn pi3_01_new_media_history_memory_publish_exact_paths_and_all_events() {
+        run(
+            "pi3_01_new_media_history_memory_publish_exact_paths_and_all_events",
+            || {
+                for kind in 0..3 {
+                    for mask in [0, 15] {
+                        let temp = Temp::new();
+                        let storage = fixture(&temp, mask);
+                        let guard = acquire_progress_write().unwrap();
+                        let mut target =
+                            observe_restore_target_under_guard(&storage, &guard).unwrap();
+                        let before = ledger(&temp.root);
+                        let mut events = Vec::new();
+                        publish(&mut target, kind, Some(STAMP), &mut |p, path| {
+                            events.push((point(p), path.to_owned()));
+                            Ok(())
+                        })
+                        .expect("P-I3: native create/write/sync/rename/read success");
+                        let dest = destination(&storage.dir, kind);
+                        assert_eq!(fs::read(&dest).unwrap(), BYTES);
+                        let mut expected = Vec::new();
+                        if mask == 0 {
+                            for _ in 0..if kind == 1 { 2 } else { 1 } {
+                                expected.extend([0, 1]);
+                            }
+                        }
+                        expected.extend(2..12);
+                        assert_eq!(events.iter().map(|v| v.0).collect::<Vec<_>>(), expected);
+                        for (p, path) in &events {
+                            assert!(path.is_absolute());
+                            if *p < 2 {
+                                assert!(path.ends_with(if kind == 2 {
+                                    Path::new("backups")
+                                } else if kind == 0 {
+                                    Path::new("assets")
+                                } else if path.file_name().unwrap() == "audio-history" {
+                                    Path::new("audio-history")
+                                } else {
+                                    Path::new("audio-history/assets")
+                                }));
+                            } else if *p < 8 {
+                                assert_eq!(
+                                    path.file_name().unwrap(),
+                                    std::ffi::OsStr::new(&temp_name(STAMP))
+                                );
+                                assert_eq!(
+                                    identity(path.parent().unwrap()),
+                                    identity(dest.parent().unwrap())
+                                );
+                            } else {
+                                assert_eq!(path.file_name(), dest.file_name());
+                                assert_eq!(
+                                    identity(path.parent().unwrap()),
+                                    identity(dest.parent().unwrap())
+                                );
+                            }
+                        }
+                        let after = ledger(&temp.root);
+                        for (name, entry) in &before {
+                            assert_eq!(
+                                after.get(name),
+                                Some(entry),
+                                "original entry modified: {name:?}"
+                            );
+                        }
+                        let added: Vec<_> = after
+                            .keys()
+                            .filter(|name| !before.contains_key(*name))
+                            .map(|p| p.strip_prefix("host").unwrap().to_owned())
+                            .collect();
+                        let mut expected_added =
+                            vec![dest.strip_prefix(&storage.dir).unwrap().to_owned()];
+                        if mask == 0 {
+                            expected_added.push(
+                                dest.parent()
+                                    .unwrap()
+                                    .strip_prefix(&storage.dir)
+                                    .unwrap()
+                                    .to_owned(),
+                            );
+                            if kind == 1 {
+                                expected_added.push(PathBuf::from("audio-history"));
+                            }
+                        }
+                        expected_added.sort();
+                        assert_eq!(
+                            added, expected_added,
+                            "only fixed directory/leaf may be added"
+                        );
+                        target.recheck().unwrap();
+                        if kind == 2 {
+                            target.recheck_memory(BYTES).unwrap();
+                        }
+                        assert_eq!(guard.ensure_writable(), Ok(()));
+                        eprintln!("P-I3 normal kind={kind} mask={mask} events={expected:?}");
+                    }
+                }
+            },
+        );
+    }
+
+    #[test]
+    fn pi3_02_public_entrypoints_and_chunk_boundary_payloads() {
+        run(
+            "pi3_02_public_entrypoints_and_chunk_boundary_payloads",
+            || {
+                let temp = Temp::new();
+                let storage = fixture(&temp, 0);
+                let guard = acquire_progress_write().unwrap();
+                let mut target = observe_restore_target_under_guard(&storage, &guard).unwrap();
+                for size in [1, 65535, 65536, 65537, crate::assets::MAX_ASSET_BYTES] {
+                    let bytes: Vec<_> = (0..size).map(|i| (i % 251) as u8).collect();
+                    let reference = AssetRef {
+                        id: crate::assets::sha256(&bytes).unwrap(),
+                        kind: AssetKind::FileBlob,
+                        bytes: size as u64,
+                    };
+                    target.publish_media(&reference, &bytes).unwrap();
+                    assert!(target.check_media(&reference, &bytes).unwrap());
+                    assert_eq!(
+                        fs::read(storage.dir.join("assets").join(reference.filename())).unwrap(),
+                        bytes
+                    );
+                }
+                target.publish_history(&history(), BYTES).unwrap();
+                target.preserve_memory(BYTES).unwrap();
+                target.recheck_memory(BYTES).unwrap();
+                assert_eq!(
+                    fs::read(
+                        storage
+                            .dir
+                            .join("audio-history/assets")
+                            .join(format!("{HASH}.bin"))
+                    )
+                    .unwrap(),
+                    BYTES
+                );
+            },
+        );
+    }
+
+    #[test]
+    fn pi3_03_existing_exact_reuse_is_read_only_for_publish_and_check() {
+        run(
+            "pi3_03_existing_exact_reuse_is_read_only_for_publish_and_check",
+            || {
+                for kind in 0..2 {
+                    let temp = Temp::new();
+                    let storage = fixture(&temp, 15);
+                    fs::write(destination(&storage.dir, kind), BYTES).unwrap();
+                    let guard = acquire_progress_write().unwrap();
+                    let mut target = observe_restore_target_under_guard(&storage, &guard).unwrap();
+                    let before = ledger(&temp.root);
+                    let mut events = Vec::new();
+                    publish(&mut target, kind, Some(STAMP), &mut |p, _| {
+                        events.push(point(p));
+                        Ok(())
+                    })
+                    .unwrap();
+                    assert_eq!(
+                        events,
+                        [10, 11],
+                        "existing leaf must not create/write/sync/rename"
+                    );
+                    if kind == 0 {
+                        events.clear();
+                        assert!(check_media_with(&target, &media(), BYTES, &mut |p, _| {
+                            events.push(point(p));
+                            Ok(())
+                        })
+                        .unwrap());
+                        assert_eq!(events, [10, 11]);
+                    }
+                    assert_eq!(ledger(&temp.root), before);
+                    target.recheck().unwrap();
+                }
+            },
+        );
+    }
+
+    #[test]
+    fn pi3_04_check_missing_directory_and_leaf_do_not_create_or_authorize_future_write() {
+        run(
+            "pi3_04_check_missing_directory_and_leaf_do_not_create_or_authorize_future_write",
+            || {
+                for mask in [0, 15] {
+                    let temp = Temp::new();
+                    let storage = fixture(&temp, mask);
+                    let guard = acquire_progress_write().unwrap();
+                    let mut target = observe_restore_target_under_guard(&storage, &guard).unwrap();
+                    let before = ledger(&temp.root);
+                    let mut calls = 0;
+                    assert!(!check_media_with(&target, &media(), BYTES, &mut |_, _| {
+                        calls += 1;
+                        Ok(())
+                    })
+                    .unwrap());
+                    assert!(!target.check_media(&media(), BYTES).unwrap());
+                    assert_eq!(calls, 0);
+                    assert_eq!(ledger(&temp.root), before);
+                    if mask == 15 {
+                        fs::write(destination(&storage.dir, 0), b"xyz").unwrap();
+                        let invaded = ledger(&temp.root);
+                        assert!(target.publish_media(&media(), BYTES).is_err());
+                        assert_eq!(ledger(&temp.root), invaded);
+                    }
+                }
+            },
+        );
+    }
+
+    #[test]
+    fn pi3_05_invalid_input_never_creates_directories_or_calls_observer() {
+        run(
+            "pi3_05_invalid_input_never_creates_directories_or_calls_observer",
+            || {
+                let temp = Temp::new();
+                let storage = fixture(&temp, 0);
+                let guard = acquire_progress_write().unwrap();
+                let before = ledger(&temp.root);
+                let mut invalid = Vec::new();
+                for id in ["../escape".to_owned(), "A".repeat(64), "0".repeat(64)] {
+                    let mut r = media();
+                    r.id = id;
+                    invalid.push(r);
+                }
+                for size in [0, 2, 4, crate::assets::MAX_ASSET_BYTES as u64 + 1] {
+                    let mut r = media();
+                    r.bytes = size;
+                    invalid.push(r);
+                }
+                for kind in [
+                    AssetKind::AudioWav,
+                    AssetKind::ImagePng,
+                    AssetKind::ImageBmp,
+                    AssetKind::ImageGif,
+                    AssetKind::ImageJpeg,
+                    AssetKind::InkJson,
+                ] {
+                    let mut r = media();
+                    r.kind = kind;
+                    invalid.push(r);
+                }
+                let mut calls = 0;
+                for reference in invalid {
+                    let mut target = observe_restore_target_under_guard(&storage, &guard).unwrap();
+                    assert!(target.publish_media(&reference, BYTES).is_err());
+                    let target = observe_restore_target_under_guard(&storage, &guard).unwrap();
+                    assert!(check_media_with(&target, &reference, BYTES, &mut |_, _| {
+                        calls += 1;
+                        Ok(())
+                    })
+                    .is_err());
+                    let mut target = observe_restore_target_under_guard(&storage, &guard).unwrap();
+                    assert!(publish_restore_leaf_with(
+                        &mut target,
+                        RestoreLeaf::Media(&reference),
+                        BYTES,
+                        Some(STAMP),
+                        &mut |_, _| {
+                            calls += 1;
+                            Ok(())
+                        }
+                    )
+                    .is_err());
+                }
+                // Serde is deliberately used to construct an invalid wire reference; parse would reject the fixture before the SUT.
+                let malformed: Sha256 =
+                    serde_json::from_value(serde_json::Value::String("../escape".into())).unwrap();
+                for reference in [
+                    BlobRef {
+                        sha256: malformed,
+                        bytes: 3,
+                    },
+                    BlobRef {
+                        sha256: Sha256::parse(HASH).unwrap(),
+                        bytes: 0,
+                    },
+                    BlobRef {
+                        sha256: Sha256::parse(&"0".repeat(64)).unwrap(),
+                        bytes: 3,
+                    },
+                    BlobRef {
+                        sha256: Sha256::parse(HASH).unwrap(),
+                        bytes: 2,
+                    },
+                ] {
+                    let mut target = observe_restore_target_under_guard(&storage, &guard).unwrap();
+                    assert!(target.publish_history(&reference, BYTES).is_err());
+                }
+                assert_eq!(calls, 0);
+                assert_eq!(ledger(&temp.root), before);
+            },
+        );
+    }
+
+    #[test]
+    fn pi3_06_existing_corruption_length_type_and_hardlink_are_preserved() {
+        run(
+            "pi3_06_existing_corruption_length_type_and_hardlink_are_preserved",
+            || {
+                for operation in 0..3 {
+                    for bad in 0..7 {
+                        let mut temp = Temp::new();
+                        let storage = fixture(&temp, 15);
+                        let dest = destination(&storage.dir, usize::from(operation == 1));
+                        match bad {
+                            0 => fs::write(&dest, b"xyz").unwrap(),
+                            1 => fs::write(&dest, b"ab").unwrap(),
+                            2 => fs::write(&dest, b"abcd").unwrap(),
+                            3 => {
+                                fs::create_dir(&dest).unwrap();
+                                fs::write(dest.join("sentinel"), BYTES).unwrap();
+                            }
+                            4 => {
+                                let original = temp.root.join("hardlink");
+                                fs::write(&original, BYTES).unwrap();
+                                fs::hard_link(&original, &dest).expect("FIXTURE_FAILURE: hardlink");
+                                assert_eq!(identity(&original), identity(&dest));
+                            }
+                            5 => fs::write(&dest, b"").unwrap(),
+                            6 => {
+                                let source = temp.root.join("junction-original");
+                                fs::create_dir(&source).unwrap();
+                                fs::write(source.join("sentinel"), BYTES).unwrap();
+                                temp.junction(&dest, &source);
+                            }
+                            _ => unreachable!(),
+                        }
+                        let guard = acquire_progress_write().unwrap();
+                        let mut target =
+                            observe_restore_target_under_guard(&storage, &guard).unwrap();
+                        let before = ledger(&temp.root);
+                        let result = if operation == 2 {
+                            target.check_media(&media(), BYTES).map(|_| ())
+                        } else {
+                            publish(&mut target, operation, Some(STAMP), &mut |_, _| Ok(()))
+                        };
+                        assert!(result.is_err(), "operation={operation} bad={bad}");
+                        assert_eq!(ledger(&temp.root), before);
+                    }
+                }
+            },
+        );
+    }
+
+    #[test]
+    fn pi3_07_share_denied_read_refuses_without_repair_and_normal_control_reads() {
+        run(
+            "pi3_07_share_denied_read_refuses_without_repair_and_normal_control_reads",
+            || {
+                for operation in 0..3 {
+                    eprintln!("PI3_SHARE operation={operation} begin");
+                    let temp = Temp::new();
+                    let storage = fixture(&temp, 15);
+                    let dest = destination(&storage.dir, usize::from(operation == 1));
+                    fs::write(&dest, BYTES).unwrap();
+                    let guard = acquire_progress_write().unwrap();
+                    let mut target = observe_restore_target_under_guard(&storage, &guard).unwrap();
+                    if operation == 2 {
+                        assert!(target
+                            .check_media(&media(), BYTES)
+                            .expect("normal check_media control"));
+                    } else {
+                        publish(&mut target, operation, Some(STAMP), &mut |_, _| Ok(()))
+                            .expect("normal read control must reach native readonly before denial");
+                    }
+                    assert_eq!(fs::read(&dest).unwrap(), BYTES);
+                    let before = ledger(&temp.root);
+                    eprintln!("PI3_SHARE operation={operation} normal_sut=ok normal_content=abc");
+
+                    // Observe the former attributes-only fixture independently of the SUT.
+                    // Such a holder is not assumed to participate in data-read sharing checks.
+                    let old_holder = OpenOptions::new()
+                        .access_mode(0x80)
+                        .share_mode(0)
+                        .open(&dest)
+                        .expect("FIXTURE_FAILURE: old attributes-only control holder");
+                    let old_open = OpenOptions::new().read(true).share_mode(7).open(&dest);
+                    eprintln!("PI3_SHARE operation={operation} old_holder_access=0x80 share=0 content_open_ok={} win32={:?}", old_open.is_ok(), old_open.as_ref().err().and_then(io::Error::raw_os_error));
+                    if let Ok(mut content) = old_open {
+                        let mut bytes = Vec::new();
+                        std::io::Read::read_to_end(&mut content, &mut bytes).expect(
+                            "FIXTURE_FAILURE: old-holder content read after successful open",
+                        );
+                        assert_eq!(bytes, BYTES);
+                        eprintln!("PI3_SHARE operation={operation} old_holder_content_read=abc");
+                    }
+                    drop(old_holder);
+                    assert_eq!(fs::read(&dest).unwrap(), BYTES);
+
+                    // A real read-access holder with no sharing must deny another data read.
+                    // Prove Win32 sharing violation and attributes-only accessibility before the SUT.
+                    let mut deny = OpenOptions::new()
+                        .read(true)
+                        .share_mode(0)
+                        .open(&dest)
+                        .expect("FIXTURE_FAILURE: ordinary read holder without sharing");
+                    let mut held_bytes = Vec::new();
+                    std::io::Read::read_to_end(&mut deny, &mut held_bytes).unwrap();
+                    assert_eq!(held_bytes, BYTES);
+                    let denied_open = OpenOptions::new().read(true).share_mode(7).open(&dest);
+                    let denied_code = denied_open.as_ref().err().and_then(io::Error::raw_os_error);
+                    eprintln!("PI3_SHARE operation={operation} read_holder_content_open_ok={} win32={denied_code:?}", denied_open.is_ok());
+                    assert_eq!(denied_code, Some(32), "FIXTURE_FAILURE: operation={operation}: content open must independently fail with ERROR_SHARING_VIOLATION");
+                    drop(denied_open);
+                    let attributes = OpenOptions::new().access_mode(0x80).share_mode(7).open(&dest)
+                    .expect("FIXTURE_FAILURE: attributes-only open must still succeed under read denial");
+                    assert_eq!(attributes.metadata().unwrap().len(), BYTES.len() as u64);
+                    drop(attributes);
+                    eprintln!("PI3_SHARE operation={operation} attributes_open=ok holder_content=abc fixture_ready");
+
+                    let result = if operation == 2 {
+                        target.check_media(&media(), BYTES).map(|_| ())
+                    } else {
+                        publish(&mut target, operation, Some(STAMP), &mut |_, _| Ok(()))
+                    };
+                    eprintln!("PI3_SHARE operation={operation} sut_result={result:?}");
+                    drop(deny);
+                    assert_eq!(
+                        fs::read(&dest).unwrap(),
+                        BYTES,
+                        "operation={operation}: released holder must restore normal content read"
+                    );
+                    eprintln!("PI3_SHARE operation={operation} released_content_read=abc");
+                    assert!(
+                        result.is_err(),
+                        "operation={operation}: proven data-read denial must be rejected"
+                    );
+                    assert_eq!(ledger(&temp.root), before);
+                    rejected_without_more_writes(&mut target, &temp.root);
+                    let mut fresh = observe_restore_target_under_guard(&storage, &guard).unwrap();
+                    if operation == 2 {
+                        assert!(fresh
+                            .check_media(&media(), BYTES)
+                            .expect("released sharing: fresh check_media control"));
+                    } else {
+                        publish(&mut fresh, operation, Some(STAMP), &mut |_, _| Ok(()))
+                            .expect("released sharing: fresh publish/reuse control");
+                    }
+                    assert_eq!(ledger(&temp.root), before);
+                    eprintln!("PI3_SHARE operation={operation} revoked_old_token=confirmed fresh_sut=ok ledger=unchanged complete");
+                }
+            },
+        );
+    }
+
+    fn after_read_change(operation: usize, observer_error: bool, bytes: &[u8]) {
+        let temp = Temp::new();
+        let storage = fixture(&temp, 15);
+        let dest = destination(&storage.dir, usize::from(operation == 1));
+        fs::write(&dest, BYTES).unwrap();
+        let guard = acquire_progress_write().unwrap();
+        let mut target = observe_restore_target_under_guard(&storage, &guard).unwrap();
+        let id = identity(&dest);
+        let mut reached = Vec::new();
+        let mut injected = None;
+        let mut observer = |p, path: &Path| {
+            let p = point(p);
+            reached.push(p);
+            if p == 11 {
+                assert_eq!(
+                    fs::read(path).unwrap(),
+                    BYTES,
+                    "first exact read reached valid fixture"
+                );
+                fs::write(path, bytes).expect("FIXTURE_FAILURE: same-identity mutation");
+                assert_eq!(identity(path), id);
+                injected = Some(ledger(&temp.root));
+                if observer_error {
+                    return Err(fault());
+                }
+            }
+            Ok(())
+        };
+        let result = if operation == 2 {
+            check_media_with(&target, &media(), BYTES, &mut observer).map(|_| ())
+        } else {
+            publish(&mut target, operation, Some(STAMP), &mut observer)
+        };
+        assert_eq!(reached, [10, 11]);
+        assert!(result.is_err());
+        assert_eq!(ledger(&temp.root), injected.unwrap());
+        rejected_without_more_writes(&mut target, &temp.root);
+        fs::write(&dest, BYTES).unwrap();
+        rejected_without_more_writes(&mut target, &temp.root);
+        assert_eq!(guard.ensure_writable(), Ok(()));
+    }
+    #[test]
+    fn pi3_08_after_read_same_identity_changed_bytes_ok_is_rejected() {
+        run(
+            "pi3_08_after_read_same_identity_changed_bytes_ok_is_rejected",
+            || {
+                for op in 0..3 {
+                    for bytes in [b"xyz".as_slice(), b"ab", b"abcd"] {
+                        after_read_change(op, false, bytes);
+                    }
+                }
+            },
+        );
+    }
+    #[test]
+    fn pi3_09_after_read_same_identity_changed_bytes_err_still_rechecks() {
+        run(
+            "pi3_09_after_read_same_identity_changed_bytes_err_still_rechecks",
+            || {
+                for op in 0..3 {
+                    after_read_change(op, true, b"xyz");
+                }
+            },
+        );
+    }
+
+    #[test]
+    fn pi3_10_existing_read_observer_errors_preserve_bytes_and_allow_fresh_attempt() {
+        run(
+            "pi3_10_existing_read_observer_errors_preserve_bytes_and_allow_fresh_attempt",
+            || {
+                for op in 0..3 {
+                    for stop in [10, 11] {
+                        let temp = Temp::new();
+                        let storage = fixture(&temp, 15);
+                        fs::write(destination(&storage.dir, usize::from(op == 1)), BYTES).unwrap();
+                        let guard = acquire_progress_write().unwrap();
+                        let mut target =
+                            observe_restore_target_under_guard(&storage, &guard).unwrap();
+                        let before = ledger(&temp.root);
+                        let mut events = Vec::new();
+                        let mut observer = |p, _: &Path| {
+                            let p = point(p);
+                            events.push(p);
+                            if p == stop {
+                                Err(fault())
+                            } else {
+                                Ok(())
+                            }
+                        };
+                        let result = if op == 2 {
+                            check_media_with(&target, &media(), BYTES, &mut observer).map(|_| ())
+                        } else {
+                            publish(&mut target, op, Some(STAMP), &mut observer)
+                        };
+                        assert!(result.is_err());
+                        assert_eq!(events, if stop == 10 { vec![10] } else { vec![10, 11] });
+                        assert_eq!(ledger(&temp.root), before);
+                        target.recheck().unwrap();
+                        assert_eq!(guard.ensure_writable(), Ok(()));
+                        publish(
+                            &mut target,
+                            usize::from(op == 1),
+                            Some(STAMP + 1),
+                            &mut |_, _| Ok(()),
+                        )
+                        .unwrap();
+                        assert_eq!(ledger(&temp.root), before);
+                    }
+                }
+            },
+        );
+    }
+
+    #[test]
+    fn pi3_11_each_new_publish_observer_error_preserves_completed_effects() {
+        run(
+            "pi3_11_each_new_publish_observer_error_preserves_completed_effects",
+            || {
+                for stop in 0..12 {
+                    let temp = Temp::new();
+                    let storage = fixture(&temp, if stop < 2 { 0 } else { 15 });
+                    let guard = acquire_progress_write().unwrap();
+                    let mut target = observe_restore_target_under_guard(&storage, &guard).unwrap();
+                    let mut events = Vec::new();
+                    let mut injected = None;
+                    assert!(publish(&mut target, 0, Some(STAMP), &mut |p, _| {
+                        let p = point(p);
+                        events.push(p);
+                        if p == stop {
+                            injected = Some(ledger(&temp.root));
+                            Err(fault())
+                        } else {
+                            Ok(())
+                        }
+                    })
+                    .is_err());
+                    assert_eq!(
+                        events.last(),
+                        Some(&stop),
+                        "callback must be reached: {stop}"
+                    );
+                    assert_eq!(
+                        events,
+                        if stop < 2 {
+                            (0..=stop).collect::<Vec<_>>()
+                        } else {
+                            (2..=stop).collect::<Vec<_>>()
+                        }
+                    );
+                    assert_eq!(
+                        ledger(&temp.root),
+                        injected.unwrap(),
+                        "must not clean up after observer Err: {stop}"
+                    );
+                    let dest = destination(&storage.dir, 0);
+                    let tmp = storage.dir.join("assets").join(temp_name(STAMP));
+                    if stop < 3 {
+                        assert!(!tmp.exists());
+                        assert!(!dest.exists());
+                    } else if stop < 9 {
+                        assert_eq!(
+                            fs::read(&tmp).unwrap(),
+                            if stop < 5 { b"".as_slice() } else { BYTES }
+                        );
+                        assert!(!dest.exists());
+                    } else {
+                        assert!(!tmp.exists());
+                        assert_eq!(fs::read(&dest).unwrap(), BYTES);
+                    }
+                    target.recheck().unwrap();
+                    assert_eq!(guard.ensure_writable(), Ok(()));
+                    eprintln!("P-I3 observer fault point={stop} events={events:?}");
+                }
+            },
+        );
+    }
+
+    #[test]
+    fn pi3_12_create_and_rename_invasions_never_adopt_or_remove_intruders() {
+        run(
+            "pi3_12_create_and_rename_invasions_never_adopt_or_remove_intruders",
+            || {
+                for stop in [0, 2, 8] {
+                    for observer_error in [false, true] {
+                        let temp = Temp::new();
+                        let storage = fixture(&temp, if stop == 0 { 0 } else { 15 });
+                        let guard = acquire_progress_write().unwrap();
+                        let mut target =
+                            observe_restore_target_under_guard(&storage, &guard).unwrap();
+                        let mut events = Vec::new();
+                        let mut injected = None;
+                        assert!(publish(&mut target, 0, Some(STAMP), &mut |p, path| {
+                            let p = point(p);
+                            events.push(p);
+                            if p == stop {
+                                if stop == 0 {
+                                    fs::create_dir(path).unwrap();
+                                } else {
+                                    fs::write(path, BYTES).unwrap();
+                                }
+                                injected = Some(ledger(&temp.root));
+                                if observer_error {
+                                    return Err(fault());
+                                }
+                            }
+                            Ok(())
+                        })
+                        .is_err());
+                        assert_eq!(events.last(), Some(&stop));
+                        assert_eq!(ledger(&temp.root), injected.unwrap());
+                        rejected_without_more_writes(&mut target, &temp.root);
+                    }
+                }
+            },
+        );
+    }
+
+    #[test]
+    fn pi3_13_created_directory_replacement_is_not_adopted_on_ok_or_err() {
+        run(
+            "pi3_13_created_directory_replacement_is_not_adopted_on_ok_or_err",
+            || {
+                for kind in 0..3 {
+                    for error in [false, true] {
+                        let temp = Temp::new();
+                        let storage = fixture(&temp, 0);
+                        let guard = acquire_progress_write().unwrap();
+                        let mut target =
+                            observe_restore_target_under_guard(&storage, &guard).unwrap();
+                        let mut parked = None;
+                        let mut selected = None;
+                        let mut injected = None;
+                        let mut events = Vec::new();
+                        assert!(publish(&mut target, kind, Some(STAMP), &mut |p, path| {
+                            let p = point(p);
+                            events.push(p);
+                            if p == 1 {
+                                parked = Some(swap(path));
+                                selected = Some(path.to_owned());
+                                injected = Some(ledger(&temp.root));
+                                if error {
+                                    return Err(fault());
+                                }
+                            }
+                            Ok(())
+                        })
+                        .is_err());
+                        assert_eq!(events, [0, 1]);
+                        assert_eq!(ledger(&temp.root), injected.unwrap());
+                        rejected_without_more_writes(&mut target, &temp.root);
+                        repair(&selected.unwrap(), &parked.unwrap());
+                        rejected_without_more_writes(&mut target, &temp.root);
+                    }
+                }
+            },
+        );
+    }
+
+    #[test]
+    fn pi3_14_active_temp_replacement_and_hardlink_revoke_on_ok_and_err() {
+        run(
+            "pi3_14_active_temp_replacement_and_hardlink_revoke_on_ok_and_err",
+            || {
+                for stop in [3, 5, 7] {
+                    for hardlink in [false, true] {
+                        for error in [false, true] {
+                            let temp = Temp::new();
+                            let storage = fixture(&temp, 15);
+                            let guard = acquire_progress_write().unwrap();
+                            let mut target =
+                                observe_restore_target_under_guard(&storage, &guard).unwrap();
+                            let mut injected = None;
+                            let mut reached = Vec::new();
+                            assert!(publish(&mut target, 0, Some(STAMP), &mut |p, path| {
+                                let p = point(p);
+                                reached.push(p);
+                                if p == stop {
+                                    if hardlink {
+                                        fs::hard_link(path, temp.root.join("active-hardlink"))
+                                            .expect("FIXTURE_FAILURE: active hardlink");
+                                    } else {
+                                        let id = identity(path);
+                                        fs::rename(path, temp.root.join("parked-temp"))
+                                            .expect("FIXTURE_FAILURE: active temp rename");
+                                        fs::write(path, b"intruder").unwrap();
+                                        assert_ne!(identity(path), id);
+                                    }
+                                    injected = Some(ledger(&temp.root));
+                                    if error {
+                                        return Err(fault());
+                                    }
+                                }
+                                Ok(())
+                            })
+                            .is_err());
+                            assert_eq!(reached.last(), Some(&stop));
+                            assert_eq!(ledger(&temp.root), injected.unwrap());
+                            rejected_without_more_writes(&mut target, &temp.root);
+                        }
+                    }
+                }
+            },
+        );
+    }
+
+    #[test]
+    fn pi3_15_unrelated_bound_directory_swap_at_every_event_rechecks_ok_and_err() {
+        run(
+            "pi3_15_unrelated_bound_directory_swap_at_every_event_rechecks_ok_and_err",
+            || {
+                for stop in 0..12 {
+                    for error in [false, true] {
+                        let temp = Temp::new();
+                        let storage = fixture(&temp, if stop < 2 { 14 } else { 15 });
+                        let guard = acquire_progress_write().unwrap();
+                        let mut target =
+                            observe_restore_target_under_guard(&storage, &guard).unwrap();
+                        let backups = storage.dir.join("backups");
+                        let mut parked = None;
+                        let mut injected = None;
+                        let mut reached = Vec::new();
+                        assert!(publish(&mut target, 0, Some(STAMP), &mut |p, _| {
+                            let p = point(p);
+                            reached.push(p);
+                            if p == stop {
+                                parked = Some(swap(&backups));
+                                injected = Some(ledger(&temp.root));
+                                if error {
+                                    return Err(fault());
+                                }
+                            }
+                            Ok(())
+                        })
+                        .is_err());
+                        assert_eq!(reached.last(), Some(&stop));
+                        assert_eq!(ledger(&temp.root), injected.unwrap());
+                        rejected_without_more_writes(&mut target, &temp.root);
+                        repair(&backups, &parked.unwrap());
+                        rejected_without_more_writes(&mut target, &temp.root);
+                    }
+                }
+            },
+        );
+    }
+
+    #[test]
+    fn pi3_16_pending_injection_after_write_rechecks_ok_and_err_and_never_recovers() {
+        run(
+            "pi3_16_pending_injection_after_write_rechecks_ok_and_err_and_never_recovers",
+            || {
+                for error in [false, true] {
+                    let temp = Temp::new();
+                    let storage = fixture(&temp, 15);
+                    let guard = acquire_progress_write().unwrap();
+                    let mut target = observe_restore_target_under_guard(&storage, &guard).unwrap();
+                    let pending = storage.dir.join("pending-material-commit.json");
+                    let mut injected = None;
+                    let mut hits = 0;
+                    assert!(publish(&mut target, 0, Some(STAMP), &mut |p, _| {
+                        if point(p) == 5 {
+                            hits += 1;
+                            fs::write(&pending, b"synthetic pending marker").unwrap();
+                            injected = Some(ledger(&temp.root));
+                            if error {
+                                return Err(fault());
+                            }
+                        }
+                        Ok(())
+                    })
+                    .is_err());
+                    assert_eq!(hits, 1);
+                    assert_eq!(ledger(&temp.root), injected.unwrap());
+                    rejected_without_more_writes(&mut target, &temp.root);
+                    fs::remove_file(&pending).unwrap();
+                    rejected_without_more_writes(&mut target, &temp.root);
+                    assert_eq!(guard.ensure_writable(), Ok(()));
+                }
+            },
+        );
+    }
+    fn block(error: bool) {
+        let temp = Temp::new();
+        let storage = fixture(&temp, 15);
+        let guard = acquire_progress_write().unwrap();
+        let mut target = observe_restore_target_under_guard(&storage, &guard).unwrap();
+        let mut hits = 0;
+        let mut injected = None;
+        assert!(publish(&mut target, 0, Some(STAMP), &mut |p, _| {
+            if point(p) == 5 {
+                hits += 1;
+                guard.block_writes();
+                injected = Some(ledger(&temp.root));
+                if error {
+                    return Err(fault());
+                }
+            }
+            Ok(())
+        })
+        .is_err());
+        assert_eq!(hits, 1);
+        assert_eq!(ledger(&temp.root), injected.unwrap());
+        rejected_without_more_writes(&mut target, &temp.root);
+        assert!(guard.ensure_writable().is_err());
+    }
+    #[test]
+    fn pi3_17_guard_block_after_write_ok_is_not_cleared() {
+        run("pi3_17_guard_block_after_write_ok_is_not_cleared", || {
+            block(false)
+        });
+    }
+    #[test]
+    fn pi3_18_guard_block_after_write_err_still_rechecks() {
+        run("pi3_18_guard_block_after_write_err_still_rechecks", || {
+            block(true)
+        });
+    }
+
+    #[test]
+    fn pi3_19_clock_none_and_preexisting_temp_or_memory_name_never_replace() {
+        run(
+            "pi3_19_clock_none_and_preexisting_temp_or_memory_name_never_replace",
+            || {
+                for kind in 0..3 {
+                    for collision in 0..3 {
+                        let temp = Temp::new();
+                        let storage = fixture(&temp, 15);
+                        if collision == 1 {
+                            let dest = destination(&storage.dir, kind);
+                            fs::write(
+                                dest.parent().unwrap().join(temp_name(STAMP)),
+                                b"original temp bytes",
+                            )
+                            .unwrap();
+                        }
+                        if collision == 2 {
+                            if kind != 2 {
+                                continue;
+                            }
+                            fs::write(destination(&storage.dir, kind), BYTES).unwrap();
+                        }
+                        let guard = acquire_progress_write().unwrap();
+                        let mut target =
+                            observe_restore_target_under_guard(&storage, &guard).unwrap();
+                        let before = ledger(&temp.root);
+                        assert!(publish(
+                            &mut target,
+                            kind,
+                            if collision == 0 { None } else { Some(STAMP) },
+                            &mut |_, _| Ok(())
+                        )
+                        .is_err());
+                        assert_eq!(
+                            ledger(&temp.root),
+                            before,
+                            "clock/collision kind={kind} case={collision}"
+                        );
+                    }
+                }
+            },
+        );
+    }
+
+    #[test]
+    fn pi3_20_memory_exact_bounds_once_and_no_seal_rejection() {
+        run(
+            "pi3_20_memory_exact_bounds_once_and_no_seal_rejection",
+            || {
+                for size in [
+                    0,
+                    1,
+                    crate::commit::PROGRESS_LIMIT as usize,
+                    crate::commit::PROGRESS_LIMIT as usize + 1,
+                ] {
+                    let temp = Temp::new();
+                    let storage = fixture(&temp, 15);
+                    let guard = acquire_progress_write().unwrap();
+                    let mut target = observe_restore_target_under_guard(&storage, &guard).unwrap();
+                    let before = ledger(&temp.root);
+                    let bytes = vec![b'x'; size];
+                    let result = publish_restore_leaf_with(
+                        &mut target,
+                        RestoreLeaf::Memory,
+                        &bytes,
+                        Some(STAMP),
+                        &mut |_, _| Ok(()),
+                    );
+                    if size == 0 || size > crate::commit::PROGRESS_LIMIT as usize {
+                        assert!(result.is_err());
+                        assert_eq!(ledger(&temp.root), before);
+                    } else {
+                        result.unwrap();
+                        assert_eq!(fs::read(destination(&storage.dir, 2)).unwrap(), bytes);
+                        target.recheck_memory(&bytes).unwrap();
+                        let sealed = ledger(&temp.root);
+                        assert!(
+                            target.preserve_memory(&bytes).is_err(),
+                            "one memory publication per token"
+                        );
+                        assert_eq!(ledger(&temp.root), sealed);
+                    }
+                }
+                let temp = Temp::new();
+                let storage = fixture(&temp, 15);
+                let guard = acquire_progress_write().unwrap();
+                let mut target = observe_restore_target_under_guard(&storage, &guard).unwrap();
+                assert!(target.recheck_memory(BYTES).is_err());
+                rejected_without_more_writes(&mut target, &temp.root);
+            },
+        );
+    }
+
+    #[test]
+    fn pi3_21_memory_recheck_rejects_wrong_expected_corruption_missing_and_read_denial() {
+        run(
+            "pi3_21_memory_recheck_rejects_wrong_expected_corruption_missing_and_read_denial",
+            || {
+                for bad in 0..6 {
+                    eprintln!("PI3_MEMORY bad={bad} begin");
+                    let temp = Temp::new();
+                    let storage = fixture(&temp, 15);
+                    let guard = acquire_progress_write().unwrap();
+                    let mut target = observe_restore_target_under_guard(&storage, &guard).unwrap();
+                    publish(&mut target, 2, Some(STAMP), &mut |_, _| Ok(())).unwrap();
+                    target
+                        .recheck_memory(BYTES)
+                        .expect("normal exact memory recheck before mutation/denial");
+                    let dest = destination(&storage.dir, 2);
+                    assert_eq!(fs::read(&dest).unwrap(), BYTES);
+                    eprintln!("PI3_MEMORY bad={bad} normal_sut=ok normal_content=abc");
+                    let mut deny = None;
+                    let before_denial = ledger(&temp.root);
+                    match bad {
+                        0 => {}
+                        1 => fs::write(&dest, b"xyz").unwrap(),
+                        2 => fs::write(&dest, b"ab").unwrap(),
+                        3 => fs::write(&dest, b"abcd").unwrap(),
+                        4 => fs::remove_file(&dest).unwrap(),
+                        5 => {
+                            let old_holder = OpenOptions::new()
+                                .access_mode(0x80)
+                                .share_mode(0)
+                                .open(&dest)
+                                .expect(
+                                    "FIXTURE_FAILURE: old attributes-only memory control holder",
+                                );
+                            let old_open = OpenOptions::new().read(true).share_mode(7).open(&dest);
+                            eprintln!("PI3_MEMORY bad={bad} old_holder_access=0x80 share=0 content_open_ok={} win32={:?}", old_open.is_ok(), old_open.as_ref().err().and_then(io::Error::raw_os_error));
+                            if let Ok(mut content) = old_open {
+                                let mut bytes = Vec::new();
+                                std::io::Read::read_to_end(&mut content, &mut bytes)
+                                .expect("FIXTURE_FAILURE: old-holder memory content read after successful open");
+                                assert_eq!(bytes, BYTES);
+                                eprintln!("PI3_MEMORY bad={bad} old_holder_content_read=abc");
+                            }
+                            drop(old_holder);
+                            assert_eq!(fs::read(&dest).unwrap(), BYTES);
+                            target
+                                .recheck_memory(BYTES)
+                                .expect("memory remains exact after old-holder control");
+
+                            let mut holder = OpenOptions::new().read(true).share_mode(0).open(&dest)
+                            .expect("FIXTURE_FAILURE: ordinary memory read holder without sharing after file handles close");
+                            let mut held_bytes = Vec::new();
+                            std::io::Read::read_to_end(&mut holder, &mut held_bytes).unwrap();
+                            assert_eq!(held_bytes, BYTES);
+                            let denied_open =
+                                OpenOptions::new().read(true).share_mode(7).open(&dest);
+                            let denied_code =
+                                denied_open.as_ref().err().and_then(io::Error::raw_os_error);
+                            eprintln!("PI3_MEMORY bad={bad} read_holder_content_open_ok={} win32={denied_code:?}", denied_open.is_ok());
+                            assert_eq!(denied_code, Some(32), "FIXTURE_FAILURE: memory content open must independently fail with ERROR_SHARING_VIOLATION");
+                            drop(denied_open);
+                            let attributes = OpenOptions::new().access_mode(0x80).share_mode(7).open(&dest)
+                            .expect("FIXTURE_FAILURE: memory attributes-only open must succeed under data-read denial");
+                            assert_eq!(attributes.metadata().unwrap().len(), BYTES.len() as u64);
+                            drop(attributes);
+                            eprintln!("PI3_MEMORY bad={bad} attributes_open=ok holder_content=abc fixture_ready");
+                            deny = Some(holder);
+                        }
+                        _ => unreachable!(),
+                    }
+                    let injected = if deny.is_some() {
+                        before_denial
+                    } else {
+                        ledger(&temp.root)
+                    };
+                    let result = target.recheck_memory(if bad == 0 { b"xyz" } else { BYTES });
+                    eprintln!("PI3_MEMORY bad={bad} sut_result={result:?}");
+                    drop(deny);
+                    if bad == 5 {
+                        assert_eq!(
+                            fs::read(&dest).unwrap(),
+                            BYTES,
+                            "memory read must succeed after holder release"
+                        );
+                        eprintln!("PI3_MEMORY bad={bad} released_content_read=abc");
+                    }
+                    assert!(
+                        result.is_err(),
+                        "bad={bad}: memory violation must be rejected"
+                    );
+                    assert_eq!(ledger(&temp.root), injected);
+                    let after = ledger(&temp.root);
+                    rejected_without_more_writes(&mut target, &temp.root);
+                    assert_eq!(ledger(&temp.root), after);
+                    eprintln!(
+                        "PI3_MEMORY bad={bad} revoked_old_token=confirmed ledger=unchanged complete"
+                    );
+                }
+            },
+        );
+    }
+
+    fn memory_end(error: bool, replace: bool) {
+        let temp = Temp::new();
+        let storage = fixture(&temp, 15);
+        let guard = acquire_progress_write().unwrap();
+        let mut target = observe_restore_target_under_guard(&storage, &guard).unwrap();
+        publish(&mut target, 2, Some(STAMP), &mut |_, _| Ok(())).unwrap();
+        target.recheck_memory(BYTES).unwrap();
+        let backups = storage.dir.join("backups");
+        let old = identity(&backups);
+        // Actual rename requires the child file handles to have closed. No ACL/lock workaround.
+        let parked = if replace { Some(swap(&backups)) } else { None };
+        let injected = ledger(&temp.root);
+        let observed: io::Result<()> = if error { Err(fault()) } else { Ok(()) };
+        let checked = target.recheck().and_then(|()| target.recheck_memory(BYTES));
+        if replace {
+            assert!(checked.is_err());
+            assert_eq!(ledger(&temp.root), injected);
+            rejected_without_more_writes(&mut target, &temp.root);
+            repair(&backups, &parked.unwrap());
+            assert_eq!(identity(&backups), old);
+            rejected_without_more_writes(&mut target, &temp.root);
+        } else {
+            checked.unwrap();
+            assert_eq!(ledger(&temp.root), injected);
+            assert_eq!(observed.is_err(), error);
+            target.recheck_memory(BYTES).unwrap();
+        }
+        assert_eq!(guard.ensure_writable(), Ok(()));
+    }
+    #[test]
+    fn pi3_22_memory_handles_closed_same_contents_new_backups_ok_revokes() {
+        run(
+            "pi3_22_memory_handles_closed_same_contents_new_backups_ok_revokes",
+            || memory_end(false, true),
+        );
+    }
+    #[test]
+    fn pi3_23_memory_handles_closed_same_contents_new_backups_err_revokes() {
+        run(
+            "pi3_23_memory_handles_closed_same_contents_new_backups_err_revokes",
+            || memory_end(true, true),
+        );
+    }
+    #[test]
+    fn pi3_24_memory_unchanged_ok_can_recheck() {
+        run("pi3_24_memory_unchanged_ok_can_recheck", || {
+            memory_end(false, false)
+        });
+    }
+    #[test]
+    fn pi3_25_memory_unchanged_err_keeps_seal_and_does_not_block_guard() {
+        run(
+            "pi3_25_memory_unchanged_err_keeps_seal_and_does_not_block_guard",
+            || memory_end(true, false),
+        );
+    }
+
+    #[test]
+    fn pi3_26_memory_same_bytes_new_file_satisfies_content_seal() {
+        run(
+            "pi3_26_memory_same_bytes_new_file_satisfies_content_seal",
+            || {
+                let temp = Temp::new();
+                let storage = fixture(&temp, 15);
+                let guard = acquire_progress_write().unwrap();
+                let mut target = observe_restore_target_under_guard(&storage, &guard).unwrap();
+                publish(&mut target, 2, Some(STAMP), &mut |_, _| Ok(())).unwrap();
+                let dest = destination(&storage.dir, 2);
+                let old = identity(&dest);
+                fs::rename(&dest, storage.dir.join("backups/original-memory"))
+                    .expect("FIXTURE_FAILURE: memory file rename");
+                fs::write(&dest, BYTES).unwrap();
+                assert_ne!(identity(&dest), old);
+                let before = ledger(&temp.root);
+                target.recheck_memory(BYTES).unwrap();
+                assert_eq!(ledger(&temp.root), before);
+            },
+        );
+    }
+
+    #[test]
+    fn pi3_27_new_publish_after_rename_err_still_rechecks_content() {
+        run(
+            "pi3_27_new_publish_after_rename_err_still_rechecks_content",
+            || {
+                for kind in 0..3 {
+                    for corrupt in [false, true] {
+                        let temp = Temp::new();
+                        let storage = fixture(&temp, 15);
+                        let guard = acquire_progress_write().unwrap();
+                        let mut target =
+                            observe_restore_target_under_guard(&storage, &guard).unwrap();
+                        let mut events = Vec::new();
+                        let mut injected = None;
+                        assert!(publish(&mut target, kind, Some(STAMP), &mut |p, path| {
+                            let p = point(p);
+                            events.push(p);
+                            if p == 9 {
+                                assert_eq!(fs::read(path).unwrap(), BYTES);
+                                if corrupt {
+                                    fs::write(path, b"xyz").unwrap();
+                                }
+                                injected = Some(ledger(&temp.root));
+                                return Err(fault());
+                            }
+                            Ok(())
+                        })
+                        .is_err());
+                        assert_eq!(
+                            events,
+                            (2..10).collect::<Vec<_>>(),
+                            "error-triggered final exact read must have no observer recursion"
+                        );
+                        assert_eq!(ledger(&temp.root), injected.unwrap());
+                        if corrupt {
+                            rejected_without_more_writes(&mut target, &temp.root);
+                        } else {
+                            target.recheck().unwrap();
+                        }
+                        if kind == 2 {
+                            assert!(
+                                target.recheck_memory(BYTES).is_err(),
+                                "observer Err cannot complete memory seal"
+                            );
+                        }
+                        assert_eq!(guard.ensure_writable(), Ok(()));
+                    }
+                }
+            },
+        );
+    }
+
+    #[test]
+    fn pi3_28_memory_read_corruption_and_read_observer_error_never_create_seal() {
+        run(
+            "pi3_28_memory_read_corruption_and_read_observer_error_never_create_seal",
+            || {
+                for corrupt in [false, true] {
+                    for error in [false, true] {
+                        if !corrupt && !error {
+                            continue;
+                        }
+                        let temp = Temp::new();
+                        let storage = fixture(&temp, 15);
+                        let guard = acquire_progress_write().unwrap();
+                        let mut target =
+                            observe_restore_target_under_guard(&storage, &guard).unwrap();
+                        let mut hits = 0;
+                        let mut injected = None;
+                        assert!(publish(&mut target, 2, Some(STAMP), &mut |p, path| {
+                            if point(p) == 11 {
+                                hits += 1;
+                                if corrupt {
+                                    let id = identity(path);
+                                    fs::write(path, b"xyz").unwrap();
+                                    assert_eq!(identity(path), id);
+                                }
+                                injected = Some(ledger(&temp.root));
+                                if error {
+                                    return Err(fault());
+                                }
+                            }
+                            Ok(())
+                        })
+                        .is_err());
+                        assert_eq!(hits, 1);
+                        assert_eq!(ledger(&temp.root), injected.unwrap());
+                        assert!(target.recheck_memory(BYTES).is_err());
+                        rejected_without_more_writes(&mut target, &temp.root);
+                    }
+                }
+            },
+        );
+    }
+
+    #[test]
+    fn pi3_29_check_media_directory_swap_ok_and_err_is_read_only_permanent_failure() {
+        run(
+            "pi3_29_check_media_directory_swap_ok_and_err_is_read_only_permanent_failure",
+            || {
+                for stop in [10, 11] {
+                    for error in [false, true] {
+                        let temp = Temp::new();
+                        let storage = fixture(&temp, 15);
+                        fs::write(destination(&storage.dir, 0), BYTES).unwrap();
+                        let guard = acquire_progress_write().unwrap();
+                        let mut target =
+                            observe_restore_target_under_guard(&storage, &guard).unwrap();
+                        let backups = storage.dir.join("backups");
+                        let mut parked = None;
+                        let mut injected = None;
+                        let mut events = Vec::new();
+                        assert!(check_media_with(&target, &media(), BYTES, &mut |p, _| {
+                            let p = point(p);
+                            events.push(p);
+                            if p == stop {
+                                parked = Some(swap(&backups));
+                                injected = Some(ledger(&temp.root));
+                                if error {
+                                    return Err(fault());
+                                }
+                            }
+                            Ok(())
+                        })
+                        .is_err());
+                        assert_eq!(events, if stop == 10 { vec![10] } else { vec![10, 11] });
+                        assert_eq!(ledger(&temp.root), injected.unwrap());
+                        rejected_without_more_writes(&mut target, &temp.root);
+                        repair(&backups, &parked.unwrap());
+                        rejected_without_more_writes(&mut target, &temp.root);
+                    }
+                }
+            },
+        );
+    }
+
+    #[test]
+    fn pi3_30_observed_existing_leaf_disappearance_never_switches_to_create() {
+        run(
+            "pi3_30_observed_existing_leaf_disappearance_never_switches_to_create",
+            || {
+                for op in 0..3 {
+                    for stop in [10, 11] {
+                        for error in [false, true] {
+                            let temp = Temp::new();
+                            let storage = fixture(&temp, 15);
+                            let dest = destination(&storage.dir, usize::from(op == 1));
+                            fs::write(&dest, BYTES).unwrap();
+                            let guard = acquire_progress_write().unwrap();
+                            let mut target =
+                                observe_restore_target_under_guard(&storage, &guard).unwrap();
+                            let mut injected = None;
+                            let mut events = Vec::new();
+                            let mut observer = |p, path: &Path| {
+                                let p = point(p);
+                                events.push(p);
+                                if p == stop {
+                                    fs::rename(path, temp.root.join("observed-leaf-parked"))
+                                        .expect("FIXTURE_FAILURE: actual observed leaf rename");
+                                    injected = Some(ledger(&temp.root));
+                                    if error {
+                                        return Err(fault());
+                                    }
+                                }
+                                Ok(())
+                            };
+                            let result = if op == 2 {
+                                check_media_with(&target, &media(), BYTES, &mut observer)
+                                    .map(|_| ())
+                            } else {
+                                publish(&mut target, op, Some(STAMP), &mut observer)
+                            };
+                            assert!(result.is_err());
+                            assert_eq!(events.last(), Some(&stop));
+                            assert!(!dest.exists());
+                            assert_eq!(ledger(&temp.root), injected.unwrap());
+                            rejected_without_more_writes(&mut target, &temp.root);
+                        }
+                    }
+                }
+            },
+        );
+    }
+
+    #[test]
+    fn pi3_31_target_drop_cancels_without_writes_and_guard_excludes_normal_writer() {
+        run(
+            "pi3_31_target_drop_cancels_without_writes_and_guard_excludes_normal_writer",
+            || {
+                use std::{sync::mpsc, thread, time::Duration};
+                let temp = Temp::new();
+                let storage = fixture(&temp, 0);
+                let guard = acquire_progress_write().unwrap();
+                let target = observe_restore_target_under_guard(&storage, &guard).unwrap();
+                let before = ledger(&temp.root);
+                let (started_tx, started_rx) = mpsc::channel();
+                let (entered_tx, entered_rx) = mpsc::channel();
+                let worker = thread::spawn(move || {
+                    started_tx.send(()).unwrap();
+                    let _writer = acquire_progress_write().unwrap();
+                    entered_tx.send(()).unwrap();
+                });
+                started_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+                assert_eq!(
+                    entered_rx.recv_timeout(Duration::from_millis(200)),
+                    Err(mpsc::RecvTimeoutError::Timeout)
+                );
+                drop(target);
+                assert_eq!(ledger(&temp.root), before);
+                assert_eq!(entered_rx.try_recv(), Err(mpsc::TryRecvError::Empty));
+                drop(guard);
+                entered_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+                worker.join().unwrap();
+                assert_eq!(ledger(&temp.root), before);
+            },
+        );
+    }
+
+    #[test]
+    fn pi3_32_all_seven_media_kinds_use_fixed_filename_and_reuse_without_writes() {
+        run(
+            "pi3_32_all_seven_media_kinds_use_fixed_filename_and_reuse_without_writes",
+            || {
+                let temp = Temp::new();
+                let storage = fixture(&temp, 15);
+                let guard = acquire_progress_write().unwrap();
+                let mut target = observe_restore_target_under_guard(&storage, &guard).unwrap();
+                for (kind, suffix, bytes) in [
+                    (AssetKind::FileBlob, "bin", BYTES),
+                    (
+                        AssetKind::AudioWav,
+                        "wav",
+                        b"RIFF\x00\x00\x00\x00WAVE".as_slice(),
+                    ),
+                    (AssetKind::ImagePng, "png", b"\x89PNG\r\n\x1a\n".as_slice()),
+                    (AssetKind::ImageBmp, "bmp", b"BM".as_slice()),
+                    (AssetKind::ImageGif, "gif", b"GIF89a".as_slice()),
+                    (AssetKind::ImageJpeg, "jpg", b"\xff\xd8\xff".as_slice()),
+                    (AssetKind::InkJson, "json", b"{}".as_slice()),
+                ] {
+                    let reference = AssetRef {
+                        id: crate::assets::sha256(bytes).unwrap(),
+                        kind,
+                        bytes: bytes.len() as u64,
+                    };
+                    target.publish_media(&reference, bytes).unwrap();
+                    let dest = storage
+                        .dir
+                        .join("assets")
+                        .join(format!("{}.{suffix}", reference.id));
+                    assert_eq!(fs::read(&dest).unwrap(), bytes);
+                    let before = ledger(&temp.root);
+                    target.publish_media(&reference, bytes).unwrap();
+                    assert!(target.check_media(&reference, bytes).unwrap());
+                    assert_eq!(ledger(&temp.root), before);
+                }
+            },
+        );
     }
 }
