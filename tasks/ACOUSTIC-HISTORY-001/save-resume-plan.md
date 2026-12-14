@@ -314,3 +314,61 @@ runnerは親が固定したcommit/dirty差分・source/試験EXE hash・case件�
 I7 の共有ライブラリと本体接続は[実装と独立検証](compare-results.md)を終えた。I3 は[統合の判定と参照の検証](backup-v2-results.md)から順に進める。専用の復元処理と画面は後続である。
 
 本plannerはAGENTS、開発体制、KPI、planning-and-task-breakdown全文と参照DoDを読了した。文書のみのpath/差分検査を行い、本体試験は実施しない。指定model/effortは `gpt-6-astra/high`、runtime metadataとusage開始/終了カウンターは未取得、親子包含関係も未確認である。欠測は親の同一task記録へ渡し、推定で埋めない。
+
+### I3-C限定追補：現行controller境界とI6の開始順（2026-12-14）
+
+基準HEAD `8eed72b`。親からP-I2最終Post完了、P-I3作者進行中、P-H/V/A設計済みを受領した。暫定的には「I3-CがI6完成待ち、I6がI3/C1待ち」と読めるが、[I3設計](design-i3.md) §7/8がCに要求しているのはI6の**snapshot/停止境界の確定**である。I6本体完成を先行条件へ追加しない。一方、既存文書には現行controllerから安全に観測する具体契約がなく、C本体をそのまま開始できるとも判断しない。**設計依存を先行して解消し、現行controllerの接合と将来I6のworker実装を分離する**。I3全体/I5/C1完了後にI6本体へ進む既定gateは維持する。
+
+現物根拠は `src/app/backup_ui.rs` の確認時検査が配色だけであること、`src/app/settings_ui.rs` のidleがsession/pending/recorderだけであること、`src/app/qwen_reading_ui.rs::close` がaudio_jobを外しruntime.shutdown_backgroundを呼ぶこと、`src/qwen_reading.rs` がgeneration/token/reapersを既に持つことである。現ReadingControllerは保存済みTrial/RunのI6 controllerではなく、ファイル冒頭にも録音/結果を永続化しない旨がある。現行のgeneration一致検査を、将来の `(TrialId, RunId, input hash, generation, Active)` 条件や保存済み結果採用へ読み替えない。`qwen_dialog=None`、cancel/abort発行、phase=Closed、UI非表示はいずれも実停止完了の証明にならない。P-I3のstore.rsは本判断で読んでいない。
+
+**I3-P後の次の小単位はI3-C0「現行hostの復元前状態境界」**とする。実装対象は現行の処理・未保存情報を副作用なしに観測し、復元用のread-only状態と理由へ写像する接合までである。C0で新apply/exportのUI接続、確認画面描画、新しい取消し/破棄/再始動、履歴job/通信/永続Runを追加しない。将来I6用の表示DTOと停止/遅延結果失効の接合点はdesignerが契約として先行固定できるが、未導入のI6 backendをfake/no-op実装してReadyにしない。将来I6導入時には同じ境界へ実観測を接続し、未接続/未知ならfail-closedとする。
+
+C0本体所有候補は `src/qwen_reading.rs` の現controller読取状態、`src/app/qwen_reading_ui.rs` の録音/再生/復号/結果の読取投影、`src/app/backup_ui.rs` のhost状態集約helperの3本である。作者は各file末尾の専用cfg(test)だけを逐次所有し、旧test・本体とは分離する。既存WordApp fieldsは親moduleから参照できるため、src/app.rsやstore.rsを便宜的に追加しない。閉じた処理のowner保持/停止ackに新field・他crate APIが必要な場合、この3本では不足するので**designerが最小追加所有と別単位をplannerへ返すまで本体着手不可**である。観測不能を0件で埋めてfile数を守らない。所有確定前の実装範囲は0であり、最初のhandoffは設計である。
+
+受入は3条件に限定する。(1) 現行pending/batch/session/録音、Qwenのworker/reapers/復号/再生、未保存音声・結果・ink等、復元で失うか遅れて採用される状態を実ownerへ対応づけ、観測できたIdle/Busy/未保存とUnknownを区別する。Progressの退避対象draftと揮発データを混同しない。(2) 観測は取消し/clear/保存/解析/送信/cleanupを起動せず、source/target ledgerと未保存bytes・世代を保つ。閉じた後のowner不明・停止未確認はUnknownとして許可を発行しない。未知を永続的にReadyへ変換するreset口を作らない。(3) snapshotは過去時点の表示情報であり適用権限ではない。後続Cが確認前と適用直前に再観測し、世代/状態変化・Unknownを拒否できる契約を固定する。停止・遅延結果失効に必要なowner証拠を示せなければC0/Cを未完了のまま返す。
+
+独立PreはC0の正確な署名・状態写像・未保存情報の範囲・close後を含むowner寿命・遅延結果の行先・Readyを裏付ける条件、既存controller非破壊、I6導入時の未接続拒否と所有fileを対象とする。runtime omissionsの `NotObserved {}` は診断値のまま維持し、restore適用許可と兼用しない。既存外部仕様AH-AC09/15/16を再利用するが、新しい自動取消し/未保存内容破棄/復元保証や利用者操作変更が必要ならspec authorへ戻す。PやI5の過去Preでこの新境界を合格扱いしない。
+
+| 単位 | planner / external-spec author | designer | implementer | test author | test runner | reviewer | 難易度/危険・理由 |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| I3-C0 現行状態境界 | 各 `gpt-6-astra/high` | `gpt-6-astra/high` | `gpt-6-astra/high` | `gpt-6-astra/high` | `gpt-6.1-sol/medium` | `gpt-6-astra/high` | 高/高。既存ownerと停止未確認を扱うため契約/本体/独立oracle/PostはAstra、固定差分の検証はSol |
+| 後続I3-C UI接合 | 各 `gpt-6-astra/high` | `gpt-6-astra/high` | `gpt-6-astra/high` | `gpt-6-astra/high` | `gpt-6.1-sol/medium` | `gpt-6-astra/high` | 高/高。確認と直前競合・実保存返却を扱い既定割当を維持。所有精緻化前はdispatchしない |
+
+両単位のモデル/effortは親提供の既定対応値を使用する。親モデル/独立性/役別skill/品質gateは変更せず、実行metadataは別記録する。plannerと外部仕様は固定Astra、外部仕様の新規執筆は現契約内なら非該当である。C0は画面描画非該当、後続UI担当だけ `wordweave-egui-ui` と既存controls/日本語・狭幅・拡大・keyboard検証を適用する。描画規則を本plannerで全文確認したが、今は画面変更を行わない。
+
+- [ ] 親受領後、**designer / `gpt-6-astra/high`** が `design-i3-runtime-boundary.md` 一書だけを所有してC0署名・現controller閉鎖後の観測可能性・将来I6契約を確定する。入力は本節、design-i3 §6–8、design §6、P-V/A確定契約、上記現行controllerだけである。P-I3実装へ割り込まない。
+- [ ] 限定独立Preと必要時planner所有精緻化を終え、**P-M/I/H/V/A全Post・所有返却**後にC0作者→最小API→行動RED→実装→独立runner/Postを行う。設計だけの先行は許容するが、P完了やC0可用性を推定しない。
+- [ ] C0の停止/未知境界が成立してから後続Cのpreview/差分確認・直前再確認・実保存値採用を別設計/限定Preで接合する。確認前writer0、取消しledger不変、engine/POST0、未保存内容保全を既定どおり検証する。C0完成だけでC/I3/C1を閉じない。
+
+C0のrequired verificationは新専用lib case（現controller）とbin wordweave5 case（host投影/集約）であり、作者が作成後に `cargo test --locked --lib <実在filter> -- --list` / `cargo test --locked --bin wordweave5 <実在filter> -- --list` で非0件を固定する。mock workerの取消し前後・遅延完了・未回収・未保存・観測不明・通常idleを独立oracleで分け、既存Qwen controller/close/バックアップ確認の変更影響回帰を行う。実録音/外部送信は使わず、mockの成功を物理停止へ拡張しない。source/試験EXE hash、RED/GREEN/未到達、fmt/diff、独立Pre/Post、Windows全体test/releaseとI10は維持する。
+
+**blocking判定：現時点のI3-C新UI/apply接続はBLOCKED、I6本体もBLOCKEDである。** C側は現controllerの停止/観測契約・独立PreとP完了が未達、I6側はI3/I5/C1が未達である。I5c-2Lの独立crate展開OS5は親引継ぎどおり停止中として保持し、解消・再試行承認と扱わない。環境/権限/設定変更、sandbox迂回、外部実行依頼を追加しない。循環を避けるためI6本体を前倒ししたり、C1を部分合格へ読み替えたりしない。C0の先行設計は実装gateの解除ではない。
+
+本追補だけを末尾へ追加し、既存参照・他節・未完了計画を保持した。検査は読取/文書照合だけであり、コード/試験実行・委譲・git書込はない。usage開始/終了counter・週枠・runtime model/effort metadataは未取得であり、親へ欠測として返す。
+
+#### I3-C0-O：観測・owner追跡の4file所有（2026-12-14）
+
+[C0初稿](design-i3-runtime-boundary.md) SHA-256 `00D1B6F1AA5C8194F7A65439B10B1D74FC76A1EBF6799EDE6EBAA0E34AAF9D8D` は指定値と一致した。§5の不足を受け、前節の暫定3fileを**C0-Oの4file**へ限定精緻化する。親提供scoutのAudioLoadJob Drop=cancel/別機会join、Recorder cancel=drop、Speaker Stop失敗可/Drop停止未確認という証拠を採用し、同調査は反復しない。現controller観測とhost寿命追跡を先に閉じ、媒体固有ackとhost全coverageは後続へ分ける。C0-Oの完了をC0全体/Ready成立へ読み替えない。
+
+| file | C0-O本体の限定所有（作者は同file末尾専用cfg(test)のみ） |
+| --- | --- |
+| `src/qwen_reading.rs` | 初稿§3のread-only snapshot。既存worker/reapersの実完了・採用失効をownerと対応づけ、close/drop後の追跡へ渡す最小の保持/終了証拠接合。送信・取消しの意味、公開phase、remote停止保証は変更しない |
+| `src/app/qwen_reading_ui.rs` | Qwen投影、既存開始/採用/明示close/引退時の登録とepoch更新、controllerとruntimeの終了証拠または未確認状態をhostへ移す接合。audio_job/recorder/speakerは存在・開始・owner喪失を記録するだけで停止ackを新設しない |
+| `src/app/backup_ui.rs` | RestoreRuntimeEvidenceの型・owner別遷移・checked epoch・read-only集約。台帳を表示窓の寿命へ置かず、WordAppから保持する。新apply/export/UI描画へ接続しない |
+| `src/app.rs` | WordAppのevidence保持fieldと全初期化、既存Qwen close/None化・アプリ終了経路からの同じ引退helper呼出し、必要な既存更新周期での終了証拠回収だけ。別controller/queue/常駐thread・全UI改修を追加しない |
+
+全4本の本体/cfg(test)を逐次移譲する。第5fileを予備として自動付与しない。media.rs、media/speech.rs、tools/qwen-audio/src/audio_jobs.rs、store.rs、P系の本体、manifest/lockは所有外である。controller snapshotはlib/bin境界で必要なpub読取口だけとし、任意snapshot/Ready生成口を開かない。新規共有registryや全worker改修へ広げず、4本で成立しない具体箇所だけplannerへ返す。
+
+受入は3条件である。(1) **初期idleの出所**：WordApp初期化から追跡開始し、C0-Oが実際に全開始点を覆うQwen ownerだけをNeverStartedとする。未観測の媒体/他ownerまで初期0にせず、既存処理を捕捉できない場合はUnknownで開始する。I6未搭載は明示coverageであり停止ackではない。(2) **寿命とABA**：開始/採用/引退の実遷移でepochとowner状態を更新し、dialog=None後もLive/Retiring/Unknownを失わない。保持taskの実終了と採用経路失効を確認した当該ownerだけをQuiescedへ移す。個数一致・Closed・Drop・shutdown_backgroundだけでは移さず、overflow/登録漏れ/保持不能はUnknownで保持する。(3) **非破壊観測**：snapshotは受信/poll/retain/join/cancel/clearを行わず、未保存bytes・世代・ledgerを保つ。遷移側の終了証拠回収と読取観測を分離し、既存closeの利用者動作・保存/破棄/通信の意味を変えない。媒体ack欠損は理由付きUnknownとして残る。
+
+次はdesignerが**既存 `design-i3-runtime-boundary.md` だけ**を更新し、app.rsの全初期化/close経路を追加確認して、この4本内のexact型/署名、保持task/runtimeの移管・回収主体、epoch更新点、C0-01–05のO実施分と後続分を固定する。単にcontrollerをretainして媒体停止まで証明したとしない。通常idleの試験は「未起動が実証されたQwen分」と「全hostのReady」を明確に分ける。後者は媒体/その他coverageが未完なら未達である。
+
+**限定Pre必須**：controller/runtime ownerの実保持または実ack、WordAppより短いdialog寿命からの移管、全開始/close/初期化経路、初期NeverStartedの根拠、epoch/Unknown保持、closeの既存意味不変、4file内の独立試験到達を確認する。保持方式がUIの待機/取消し/破棄手順や新しい保存保証を変えるなら本単位で決めず仕様へ返す。初稿の署名だけでは実装Pre完了にならない。
+
+- [ ] designer / `gpt-6-astra/high` が上記限定追補を設計へ反映し、read-only reviewer / `gpt-6-astra/high` のPreを通す。設計はP-I3試験と独立して進められる。
+- [ ] **P-M/I/H/V/A全Post・所有返却＋C0-O限定Pre**後に作者→最小API→行動RED→実装→独立runner/Postを行う。前節のlib/bin専用case・既存controller/close回帰、source/EXE hash・未到達記録・fmt/diff・全体gateを維持する。
+- [ ] C0-O Post後、媒体固有ack/残coverageを別単位で設計し、plannerが実ownerとconsumerを含め各最大5fileへ割り当てて限定Preを行う。今回その本体所有/実行は付与しない。Unknownを解消する証拠が揃うまでC0全体・C接続を閉じない。
+
+C0-Oの7役はplanner/external-spec author/designer/implementer/test author/reviewerが各 `gpt-6-astra/high`、test runnerが `gpt-6.1-sol/medium` である。親提供の対応済みexact値を維持し、高難度/高危険のowner寿命と独立oracleをAstra、固定対象の実施をSolへ割り当てる。既存仕様再利用につきspec新規執筆は非該当。後続媒体単位のモデルは同じ候補を維持するが、所有/契約未確定のままdispatchしない。親モデル・役別skill・独立性・品質gateは不変である。
+
+**blockingは部分的に解消**した。C0-Oの計画上のfile所有不足は解消し、次の設計反映へ進める。C0-O本体はP完了/設計Pre待ち、媒体ack・全host Ready・Cの新UI/apply・I6本体は引き続きBLOCKEDである。I5c-2LのOS5停止、未測定/未取得usageも維持する。本追補以外の編集、src/store.rs読取、実装/実行/委譲/git書込は行わない。
