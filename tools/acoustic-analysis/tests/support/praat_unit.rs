@@ -1242,3 +1242,417 @@ mod m2 {
         assert!(state.borrow().dropped);
     }
 }
+
+// I5c-2L: approved praat-resume-plan.md L01-L03, AH-AC01/09.
+// Run this process-global lease gate with --test-threads=1.
+#[cfg(windows)]
+mod lease_resume {
+    use super::*;
+    use crate::{
+        praat::{take_praat_cleanup_warning, PraatBackend, PraatConfig, WavTestPoint},
+        AnalysisError, PitchTrack,
+    };
+    use std::{
+        cell::{Cell, RefCell},
+        collections::BTreeMap,
+        fs,
+        path::{Path, PathBuf},
+        sync::{
+            atomic::{AtomicBool, Ordering},
+            mpsc::{self, Receiver, Sender},
+            Arc, Mutex,
+        },
+        thread::{self, JoinHandle},
+    };
+
+    static SERIAL: Mutex<()> = Mutex::new(());
+    const WAIT: Duration = Duration::from_secs(60);
+    const SENTINEL: &[u8] = b"I5c-2L synthetic original: preserve every byte\0\xff";
+    type Ledger = BTreeMap<PathBuf, Option<Vec<u8>>>;
+
+    fn deadline() -> Instant {
+        Instant::now() + WAIT
+    }
+
+    // Include directories (also empty ones), relative names, and full file bytes.
+    // Only this test's newly allocated TempDir is traversed.
+    fn ledger(root: &Path) -> Ledger {
+        fn visit(root: &Path, directory: &Path, entries: &mut Ledger) {
+            for entry in fs::read_dir(directory).unwrap() {
+                let entry = entry.unwrap();
+                let path = entry.path();
+                let kind = entry.file_type().unwrap();
+                assert!(
+                    !kind.is_symlink(),
+                    "isolated fixture must not contain links"
+                );
+                let relative = path.strip_prefix(root).unwrap().to_owned();
+                if kind.is_dir() {
+                    entries.insert(relative, None);
+                    visit(root, &path, entries);
+                } else {
+                    assert!(kind.is_file());
+                    entries.insert(relative, Some(fs::read(path).unwrap()));
+                }
+            }
+        }
+        let mut entries = BTreeMap::new();
+        visit(root, root, &mut entries);
+        entries
+    }
+
+    struct Fixture {
+        root: tempfile::TempDir,
+        executable: PathBuf,
+        initial: Ledger,
+        samples: Vec<f64>,
+    }
+
+    impl Fixture {
+        fn new() -> Self {
+            let root = tempfile::tempdir().unwrap();
+            for owner in ["A", "B", "constructor"] {
+                let work = root.path().join(owner);
+                fs::create_dir(&work).unwrap();
+                fs::create_dir(work.join("prior owner 日本語")).unwrap();
+                fs::write(work.join("prior owner 日本語/keep.bin"), SENTINEL).unwrap();
+                fs::create_dir(work.join("empty prior directory")).unwrap();
+            }
+            fs::write(root.path().join("synthetic original.bin"), SENTINEL).unwrap();
+            let executable = std::env::var_os("WW_TEST_PRAAT_EXE")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| {
+                    Path::new(env!("CARGO_MANIFEST_DIR"))
+                        .parent()
+                        .unwrap()
+                        .parent()
+                        .unwrap()
+                        .join("tasks/ACOUSTIC-HISTORY-001/artifacts/praat-probe/praat7002-x64v1/Praat.exe")
+                });
+            assert!(
+                executable.is_absolute(),
+                "fixture requires absolute Praat path"
+            );
+            assert_eq!(
+                fs::metadata(&executable)
+                    .expect("UNVERIFIED fixture: pinned local Praat is required")
+                    .len(),
+                96_780_624
+            );
+            let initial = ledger(root.path());
+            let samples = (0..16000)
+                .map(|i| 0.4 * (std::f64::consts::TAU * 200.0 * i as f64 / 8000.0).sin())
+                .collect();
+            Self {
+                root,
+                executable,
+                initial,
+                samples,
+            }
+        }
+
+        fn config(&self, owner: &str) -> PraatConfig {
+            PraatConfig {
+                executable: self.executable.clone(),
+                work_root: self.root.path().join(owner),
+            }
+        }
+
+        fn backend(&self, owner: &str) -> PraatBackend {
+            // Real constructor verifies the fixed SHA, script and version.
+            // Failure here is fixture/setup failure, not lease behavioral RED.
+            PraatBackend::new(self.config(owner), deadline(), &CancellationToken::new())
+                .expect("fixture constructor must verify pinned real Praat")
+        }
+
+        fn clean(&self) {
+            assert!(
+                ledger(self.root.path()) == self.initial,
+                "owned work must be removed; unknown work/original bytes must survive"
+            );
+            assert!(
+                !take_praat_cleanup_warning(),
+                "normal cleanup must not warn"
+            );
+        }
+    }
+
+    fn call(
+        backend: &PraatBackend,
+        samples: &[f64],
+        cancel: &CancellationToken,
+        hook: &dyn Fn(WavTestPoint, &Path) -> Result<(), AnalysisError>,
+    ) -> Result<PitchTrack, AnalysisError> {
+        backend.extract_with_hook(
+            MonoPcm {
+                samples,
+                sample_rate: 8000,
+            },
+            &AnalysisProfile::v1().pitch,
+            deadline(),
+            cancel,
+            hook,
+        )
+    }
+
+    fn bits(samples: &[f64]) -> Vec<u64> {
+        samples.iter().map(|sample| sample.to_bits()).collect()
+    }
+
+    fn assert_200_hz(track: &PitchTrack) {
+        assert!(!track.frames.is_empty());
+        assert!(track.frames.len() <= 6001);
+        let mut previous = -1.0;
+        let mut voiced = 0;
+        for frame in &track.frames {
+            assert!(frame.time_seconds.is_finite());
+            assert!((0.0..=2.0).contains(&frame.time_seconds));
+            assert!(frame.time_seconds > previous);
+            previous = frame.time_seconds;
+            match frame.value {
+                SampleValue::Finite(hz) => {
+                    assert!(hz.is_finite() && (195.0..=205.0).contains(&hz));
+                    voiced += 1;
+                }
+                SampleValue::Missing(MissingReason::Unvoiced) => {}
+                ref other => panic!("unexpected pitch value: {other:?}"),
+            }
+        }
+        assert!(voiced > 0, "analytic 200Hz input must yield voiced frames");
+    }
+
+    #[derive(Clone, Copy)]
+    enum Release {
+        Continue,
+        Fail,
+    }
+
+    struct Outcome {
+        result: Result<PitchTrack, AnalysisError>,
+        input_bits: Vec<u64>,
+        points: Vec<WavTestPoint>,
+        released_by_owner: bool,
+        // Keep A alive through retries: extraction must release the lease,
+        // independently of the backend instance's eventual destruction.
+        _backend: PraatBackend,
+    }
+
+    // Installed before awaiting readiness. Every assertion unwind cancels,
+    // releases and joins only this owned worker; no detached thread/global reset.
+    struct Held {
+        release: Sender<Release>,
+        ready: Receiver<PathBuf>,
+        left_hook: Arc<AtomicBool>,
+        cancel: CancellationToken,
+        worker: Option<JoinHandle<Outcome>>,
+    }
+
+    impl Held {
+        fn start(backend: PraatBackend, samples: Vec<f64>) -> Self {
+            let (release, resume) = mpsc::channel();
+            let (arrived, ready) = mpsc::channel();
+            let left_hook = Arc::new(AtomicBool::new(false));
+            let left = Arc::clone(&left_hook);
+            let cancel = CancellationToken::new();
+            let worker_cancel = cancel.clone();
+            let worker = thread::spawn(move || {
+                let points = RefCell::new(Vec::new());
+                let released_by_owner = Cell::new(false);
+                let result = call(&backend, &samples, &worker_cancel, &|point, path| {
+                    points.borrow_mut().push(point);
+                    if matches!(point, WavTestPoint::BeforeAnalysisRun) {
+                        arrived.send(path.to_owned()).map_err(|_| AnalysisError {
+                            kind: AnalysisErrorKind::BackendFailed,
+                        })?;
+                        let action = resume.recv_timeout(WAIT);
+                        left.store(true, Ordering::SeqCst);
+                        released_by_owner.set(action.is_ok());
+                        match action {
+                            Ok(Release::Continue) => {}
+                            Ok(Release::Fail) | Err(_) => {
+                                return Err(AnalysisError {
+                                    kind: AnalysisErrorKind::BackendFailed,
+                                });
+                            }
+                        }
+                    }
+                    Ok(())
+                });
+                Outcome {
+                    result,
+                    input_bits: bits(&samples),
+                    points: points.into_inner(),
+                    released_by_owner: released_by_owner.get(),
+                    _backend: backend,
+                }
+            });
+            Self {
+                release,
+                ready,
+                left_hook,
+                cancel,
+                worker: Some(worker),
+            }
+        }
+
+        fn held(&self) {
+            assert!(
+                !self.left_hook.load(Ordering::SeqCst),
+                "A must still be held: a queued result after gate timeout is not rejection"
+            );
+        }
+
+        fn finish(mut self, action: Release) -> Outcome {
+            self.release
+                .send(action)
+                .expect("owned holder must be waiting");
+            self.worker
+                .take()
+                .unwrap()
+                .join()
+                .expect("owned worker panicked")
+        }
+    }
+
+    impl Drop for Held {
+        fn drop(&mut self) {
+            if let Some(worker) = self.worker.take() {
+                self.cancel.cancel();
+                let _ = self.release.send(Release::Fail);
+                let _ = worker.join(); // Preserve the original assertion during unwind.
+            }
+        }
+    }
+
+    fn scenario(cancel: bool, fail: bool) {
+        let _serial = SERIAL.lock().unwrap_or_else(|poison| poison.into_inner());
+        let fixture = Fixture::new();
+        let expected_bits = bits(&fixture.samples);
+        let a = fixture.backend("A");
+        let b = fixture.backend("B");
+        fixture.clean();
+        let held = Held::start(a, fixture.samples.clone());
+        let wav = held
+            .ready
+            .recv_timeout(WAIT)
+            .expect("UNREACHED: A must reach real BeforeAnalysisRun");
+        held.held();
+        assert!(wav.starts_with(fixture.root.path().join("A")));
+        assert!(wav.is_file(), "holder must own a real WAV");
+
+        // L01: both competing calls return while A remains at the gate.
+        let before_b = ledger(fixture.root.path());
+        let b_hooks = Cell::new(0);
+        let rejected = call(&b, &fixture.samples, &CancellationToken::new(), &|_, _| {
+            b_hooks.set(b_hooks.get() + 1);
+            Ok(())
+        });
+        held.held();
+        assert_eq!(
+            rejected.expect_err("B must reject, never queue").kind,
+            AnalysisErrorKind::ResourceLimit
+        );
+        assert_eq!(b_hooks.get(), 0, "rejected B must not reach any WAV hook");
+        assert!(
+            ledger(fixture.root.path()) == before_b,
+            "B rejection mutated work"
+        );
+        assert_eq!(bits(&fixture.samples), expected_bits);
+
+        let before_constructor = ledger(fixture.root.path());
+        let rejected = PraatBackend::new(
+            fixture.config("constructor"),
+            deadline(),
+            &CancellationToken::new(),
+        );
+        held.held();
+        match rejected {
+            Err(error) => assert_eq!(error.kind, AnalysisErrorKind::ResourceLimit),
+            Ok(_) => panic!("constructor must reject while A holds the common lease"),
+        }
+        assert!(
+            ledger(fixture.root.path()) == before_constructor,
+            "constructor rejection mutated work"
+        );
+        held.held();
+
+        if cancel {
+            held.cancel.cancel(); // Real token, at the observed pre-spawn boundary.
+        }
+        let outcome = held.finish(if fail {
+            Release::Fail
+        } else {
+            Release::Continue
+        });
+        assert!(
+            outcome.released_by_owner,
+            "gate timeout/disconnection must not impersonate the requested failure"
+        );
+        assert_eq!(outcome.input_bits, expected_bits);
+        assert_eq!(
+            outcome
+                .points
+                .iter()
+                .filter(|point| matches!(point, WavTestPoint::BeforeAnalysisRun))
+                .count(),
+            1
+        );
+        assert!(matches!(
+            outcome.points.last(),
+            Some(WavTestPoint::BeforeAnalysisRun)
+        ));
+        if cancel || fail {
+            assert_eq!(
+                outcome
+                    .result
+                    .expect_err("pre-spawn interruption must return no track")
+                    .kind,
+                if cancel {
+                    AnalysisErrorKind::Cancelled
+                } else {
+                    AnalysisErrorKind::BackendFailed
+                }
+            );
+        } else {
+            assert_200_hz(&outcome.result.expect("released A must complete"));
+        }
+        assert!(!wav.exists() && !wav.parent().unwrap().exists());
+        fixture.clean();
+
+        // L02/L03: a fresh real call and constructor recover without resetting lease.
+        let retry_hooks = Cell::new(0);
+        let track = call(
+            &b,
+            &fixture.samples,
+            &CancellationToken::new(),
+            &|point, _| {
+                if matches!(point, WavTestPoint::BeforeAnalysisRun) {
+                    retry_hooks.set(retry_hooks.get() + 1);
+                }
+                Ok(())
+            },
+        )
+        .expect("B must succeed after A releases the common lease");
+        assert_eq!(retry_hooks.get(), 1);
+        assert_200_hz(&track);
+        assert_eq!(bits(&fixture.samples), expected_bits);
+        fixture.clean();
+        drop(fixture.backend("constructor"));
+        fixture.clean();
+    }
+
+    #[test]
+    fn l01_l02_competing_instances_reject_then_normal_completion_releases() {
+        scenario(false, false);
+    }
+
+    #[test]
+    fn l03_pre_spawn_cancellation_preserves_error_and_releases_for_retry() {
+        scenario(true, false);
+    }
+
+    #[test]
+    fn l03_pre_spawn_hook_failure_preserves_error_and_releases_for_retry() {
+        scenario(false, true);
+    }
+}
