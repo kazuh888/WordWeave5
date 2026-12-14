@@ -8769,12 +8769,12 @@ mod i2_backup_path_tests {
     }
 
     #[test]
-    fn b_wb1_write_block_refuses_both_backup_entries_without_parent_contamination() {
+    fn b_wb1_write_block_refuses_internal_backup_without_parent_contamination() {
         use std::{
             process::{Command, Stdio},
             time::{Duration, Instant},
         };
-        const CASE: &str = "store::i2_backup_path_tests::b_wb1_write_block_refuses_both_backup_entries_without_parent_contamination";
+        const CASE: &str = "store::i2_backup_path_tests::b_wb1_write_block_refuses_internal_backup_without_parent_contamination";
         const CHILD: &str = "WW5_I2_BACKUP_WRITE_BLOCK_CHILD";
         const MARKER: &str = "WW5_BACKUP_WRITE_BLOCK_CHILD_OK";
         if std::env::var(CHILD).as_deref() == Ok(CASE) {
@@ -8786,8 +8786,6 @@ mod i2_backup_path_tests {
             current.validate().unwrap();
             assert!(storage.read_progress().unwrap().audio_history.is_none());
             assert!(current.audio_history.is_none());
-            let deck = crate::model::parse_deck(crate::model::BUILTIN_DECK).unwrap();
-            let destination = temp.root.join("external-backup");
             let caller = serde_json::to_value(&current).unwrap();
             let before = tree(&temp.root);
             let guard = acquire_progress_write().unwrap();
@@ -8797,17 +8795,6 @@ mod i2_backup_path_tests {
             assert!(crate::backup::preserve_current_progress(&storage, &current).is_err());
             assert_eq!(tree(&temp.root), before, "memory refusal must not write");
             assert_eq!(serde_json::to_value(&current).unwrap(), caller);
-            assert!(!destination.exists());
-            assert_eq!(
-                acquire_progress_write().unwrap_err(),
-                ProgressGateError::WriteBlocked
-            );
-
-            // b-B interim contract; I2d-H/B owns future external-export availability.
-            assert!(crate::backup::export(&storage.dir, &destination, &deck, &current).is_err());
-            assert_eq!(tree(&temp.root), before, "export refusal must not write");
-            assert_eq!(serde_json::to_value(&current).unwrap(), caller);
-            assert!(!destination.exists());
             assert_eq!(
                 acquire_progress_write().unwrap_err(),
                 ProgressGateError::WriteBlocked

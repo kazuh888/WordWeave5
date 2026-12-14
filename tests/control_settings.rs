@@ -11,19 +11,16 @@ fn old_settings_keep_slow_speech_and_new_defaults_are_explicit() {
 
 #[test]
 fn invalid_playback_rates_and_effort_text_are_rejected_before_save() {
-    let base = serde_json::to_value(Progress::default()).unwrap();
     for rate in [0.49, 4.01, -1.0] {
-        let mut value = base.clone();
-        value["settings"]["speech_rate"] = serde_json::json!(rate);
-        assert!(serde_json::from_value::<Progress>(value)
-            .unwrap()
-            .validate()
-            .is_err());
+        let mut progress = Progress::default();
+        progress.settings.speech_rate = Some(rate);
+        assert!(progress.validate().is_err());
+        let value = serde_json::to_value(progress).unwrap();
+        assert!(serde_json::from_value::<Progress>(value).is_err());
     }
-    let mut value = base;
-    value["settings"]["codex_effort"] = serde_json::json!("high\nSECRET");
-    assert!(serde_json::from_value::<Progress>(value)
-        .unwrap()
-        .validate()
-        .is_err());
+    let mut progress = Progress::default();
+    progress.settings.codex_effort = "high\nSECRET".into();
+    assert!(progress.validate().is_err());
+    let value = serde_json::to_value(progress).unwrap();
+    assert!(serde_json::from_value::<Progress>(value).is_err());
 }
