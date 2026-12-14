@@ -393,3 +393,24 @@ HEAD `75b3e45`。[接合設計](design-i3-restore-preview.md) §1/5のSHA-256 `9
 P-Aのdesigner/implementer/test author/reviewerと固定planner/external-spec authorは各 `gpt-6-astra/high`、test runnerは `gpt-6.1-sol/medium` を維持する。難易度/危険は高/最高であり、永続化段階と独立期待の移譲はAstra、固定証拠の実施はSolという既定理由である。新規設計の全面再レビューは不要だが、上記限定Pre・独立RED/runner/Postを省略しない。fmt/diff、I10/Windows全体gate、P-H→P-V→P-Aの開始順、C/I6未決は不変である。
 
 計画上の移行/所有不足は本追補で解消した。**実移譲はP-V Post待ちであり、現時点で作者変更やP-A開始を許可しない。** 次のhandoffは親がP-V作者へ2条件の識別・旧証拠保存条件を渡すことである。本plannerは関連文書だけを照合し本節を末尾へ追加した。本体/試験変更・試験実行・委譲・git書込はなく、既存本文・進行中P-H試験を保持した。usage/runtime metadataは未取得である。
+
+#### P-V-T：既存V3のprepare拒否からの限定移譲（2026-12-15）
+
+HEAD `e515f17`。[V検証設計](design-i3-verify.md) §1は有効v2のprepare拒否をR/P前の中間契約と明示し、[P-V/A接合設計](design-i3-restore-preview.md) §1/5はP-Vで厳格v2受理＋preview無しrestore拒否を要求する。読取時の接合設計SHA-256は `A9EF9E9CAC82CB78B6CFF8B102D63FFA9D933598D9B2D5AD7CA3ACD306EFE17C` である。旧V3試験SHA-256 `A89C6417BBB1DB535C959E543BF9D2E73E932966B7A68EF9BB5DDC8D91BA08A0` の `legacy_prepare_remains_v1_only_and_legacy_export_refuses_history` だけが、このP-V正常受理と両立しない過渡的期待である。設計済み段階遷移を試験所有へ反映し、仕様/品質gateを変更しない。
+
+**先行作者単位P-V-T（1file）**を設ける。独立作者は `tests/audio_history_backup_v2.rs` の当該1ケースを、意味に合う名前へ変更し、prepare部分だけを「同じ手製v2 fixtureのverify_v2成功→prepareの厳密成功→previewを付けないrestoreの副作用前Err」へ移す。既存Bundle/empty_history・全共有fixture/helper、legacy export拒否assert、source/近傍hostを含む既存最終ledger不変assertは保持する。必要な復元先はこのケース内だけの別隔離Temp/Storageとし、既存Bundle配下へ新fileを置かない。Storage初期化/lock取得による変化をrestore副作用と混同せず、初期化済みbaselineと解放後の同じ全directory/file bytesを照合する。実データや本体helperで期待値を作らない。冒頭の「Storageなし」という試験説明はこの1ケースの隔離target例外だけ最小訂正できるが、他case/共通helperへ所有を広げない。
+
+P-V本体/新規試験の既定5fileは変更しない。P-V-Tは別の作者所有で逐次返却し、P-V実装者にはこのfileの編集権を渡さない。作成中の `tests/audio_history_restore_prepare.rs` / restore_prepare.rs専用試験を変更しない。P-V-Tは**期待移譲とRED引継ぎの小単位**であり、REDのまま機能完了/独立Post合格とはしない。P-V実装後の固定対象検証でP-V-TもGREEN/独立Postへ接合してからP-V全体を閉じる。
+
+受入は3条件である。(1) 同じ有効v2 fixtureを完成V3 validatorで実検証し、prepareが予定deck/Progress/媒体数を返すことを手製fixture期待に照合する。単なるis_okやversion条件だけの緩和で終えない。(2) そのPreparedはpreview無しであり、正当な初期化済み復元先へのrestoreをErrとして、source/近傍host/target/current memoryの不変と未適用を確認する。fixture不成立・壊れた復元先・恒常write-blockによる拒否を代用しない。prepareの読取ledgerもrestore前に照合する。(3) 同じ履歴付きfixtureへのlegacy export拒否と旧全ledger不変を維持する。取込historyを捨てたlegacy復元成功、Ok/Err両許容、ignore/feature/環境分岐による期待切替、旧負例の削除は不可である。
+
+- [ ] 親が旧V3の当該case本文・source/test hash・既存runner/Postとlog所在を固定し、旧拒否が当時の契約に合格した証拠を保存する。[V3結果](backup-v2-results.md)と `logs/i3-v3-runner` 等の既存証拠を参照し、欠測を推定で補わない。旧試験を現行targetへ二重に残して無効化する必要はない。
+- [ ] 独立作者がP-V-Tの限定差分を作り、reviewerが**限定Pre**で段階遷移、1ケースだけの変更、同じsource fixture、隔離targetのbaseline、export/ledger保持、未確認適用拒否の実到達を確認する。新仕様/全設計レビューは不要だが、この期待変更を実装者の裁量にしない。
+- [ ] P-V本体実装前の固定コードで、既存verify_v2成功とfixture成立後にprepareの旧v2拒否で正常受理期待が失敗する独立行動REDを記録する。後続restore拒否/export/ledgerはこの時点で未到達ならそう記録し、旧証拠を新実行成功へ流用しない。必要なら作者が同じfixtureの準備/validator成立を独立確認する。compile失敗・0件・fixture拒否をREDとしない。
+- [ ] P-V実装後、runnerが新実在名を `cargo test --locked --test audio_history_backup_v2 -- --list` で固定し、当該caseと同target全体、既定 `audio_history_restore_prepare` / private case、v1互換の `audio_history_backup` を検証する。新正常受理、preview無しrestore拒否、旧export拒否、全ledgerの到達を確認し、独立Postで旧V3→新P-Vの証拠を対応づける。P-V-Tの変更を読取依存に含めるがP-Vの第6編集fileにはしない。
+
+P-V-Tのplanner/external-spec author/designer/implementer/test author/reviewerは各 `gpt-6-astra/high`、test runnerは `gpt-6.1-sol/medium` を既定対応値として明示する。designerは既存契約再利用、implementerは本単位の本体変更なしで未dispatch、spec新規執筆も非該当である。難易度/危険は中/高であり、永続化前後の独立oracleはAstra、固定実施はSolへ割り当てる。P-V本体は既定5fileと役割を使い、親モデル・役別skill・独立性・fmt/diff・I10/Windows全体gateは維持する。
+
+**類似caseの照合**：`tests/audio_history_backup.rs::b03_prepare_rejects_wire2_root_with_correct_hash` は `legacy_bundle(..., manifest_version=1)` にroot付きProgressを入れる負例であり、有効v2目録の拒否ではない。このcaseと未知/重複/破損のprepare拒否は変更しない。`src/backup.rs` と `src/app/backup_ui.rs` のprepare拒否もprogress破損後の負例である。作成中P-V新規試験を除く既存backup関連検索では、他の有効v2 prepare拒否を確認していない。PSSA等の過去期待値は無関係であり対象外である。
+
+次のhandoffは親受領後の**P-V-T独立作者 / `gpt-6-astra/high`**である。親が同fileの使用中runner/レビューとの非競合を確認し、既定P-M/I/H Post条件とP-V本体着手前の順を守る。P-AのSome 2条件移譲は前節のままで、このpreview無し拒否はP-Aでも維持する。本plannerは本節だけを追加し、本体/試験変更・実行・委譲・git書込は行わない。usage/runtime metadataは未取得である。

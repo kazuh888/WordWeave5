@@ -36,7 +36,42 @@ pub(super) struct VerifiedV2Content {
     omissions: BackupOmissions,
 }
 
+pub(super) struct RestoreSourceParts {
+    pub(super) source: PathBuf,
+    pub(super) manifest_sha256: String,
+    pub(super) deck_sha256: String,
+    pub(super) progress_sha256: String,
+    pub(super) deck: Vec<Entry>,
+    pub(super) progress: Progress,
+    pub(super) history: VerifiedHistorySnapshot,
+    pub(super) assets: Vec<AssetRef>,
+    pub(super) omissions: BackupOmissions,
+}
+
 impl VerifiedBackupV2 {
+    pub(super) fn into_restore_parts(self) -> RestoreSourceParts {
+        let VerifiedV2Content {
+            deck_sha256,
+            progress_sha256,
+            deck,
+            progress,
+            history,
+            assets,
+            omissions,
+        } = self.content;
+        RestoreSourceParts {
+            source: self.source,
+            manifest_sha256: self.manifest_sha256,
+            deck_sha256,
+            progress_sha256,
+            deck,
+            progress,
+            history,
+            assets,
+            omissions,
+        }
+    }
+
     pub fn deck(&self) -> &[Entry] {
         &self.content.deck
     }
@@ -263,7 +298,7 @@ fn open_v2_file(path: &Path, limit: u64) -> Result<fs::File, String> {
     Ok(file)
 }
 
-fn read_v2_file(path: &Path, limit: u64) -> Result<Vec<u8>, String> {
+pub(super) fn read_v2_file(path: &Path, limit: u64) -> Result<Vec<u8>, String> {
     let file = open_v2_file(path, limit)?;
     let mut bytes = Vec::new();
     file.take(limit + 1)

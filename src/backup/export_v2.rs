@@ -512,7 +512,17 @@ fn json_count<T: Serialize + ?Sized>(value: &T, pretty: bool, limit: u64) -> Res
     Ok(writer.bytes)
 }
 
-fn bounded_json(value: &impl Serialize, limit: u64) -> Result<Vec<u8>, String> {
+pub(super) fn bounded_progress_snapshot(
+    candidate: &Progress,
+    root: Option<&RootRef>,
+    limit: u64,
+) -> Result<Vec<u8>, String> {
+    json_count(&candidate.material_draft, false, 4_000_000)?;
+    json_count(&candidate.chats, false, 20_000_000)?;
+    bounded_json(&ProgressSnapshot { candidate, root }, limit)
+}
+
+pub(super) fn bounded_json(value: &impl Serialize, limit: u64) -> Result<Vec<u8>, String> {
     let length = json_count(value, true, limit)?;
     let capacity = usize::try_from(length).map_err(|_| SIZE_ERROR.to_owned())?;
     let mut writer = LimitedWriter::new(Vec::with_capacity(capacity), length);
@@ -523,7 +533,7 @@ fn bounded_json(value: &impl Serialize, limit: u64) -> Result<Vec<u8>, String> {
     Ok(writer.inner)
 }
 
-fn bounded_deck(deck: &[Entry]) -> Result<Vec<u8>, String> {
+pub(super) fn bounded_deck(deck: &[Entry]) -> Result<Vec<u8>, String> {
     // The empty deck is only the canonical header; no user-sized allocation.
     let mut count = LimitedWriter::new(io::sink(), DECK_LIMIT);
     count.count(model::deck_text(&[]).len() as u64)?;

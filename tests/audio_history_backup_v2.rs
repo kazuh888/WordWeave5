@@ -1,4 +1,5 @@
-//! AH-AC16 / I3-V3. Hand-assembled bundles; no export/writer/Storage or real data.
+//! AH-AC16 / I3-V3, P-V-T. Hand-assembled source bundles; no real data.
+//! Only the preview-free restore case initializes a separate target through Storage.
 #![cfg(windows)]
 
 use acoustic_analysis::{
@@ -874,12 +875,83 @@ fn history_original_exact_six_mib_succeeds_and_one_more_byte_is_refused() {
 }
 
 #[test]
-fn legacy_prepare_remains_v1_only_and_legacy_export_refuses_history() {
+fn strict_v2_prepare_succeeds_but_unpreviewed_restore_and_legacy_export_refuse_history() {
+    use wordweave5::store::Storage;
+
     let mut bundle = Bundle::new();
-    bundle.empty_history();
+    let root = bundle.empty_history();
     let before = ledger(&bundle.temp.0);
-    assert!(backup::prepare(bundle.root.clone()).is_err());
     let progress: Progress = serde_json::from_value(bundle.progress.clone()).unwrap();
+    let expected_progress = serde_json::to_value(&progress).unwrap();
+    let expected_deck =
+        serde_json::to_value(model::parse_deck(model::BUILTIN_DECK).unwrap()).unwrap();
+
+    // Initialize a separate, writable target before taking its baseline. The
+    // source and neighboring host remain exactly the original V3 fixture.
+    let target = Temp::new();
+    let target_path = target.0.join("target");
+    let storage = Storage::at(target_path.clone()).expect("isolated target lock");
+    let mut saved = Progress::default();
+    saved.settings.topic = "保存済みの復元先".into();
+    saved
+        .japanese_drafts
+        .insert("fixture".into(), "保存済みの日本語\n保持".into());
+    saved.validate().expect("valid target Progress fixture");
+    storage
+        .save(&saved)
+        .expect("target must accept real writes");
+    fs::write(target_path.join("custom.tsv"), model::BUILTIN_DECK).unwrap();
+    assert_eq!(
+        serde_json::to_value(storage.read_progress().unwrap()).unwrap(),
+        serde_json::to_value(&saved).unwrap()
+    );
+    drop(storage);
+    let target_before = ledger(&target.0);
+    let mut current = saved.clone();
+    current.settings.topic = "未保存の設定".into();
+    current
+        .japanese_drafts
+        .insert("fixture".into(), "未保存の日本語\n\\引用\"".into());
+    current.validate().expect("valid unsaved current fixture");
+    let current_before = serde_json::to_value(&current).unwrap();
+
+    let verified = backup::verify_v2(bundle.root.clone()).expect("valid hand-assembled v2");
+    assert_eq!(verified.history_root(), Some(&root));
+    assert_eq!(verified.history_closure(), &bundle.expected_closure());
+    assert_eq!(
+        serde_json::to_value(verified.deck()).unwrap(),
+        expected_deck
+    );
+    assert_eq!(
+        serde_json::to_value(verified.progress()).unwrap(),
+        expected_progress
+    );
+    assert_eq!(verified.media_count(), 0);
+    assert_eq!(ledger(&bundle.temp.0), before, "verify is read-only");
+
+    let prepared = backup::prepare(bundle.root.clone());
+    assert_eq!(ledger(&bundle.temp.0), before, "prepare is read-only");
+    assert_eq!(ledger(&target.0), target_before);
+    // Pre-P-V behavioral RED belongs here, after validator/fixture success.
+    let prepared = prepared.expect("strict prepare must accept the verified v2 bundle");
+    assert_eq!(serde_json::to_value(&prepared.deck).unwrap(), expected_deck);
+    assert_eq!(
+        serde_json::to_value(&prepared.progress).unwrap(),
+        expected_progress
+    );
+    assert_eq!(prepared.progress.audio_history.as_ref(), Some(&root));
+    assert_eq!(prepared.media_count(), 0);
+    assert_eq!(prepared.path, bundle.root);
+
+    let storage = Storage::at(target_path).expect("reopen healthy initialized target");
+    // Call the existing restore API directly: no preview has been created.
+    let restored = prepared.restore(&storage, &current);
+    drop(storage);
+    assert_eq!(ledger(&target.0), target_before, "restore must not apply");
+    assert_eq!(serde_json::to_value(&current).unwrap(), current_before);
+    assert_eq!(ledger(&bundle.temp.0), before);
+    assert!(restored.is_err(), "v2 restore requires a confirmed preview");
+
     assert!(backup::export(
         &bundle.root,
         &bundle.temp.0.join("legacy-output"),

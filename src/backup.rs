@@ -1,5 +1,6 @@
 //! Explicit learning-data backup: deck, progress, source snapshots and all media originals.
 mod export_v2;
+mod restore_prepare;
 mod v2;
 
 pub use export_v2::{export_v2, ExportV2Report};
@@ -32,11 +33,79 @@ struct Manifest {
     progress_sha256: String,
     assets: Vec<AssetRef>,
 }
+/// Read-only differences and conservative additional-file byte estimates.
+#[derive(PartialEq, Eq)]
+pub struct RestoreSummary {
+    old_deck_count: Option<usize>,
+    new_deck_count: usize,
+    added_ids: Vec<String>,
+    changed_ids: Vec<String>,
+    removed_ids: Vec<String>,
+    history_added: Vec<crate::audio_history::TrialId>,
+    history_duplicates: Vec<crate::audio_history::TrialId>,
+    history_next_count: u64,
+    history_trash_count: u64,
+    history_root_changed: bool,
+    media_count: usize,
+    media_missing_bytes: u64,
+    omissions: Option<BackupOmissions>,
+    history_quota: crate::audio_history::QuotaPlan,
+    disk_upper_bytes: u64,
+}
+impl RestoreSummary {
+    pub fn old_deck_count(&self) -> Option<usize> {
+        self.old_deck_count
+    }
+    pub fn new_deck_count(&self) -> usize {
+        self.new_deck_count
+    }
+    pub fn added_ids(&self) -> &[String] {
+        &self.added_ids
+    }
+    pub fn changed_ids(&self) -> &[String] {
+        &self.changed_ids
+    }
+    pub fn removed_ids(&self) -> &[String] {
+        &self.removed_ids
+    }
+    pub fn history_added(&self) -> &[crate::audio_history::TrialId] {
+        &self.history_added
+    }
+    pub fn history_duplicates(&self) -> &[crate::audio_history::TrialId] {
+        &self.history_duplicates
+    }
+    pub fn history_next_count(&self) -> u64 {
+        self.history_next_count
+    }
+    pub fn history_trash_count(&self) -> u64 {
+        self.history_trash_count
+    }
+    pub fn history_root_changed(&self) -> bool {
+        self.history_root_changed
+    }
+    pub fn media_count(&self) -> usize {
+        self.media_count
+    }
+    pub fn media_missing_bytes(&self) -> u64 {
+        self.media_missing_bytes
+    }
+    pub fn omissions(&self) -> Option<&BackupOmissions> {
+        self.omissions.as_ref()
+    }
+    pub fn history_quota(&self) -> &crate::audio_history::QuotaPlan {
+        &self.history_quota
+    }
+    pub fn disk_upper_bytes(&self) -> u64 {
+        self.disk_upper_bytes
+    }
+}
 pub struct Prepared {
     pub progress: Progress,
     pub deck: Vec<Entry>,
     pub path: PathBuf,
     assets: Vec<AssetRef>,
+    preview: Option<restore_prepare::RestorePreview>,
+    source: restore_prepare::SourceSeal,
 }
 #[derive(Clone, Copy)]
 struct Limits {
@@ -195,34 +264,7 @@ pub fn prepare(path: PathBuf) -> Result<Prepared, String> {
     prepare_with_limits(path, DEFAULT_LIMITS)
 }
 fn prepare_with_limits(path: PathBuf, limits: Limits) -> Result<Prepared, String> {
-    let manifest: Manifest =
-        serde_json::from_slice(&read(&path.join("learning-backup.json"), limits.manifest)?)
-            .map_err(|e| e.to_string())?;
-    if manifest.version != 1 {
-        return Err("バックアップ形式が未対応です。".into());
-    }
-    let deck = read(&path.join("custom.tsv"), crate::commit::DECK_LIMIT)?;
-    let progress = read(&path.join("progress.json"), limits.progress)?;
-    if sha256(&deck)? != manifest.deck_sha256 || sha256(&progress)? != manifest.progress_sha256 {
-        return Err("教材または学習記録の破損を検出しました。復元しません。".into());
-    }
-    let deck = model::parse_deck(std::str::from_utf8(&deck).map_err(|e| e.to_string())?)?;
-    let progress: Progress = serde_json::from_slice(&progress).map_err(|e| e.to_string())?;
-    progress.validate()?;
-    if progress.audio_history.is_some() {
-        return Err("音声履歴を含むバックアップ形式には未対応です。復元しません。".into());
-    }
-    let store = AssetStore::new(path.clone());
-    for r in &manifest.assets {
-        store.read(r)?;
-    }
-    verify_references(&path, &progress)?;
-    Ok(Prepared {
-        path,
-        deck,
-        progress,
-        assets: manifest.assets,
-    })
+    restore_prepare::prepare(path, limits)
 }
 /// Preserve unsaved drafts independently of the on-disk rollback copy.
 pub fn preserve_current_progress(storage: &Storage, current: &Progress) -> Result<(), String> {
@@ -264,6 +306,12 @@ fn current_snapshot_under_guard(
     Ok(snapshot)
 }
 impl Prepared {
+    pub fn preview(self, storage: &Storage, current: &Progress) -> Result<Self, String> {
+        restore_prepare::preview(self, storage, current)
+    }
+    pub fn restore_summary(&self) -> Option<&RestoreSummary> {
+        self.preview.as_ref().map(|preview| &preview.summary)
+    }
     pub fn media_count(&self) -> usize {
         self.assets.len()
     }
@@ -272,6 +320,11 @@ impl Prepared {
         storage: &Storage,
         current: &Progress,
     ) -> Result<(Vec<Entry>, Progress), String> {
+        // P-A owns application of an approved preview. Never send v2 through
+        // the legacy writer, including a v2 bundle with no incoming history.
+        if self.preview.is_some() || !self.source.is_legacy() {
+            return Err("確認後の復元適用は未実装です。学習記録は変更していません。".into());
+        }
         // The UI may contain a newer draft than progress.json. Keep both recovery points.
         let mut progress = self.progress;
         // Restoring old data cannot replenish the locally counted generation allowance.

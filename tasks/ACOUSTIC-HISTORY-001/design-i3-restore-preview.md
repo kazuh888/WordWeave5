@@ -117,3 +117,67 @@ stagingはP-H missing source refs（incoming元root込み）→merged root最後
 実R中断fixtureは、既存custom.tsvをWindows readonly handleで開き `share_mode(FILE_SHARE_READ)` にして保持する。通常読取/CASは許可し、rename/replaceをOSに拒否させる。fixtureはpreview前に用意し、正常対照では同じ内容をlockなしで適用する。失敗caseではP-Aのstaging/memory完了、実R一回、専用pending発行、最初のmetadata置換失敗、旧deck/progress保持とpending exact残存を確認する。handle解放・Storage終了後に別processの既存復旧入口で完了することを検査する。preflightで止まる環境、pending不在、通常読取も拒否されたfixtureは実R中断未到達でありPASSにしない。archive先はpid+nanos名であるため予測やsleep競合で衝突させない。自然なOS衝突が成立しなければ既存R証拠だけでP-A end-to-endを合格にせず、追加test接合をplannerへ戻す。
 
 追加判断はP-I3 check_mediaの設計/限定Pre・作者所有だけである。P-V/Aの本体file数とC/I6の未決を維持する。P-V/A作者は既定external targetとrestore_prepare.rs専用cfg(test)の実在case/非0件を確定し、RED→本体→runner/Postへ進む。既存v1/V3/E bytes・P-M/H・Rの影響回帰を接合し、未到達/未実測を分ける。本書は静的設計のみで、実装・試験/build・実機・git書込は未実施、usage/model実行metadataは未取得である。
+
+## 6. P-V限定補足：summaryの読取署名と容量算術
+
+2026-12-15、designer指定 `gpt-6-astra/high`、HEAD `e515f17da2dcea91599ef9ca953af7da4afd4912`。既存backup.rs/v2.rs/export_v2.rs、P-Hの完成型とP-M設計を照合した。執筆中restore_prepare.rsとtests/audio_history_restore_prepare.rsは閲覧・編集しない。本節は未指定だった読取署名の接合だけであり、Prepared既存署名・P-Vの5file・限定Pre/独立作者/RED/runner/Postを維持する。
+
+### 6.1 RestoreSummary
+
+型はbackup::RestoreSummaryとして既定のpublic位置へ置き、fieldはprivate、constructor/setter/Deserializeや適用権限を持たせない。TrialId/QuotaPlanは既存audio_historyの公開型、BackupOmissionsは既存backupの公開型を再利用する。getterは保持値を返すだけでI/O・再計画・書込を行わない。
+
+```rust
+impl RestoreSummary {
+    pub fn old_deck_count(&self) -> Option<usize>;
+    pub fn new_deck_count(&self) -> usize;
+    pub fn added_ids(&self) -> &[String];
+    pub fn changed_ids(&self) -> &[String];
+    pub fn removed_ids(&self) -> &[String];
+    pub fn history_added(&self) -> &[TrialId];
+    pub fn history_duplicates(&self) -> &[TrialId];
+    pub fn history_next_count(&self) -> u64;
+    pub fn history_trash_count(&self) -> u64;
+    pub fn history_root_changed(&self) -> bool;
+    pub fn media_count(&self) -> usize;
+    pub fn media_missing_bytes(&self) -> u64;
+    pub fn omissions(&self) -> Option<&BackupOmissions>;
+    pub fn history_quota(&self) -> &QuotaPlan;
+    pub fn disk_upper_bytes(&self) -> u64;
+}
+```
+
+| 値 | 対象・空/不在・順序 |
+| --- | --- |
+| old/new deck count | oldはRestoreBaseの旧custom.tsvを既存parserで読んだ教材数。未存在だけNone、存在する空deckはSome(0)。読取/parse失敗をNone/0へ変えない。newは検証済みsource deckの件数。標準教材やUI選択教材を代用しない |
+| added/changed/removed IDs | sourceにだけあるID／双方にあり既存model::deck_textの一教材TSV内容が異なるID／旧deckにだけあるID。互いに重複せず各列はString::cmp昇順、distinct。行順だけの変更はchangedへ加えず、保存予定deck順序とsealでは保持する。旧不在は既知の空集合として全new IDをaddedへ、changed/removedは空とし、旧count=Noneの区別は残す。公開Entry全fieldの改変検出は§2の別検査であり、このTSV差分で代用しない |
+| history added/duplicates | P-H diffの列をそのまま保持する。addedはUのincoming admitted_sequence→TrialId順、duplicatesはTrialId昇順。新規Trial／同IDかつ同head文書の重複であり、object数・run数・receipt数ではない。同ID別headはErrでsummaryを発行しない |
+| history next/trash count | P-H diffのnext_trials/next_trash。nextはtrashを含む全Trial、trashはその内数。headの実Trial文書から計数済みの値であり、全版/runやreceiptを足さない。履歴なしは両方0、v1/incoming=Noneは現rootの件数を保持しadded/duplicatesは空 |
+| history root changed | P-H baseとnextのOption<RootRef>全値比較の不一致。receiptだけのmergeでもtrueになり得る。Trial追加0をfalseの代用にしない。v1/incoming=Noneはfalse |
+| media count / missing bytes | §3のmanifest由来新計画に含むdistinct (id,kind) leaf数（Present＋Missing）と、Missingだけのchecked byte合計。同bytes別kindは別leaf。manifest外のv1参照は既存exact確認だけであり、この取込列へ加えない。媒体なしは0/0。従来Prepared::media_count()のassets列件数は互換維持し、summaryのdistinct件数へ変更しない |
+| omissions | v1はNone（未観測を「省略0」と主張しない）、v2はmanifestの検証済み値をSomeで保持。NotObservedとObservedの0値を区別し、現host runtime観測へ読み替えない |
+| history quota | P-H plan.quotaの値。beforeは実inventory、added_object_bytesはmissing distinct履歴bytes、projected_bytesはchecked合計、intent_delta_bytes=0。before.warningをprojected警告に書き換えない。履歴root不在でもretained work/temp等が存在し得るため0固定しない |
+| disk upper | §6.2の成功値。予約済み容量・全host総使用量・正確な実増分ではない。snapshot時点の保守的な追加file bytes上限である |
+
+restore_summary()はpreview未作成ならNone、全検査と容量判定を通ったpreviewだけSomeである。失敗を空summaryとして返さない。公開Preparedの変更後に呼んでもgetterは取得時summaryを返すだけで、新適用の許可ではない。P-Aは既定再検査で相違を拒否する。slice/参照はsummary借用中だけ有効で、mutableな計画への参照を返さない。
+
+### 6.2 checked算術とexact bytesの観測
+
+restore_prepare.rs内privateに作者案の署名を固定する。実previewのdisk_upper生成とP-A再計測の両方がこの同じbodyを使い、試験専用の別算式にしない。
+
+```rust
+fn checked_disk_upper(parts: [u64; 7]) -> Result<u64, String>;
+```
+
+配列順は **[P-H quota.added_object_bytes, media_missing_bytes, memory予定exact byte長, sizes.migration_upper_bytes, sizes.intent_bytes, sizes.deck.bytes, sizes.progress.bytes]** で固定する。先頭はhistory_addedのTrial件数ではない。0から左順にchecked_addし、一項でもoverflowならErr、wrapping/saturating/cast切捨てはしない。各元値の計数・usizeからu64への変換もcheckedとし、このhelper成功だけで入力検証済みと見なさない。temp/完成leaf二重加算・旧metadata解放差引きなし、capやserializerは§2/3とP-Mの既定値である。
+
+独立private試験は7項に異なる値を入れる合計、全0、合計u64::MAXちょうど、第2～7項それぞれの加算位置に到達する1超を検証する（第1項は0＋u64なので単独overflowしない）。並びは加算結果だけでは証明できないため、実計画の7項をそれぞれ既知fixtureの履歴missing・媒体missing・memory長・P-M sizesへ対応させる。Qでは実available_bytes取得後にdisk_upperと等値／1不足／Errを返して容量判断とwriter0を確認し、OS取得Errや算術overflowをQ成功値で覆わない。
+
+memory/candidateの新public bytes getter・observer payloadは不要である。private試験は既定のbounded生成bodyの一時bytesとfixtureの独立した期待bytesを比較し、そのSHA/長さがpreview.memory stamp、P-M sizes.progress/deckと一致することを確認できる。日本語draft、stale current root→base最新root、candidateの非履歴値/ai_calls日別max/next rootを別々に固定する。current自身のstampと、最新rootへ差し替えたmemory stampを混同しない。Qと総和だけではexact内容を証明できないため、このprivate照合を省かない。P-Mの実R serializer/envelope証拠と接合し、P-Aではさらに実memory file/R保存値へ照合する。P-Vでは未適用の実保存証拠を主張しない。previewに余分なmetadata bytes二組やmemory本文を保持する変更は不要である。
+
+### 6.3 Target先行とP-Aへ移す二条件
+
+取得順は [P-I設計§6](design-i3-restore-target.md) のCWD訂正を優先し、guard取得→RestoreTarget取得/recheck→RestoreBase capture/P-H等のStorage.dirを使う処理とする。§2の列挙順をBase先行の許可に解釈しない。各observer/QのOk/Err後とR直前も同target再検査を先行させ、失効後に別rootから計画を取り直さない。相対CWD変更の拒否、絶対Storageへの無関係なCWD変更許可、任意thread競合まで原子化しない境界は同設計のままである。
+
+[限定計画のP-V→P-A追補](save-resume-plan.md)（現行376行以降）の移譲規定を適用する。P-Vの5file所有は変えず、正常v1/Someと正常v2/Someの二条件はP-VではErr/ledger不変を実行してcase ID・assert・旧期待全文と固定hash/logを保存する。P-V Post/所有返却後にだけ親がP-A作者へ移譲し、P-A計4fileの追加所有は当該外部prepare試験の二条件の期待変更だけである。限定Pre→P-V完成本体への正常Some成功期待の独立行動RED→P-A実装/runner/Postを維持する。v1/None、v2/None、全負例は不変、fixture/helperまで変更が必要ならplannerへ返す。既存§1/5の段階別dispatchをOk/Err両許可やignoreで曖昧にしない。
+
+本補足を独立Preへ返す。追加file・新public fault API・UI接続・本体/試験実行はない。usage/runtime metadataは未取得である。
