@@ -13,7 +13,7 @@ use super::closure::{contract_error, related, ReadSession, DOCUMENT_CAP};
 use super::*;
 
 pub(super) const INTENT_CAP: usize = 512 * 1024;
-const ENTRY_CAP: usize = 100_000;
+pub(super) const ENTRY_CAP: usize = 100_000;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RecoveryView {
@@ -306,6 +306,8 @@ pub(super) fn remove_intent(
 pub(super) struct Inventory {
     pub ledger: QuotaLedger,
     pub objects: BTreeMap<Sha256, BlobRef>,
+    pub entries: usize,
+    pub assets_present: bool,
 }
 
 pub(super) fn add(left: u64, right: u64) -> Result<u64, HistoryError> {
@@ -326,7 +328,12 @@ pub(super) fn inventory(storage: &Storage, quota: HistoryQuota) -> Result<Invent
     };
     let mut objects = BTreeMap::new();
     if metadata(&history, true)?.is_none() {
-        return Ok(Inventory { ledger, objects });
+        return Ok(Inventory {
+            ledger,
+            objects,
+            entries: 0,
+            assets_present: false,
+        });
     }
     let reader = HistoryReader::with_limits(
         storage,
@@ -337,13 +344,16 @@ pub(super) fn inventory(storage: &Storage, quota: HistoryQuota) -> Result<Invent
     )?;
     let mut reads = ReadSession::new(&reader);
     let mut directories = vec![history.clone()];
-    let mut entries = 0;
+    let mut entries = 0_usize;
+    let mut assets_present = false;
     let mut unknown = false;
     while let Some(directory) = directories.pop() {
         metadata(&directory, true)?.ok_or_else(|| error(HistoryErrorKind::MissingObject))?;
         for entry in fs::read_dir(&directory).map_err(io_error)? {
             let entry = entry.map_err(io_error)?;
-            entries += 1;
+            entries = entries
+                .checked_add(1)
+                .ok_or_else(|| error(HistoryErrorKind::LimitExceeded))?;
             if entries > ENTRY_CAP {
                 return Err(error(HistoryErrorKind::LimitExceeded));
             }
@@ -358,6 +368,9 @@ pub(super) fn inventory(storage: &Storage, quota: HistoryQuota) -> Result<Invent
                 if directory == history && matches!(name, "assets" | "recovery" | "work")
                     || directory.starts_with(history.join("work"))
                 {
+                    if directory == history && name == "assets" {
+                        assets_present = true;
+                    }
                     directories.push(path);
                 } else {
                     return Err(error(HistoryErrorKind::UnsafePath));
@@ -400,5 +413,107 @@ pub(super) fn inventory(storage: &Storage, quota: HistoryQuota) -> Result<Invent
     if unknown {
         return Err(error(HistoryErrorKind::InvalidDocument));
     }
-    Ok(Inventory { ledger, objects })
+    Ok(Inventory {
+        ledger,
+        objects,
+        entries,
+        assets_present,
+    })
+}
+
+#[cfg(all(test, windows))]
+mod i3_restore_plan_tests {
+    use super::*;
+    use crate::audio_history::backup::i3_restore_plan_tests::{
+        ledger, put_bytes, retained_intent, Fixture,
+    };
+
+    #[test]
+    fn h08_real_inventory_counts_files_directories_work_temp_intent_and_unreferenced_objects() {
+        let f = Fixture::new();
+        let recovery_bytes = retained_intent(&f.storage.dir);
+        let spare = put_bytes(&f.storage.dir, b"unreferenced");
+        let history = f.storage.dir.join("audio-history");
+        fs::create_dir_all(history.join("work/nested/empty")).unwrap();
+        fs::write(history.join("work/nested/job"), b"123").unwrap();
+        fs::write(history.join("assets/.tmp-published"), b"12345").unwrap();
+        let before = ledger(&f.temp);
+        let inv = inventory(&f.storage, HistoryQuota::v1()).unwrap();
+        // assets + two bins + temp + recovery + intent + work/nested/empty + job.
+        assert_eq!(inv.entries, 10);
+        assert!(inv.assets_present);
+        assert_eq!(inv.objects.len(), 2);
+        assert_eq!(
+            inv.ledger.object_bytes,
+            spare.bytes + b"retained recovery original".len() as u64
+        );
+        assert_eq!(inv.ledger.recovery_bytes, recovery_bytes);
+        assert_eq!(inv.ledger.residual_bytes, 8);
+        assert_eq!(
+            inv.ledger.retained_bytes,
+            inv.ledger.object_bytes + recovery_bytes + 8
+        );
+        assert_eq!(ledger(&f.temp), before);
+    }
+
+    #[test]
+    fn h08_absent_history_and_assets_and_empty_directories_have_exact_entry_counts() {
+        let f = Fixture::new();
+        let before = ledger(&f.temp);
+        let inv = inventory(&f.storage, HistoryQuota::v1()).unwrap();
+        assert_eq!(inv.entries, 0);
+        assert!(!inv.assets_present);
+        assert_eq!(inv.ledger.retained_bytes, 0);
+        assert_eq!(ledger(&f.temp), before);
+        let history = f.storage.dir.join("audio-history");
+        fs::create_dir(&history).unwrap();
+        let inv = inventory(&f.storage, HistoryQuota::v1()).unwrap();
+        assert_eq!(inv.entries, 0);
+        assert!(!inv.assets_present);
+        fs::create_dir_all(history.join("work/empty")).unwrap();
+        let inv = inventory(&f.storage, HistoryQuota::v1()).unwrap();
+        assert_eq!(inv.entries, 2);
+        assert!(!inv.assets_present);
+        fs::create_dir(history.join("assets")).unwrap();
+        let before = ledger(&f.temp);
+        let inv = inventory(&f.storage, HistoryQuota::v1()).unwrap();
+        assert_eq!(inv.entries, 3);
+        assert!(inv.assets_present);
+        assert_eq!(ledger(&f.temp), before);
+    }
+
+    #[test]
+    fn h08_temp_to_leaf_rename_consumes_one_entry_and_unsafe_assets_is_not_absence() {
+        let f = Fixture::new();
+        let history = f.storage.dir.join("audio-history");
+        fs::create_dir(&history).unwrap();
+        fs::write(history.join("assets"), b"wrong type").unwrap();
+        let before = ledger(&f.temp);
+        assert_eq!(
+            inventory(&f.storage, HistoryQuota::v1())
+                .err()
+                .unwrap()
+                .kind,
+            HistoryErrorKind::UnsafePath
+        );
+        assert_eq!(ledger(&f.temp), before);
+        fs::remove_file(history.join("assets")).unwrap();
+        fs::create_dir(history.join("assets")).unwrap();
+        let bytes = b"staged synthetic leaf";
+        let hash = crate::assets::sha256(bytes).unwrap();
+        let temp = history.join("assets/.tmp-stage");
+        fs::write(&temp, bytes).unwrap();
+        let inv = inventory(&f.storage, HistoryQuota::v1()).unwrap();
+        assert_eq!(inv.entries, 2);
+        assert_eq!(inv.ledger.residual_bytes, bytes.len() as u64);
+        // Fixture rename models the approved publication shape; this is not a
+        // test of the P-I writer or a real 100,000-entry tree.
+        fs::rename(temp, history.join(format!("assets/{hash}.bin"))).unwrap();
+        let before = ledger(&f.temp);
+        let inv = inventory(&f.storage, HistoryQuota::v1()).unwrap();
+        assert_eq!(inv.entries, 2);
+        assert_eq!(inv.ledger.object_bytes, bytes.len() as u64);
+        assert_eq!(inv.ledger.residual_bytes, 0);
+        assert_eq!(ledger(&f.temp), before);
+    }
 }

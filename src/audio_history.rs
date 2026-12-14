@@ -18,7 +18,10 @@ mod results;
 mod store;
 
 pub use backup::{plan_history_union, HistoryUnionPlan, UnionRoot};
-pub(crate) use backup::{verify_backup_history, VerifiedHistorySnapshot};
+pub(crate) use backup::{
+    plan_restore_history_under_guard, verify_backup_history, RestoreHistoryDiff,
+    RestoreHistoryPlan, VerifiedHistorySnapshot,
+};
 pub use comparison_adapter::{load_comparison, ComparisonLoad};
 pub use recovery::{RecoveryCandidate, RecoveryState, RecoveryView};
 pub use store::*;

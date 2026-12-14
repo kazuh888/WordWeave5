@@ -79,6 +79,7 @@ pub(super) struct ReadSession<'r, 's> {
     verified_bytes: BTreeSet<Sha256>,
     total_bytes: u64,
     session_budget_exhausted: bool,
+    root_role: Option<(Sha256, bool)>,
 }
 
 impl<'r, 's> ReadSession<'r, 's> {
@@ -89,6 +90,7 @@ impl<'r, 's> ReadSession<'r, 's> {
             verified_bytes: BTreeSet::new(),
             total_bytes: 0,
             session_budget_exhausted: false,
+            root_role: None,
         }
     }
 
@@ -102,24 +104,32 @@ impl<'r, 's> ReadSession<'r, 's> {
         }
         reference.validate().map_err(contract_error)?;
         if let Some(existing) = self.objects.get(&reference.sha256) {
-            return related(existing.bytes == reference.bytes);
-        }
-        let total = self
-            .total_bytes
-            .checked_add(reference.bytes)
-            .ok_or_else(|| {
+            related(existing.bytes == reference.bytes)?;
+        } else {
+            let total = self
+                .total_bytes
+                .checked_add(reference.bytes)
+                .ok_or_else(|| {
+                    self.session_budget_exhausted = true;
+                    error(HistoryErrorKind::LimitExceeded)
+                })?;
+            if self.objects.len() >= self.reader.limits.max_nodes
+                || total > self.reader.limits.max_total_bytes
+            {
                 self.session_budget_exhausted = true;
-                error(HistoryErrorKind::LimitExceeded)
-            })?;
-        if self.objects.len() >= self.reader.limits.max_nodes
-            || total > self.reader.limits.max_total_bytes
-        {
-            self.session_budget_exhausted = true;
-            return Err(error(HistoryErrorKind::LimitExceeded));
+                return Err(error(HistoryErrorKind::LimitExceeded));
+            }
+            self.objects
+                .insert(reference.sha256.clone(), reference.clone());
+            self.total_bytes = total;
         }
-        self.objects
-            .insert(reference.sha256.clone(), reference.clone());
-        self.total_bytes = total;
+        // A cached original still accounts its reference. Mark only after all
+        // accounting checks succeed, including same-hash length agreement.
+        if let Some((root, referenced_as_payload)) = &mut self.root_role {
+            if root == &reference.sha256 {
+                *referenced_as_payload = true;
+            }
+        }
         Ok(())
     }
 
@@ -289,12 +299,13 @@ pub(super) fn check_trial(trial: &TrialRevision) -> Result<(), HistoryError> {
     related(hash_capture(&trial.input.capture)? == trial.input.capture.version)
 }
 
-pub(super) fn verify_snapshot(
+pub(super) fn verify_snapshot_roles(
     reader: &HistoryReader<'_>,
     root: &RootRef,
-) -> Result<(HistoryRoot, VerifiedClosure), HistoryError> {
+) -> Result<(HistoryRoot, VerifiedClosure, bool), HistoryError> {
     let mut session = ReadSession::new(reader);
     let document: HistoryRoot = session.document(root.as_blob(), ROOT_CAP)?;
+    session.root_role = Some((root.as_blob().sha256.clone(), false));
     for (id, head) in &document.trials {
         let trial = session.trial(&head.document, id)?;
         session.trial_closure(trial)?;
@@ -305,7 +316,15 @@ pub(super) fn verify_snapshot(
             objects: session.objects.into_values().collect(),
             total_bytes: session.total_bytes,
         },
+        session.root_role.is_some_and(|(_, payload)| payload),
     ))
+}
+
+pub(super) fn verify_snapshot(
+    reader: &HistoryReader<'_>,
+    root: &RootRef,
+) -> Result<(HistoryRoot, VerifiedClosure), HistoryError> {
+    verify_snapshot_roles(reader, root).map(|(document, closure, _)| (document, closure))
 }
 
 pub(super) fn verify(
@@ -402,4 +421,83 @@ pub(super) fn read_page(
     }
     view.root = Some(root);
     view
+}
+
+#[cfg(all(test, windows))]
+mod i3_restore_plan_tests {
+    use super::*;
+    use crate::audio_history::backup::i3_restore_plan_tests::{
+        ledger, put, put_bytes, root, trial, Fixture,
+    };
+
+    #[test]
+    fn h07_real_role_scan_matches_existing_wrapper_and_shared_original_is_distinct() {
+        let f = Fixture::new();
+        let original = put_bytes(&f.source, b"shared original");
+        let a = put(&f.source, &trial(1, original.clone()));
+        let b = put(&f.source, &trial(2, original.clone()));
+        let doc = root(&[(1, a.clone(), 1), (2, b.clone(), 2)], 1, 3);
+        let r = RootRef::new(put(&f.source, &doc));
+        let reader = HistoryReader::for_root(&f.source, HistoryLimits::v1()).unwrap();
+        let before = ledger(&f.temp);
+        let (actual, closure, role) = verify_snapshot_roles(&reader, &r).unwrap();
+        assert!(!role);
+        assert_eq!(actual, doc);
+        let mut expected = vec![original, a, b, r.as_blob().clone()];
+        expected.sort_by(|a, b| a.sha256.cmp(&b.sha256));
+        assert_eq!(closure.objects, expected);
+        assert_eq!(
+            closure.total_bytes,
+            expected.iter().map(|r| r.bytes).sum::<u64>()
+        );
+        assert_eq!(verify_snapshot(&reader, &r).unwrap(), (actual, closure));
+        assert_eq!(ledger(&f.temp), before);
+        let reader = HistoryReader::for_root(
+            &f.source,
+            HistoryLimits {
+                max_nodes: 3,
+                max_total_bytes: u64::MAX,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            verify_snapshot_roles(&reader, &r).unwrap_err().kind,
+            HistoryErrorKind::LimitExceeded
+        );
+        assert_eq!(
+            verify_snapshot(&reader, &r).unwrap_err().kind,
+            HistoryErrorKind::LimitExceeded
+        );
+    }
+
+    #[test]
+    fn h07_cached_original_marks_root_payload_role_and_rejects_conflicting_length() {
+        // A real root cannot practicably contain its own SHA-256. Exercise the
+        // actual shared account/cache path with the same already-verified bytes.
+        let f = Fixture::new();
+        let r = RootRef::new(put(&f.source, &root(&[], 0, 1)));
+        let reader = HistoryReader::for_root(&f.source, HistoryLimits::v1()).unwrap();
+        let before = ledger(&f.temp);
+        let mut session = ReadSession::new(&reader);
+        let _: HistoryRoot = session.document(r.as_blob(), ROOT_CAP).unwrap();
+        session.root_role = Some((r.as_blob().sha256.clone(), false));
+        session.original(r.as_blob()).unwrap();
+        assert_eq!(session.root_role, Some((r.as_blob().sha256.clone(), true)));
+        session.original(r.as_blob()).unwrap();
+        assert_eq!(session.objects.len(), 1);
+        assert_eq!(session.total_bytes, r.as_blob().bytes);
+        let mut bad = r.as_blob().clone();
+        bad.bytes += 1;
+        session.root_role = Some((r.as_blob().sha256.clone(), false));
+        assert_eq!(
+            session.original(&bad).unwrap_err().kind,
+            HistoryErrorKind::RelationshipMismatch
+        );
+        assert_eq!(
+            session.root_role,
+            Some((r.as_blob().sha256.clone(), false)),
+            "failed accounting must not record a payload role"
+        );
+        assert_eq!(ledger(&f.temp), before);
+    }
 }
