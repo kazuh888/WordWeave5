@@ -111,6 +111,13 @@ use std::{
 
 mod speech;
 pub use speech::{PlaybackSnapshot, Speaker};
+pub(crate) use speech::{
+    SpeakerAttempt, SpeakerHandler, SpeakerIdentity, SpeakerObservation, SpeakerPlayer,
+    SpeakerStart, SpeakerStop, SpeakerWitness,
+};
+
+#[cfg(test)]
+pub(crate) use speech::c0_speaker_tests;
 
 #[cfg(test)]
 use std::sync::atomic::AtomicUsize;

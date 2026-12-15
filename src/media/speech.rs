@@ -121,23 +121,231 @@ struct PendingSpeech {
     play_when_ready: bool,
 }
 
-struct SpeechPlayback {
-    player: MediaPlayer,
-    // Retain source and random-access stream through pause, seek, and replay.
-    _source: MediaSource,
-    _stream: IRandomAccessStream,
-    failure: Arc<Mutex<Option<String>>>,
+#[derive(Clone, Debug)]
+pub(crate) struct SpeakerIdentity(Arc<()>);
+impl PartialEq for SpeakerIdentity {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
 }
-impl SpeechPlayback {
-    fn new(
-        stream: IRandomAccessStream,
-        content_type: &HSTRING,
+impl Eq for SpeakerIdentity {}
+impl std::hash::Hash for SpeakerIdentity {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        std::hash::Hash::hash(&Arc::as_ptr(&self.0), state);
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SpeakerStart {
+    Pending,
+    Failed,
+    Started,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SpeakerStop {
+    NotRequested,
+    Succeeded,
+    Failed,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SpeakerPlayer {
+    Pending,
+    NotCreated,
+    Held,
+    Closed,
+    CloseFailed,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SpeakerHandler {
+    NotInstalled,
+    Held,
+    Released,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct SpeakerObservation {
+    pub(crate) start: SpeakerStart,
+    pub(crate) stop: SpeakerStop,
+    pub(crate) player: SpeakerPlayer,
+    pub(crate) handler: SpeakerHandler,
+    pub(crate) refs_released: bool,
+    pub(crate) lost: bool,
+}
+impl Default for SpeakerObservation {
+    fn default() -> Self {
+        Self {
+            start: SpeakerStart::Pending,
+            stop: SpeakerStop::NotRequested,
+            player: SpeakerPlayer::Pending,
+            handler: SpeakerHandler::NotInstalled,
+            refs_released: false,
+            lost: false,
+        }
+    }
+}
+#[derive(Clone)]
+pub(crate) struct SpeakerWitness {
+    identity: SpeakerIdentity,
+    progress: Arc<Mutex<SpeakerObservation>>,
+}
+impl SpeakerWitness {
+    pub(crate) fn identity(&self) -> SpeakerIdentity {
+        self.identity.clone()
+    }
+    pub(crate) fn observation(&self) -> SpeakerObservation {
+        match self.progress.lock() {
+            Ok(progress) => *progress,
+            Err(poisoned) => SpeakerObservation {
+                lost: true,
+                ..*poisoned.into_inner()
+            },
+        }
+    }
+    fn note(&self, update: impl FnOnce(&mut SpeakerObservation)) {
+        if let Ok(mut progress) = self.progress.lock() {
+            progress.lost |= std::thread::panicking();
+            update(&mut progress);
+        }
+    }
+}
+// Native calls must never hold the progress lock. If one unwinds, leave
+// permanent evidence, including when dropping a partially built player.
+struct SpeakerOperation(Option<SpeakerWitness>);
+impl Drop for SpeakerOperation {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            if let Some(w) = &self.0 {
+                w.note(|p| p.lost = true);
+            }
+        }
+    }
+}
+
+pub(crate) struct SpeakerAttempt(SpeakerWitness);
+impl SpeakerAttempt {
+    pub(crate) fn new() -> Self {
+        Self(SpeakerWitness {
+            identity: SpeakerIdentity(Arc::new(())),
+            progress: Arc::default(),
+        })
+    }
+    pub(crate) fn identity(&self) -> SpeakerIdentity {
+        self.0.identity()
+    }
+    pub(crate) fn witness(&self) -> SpeakerWitness {
+        self.0.clone()
+    }
+    pub(crate) fn play_wav(self, wav: &[u8], rate: f64) -> Result<Speaker, String> {
+        self.play_wav_with(wav, rate, || PlayerBackend::wav(wav))
+    }
+    fn play_wav_with(
+        self,
+        wav: &[u8],
         rate: f64,
-        play: bool,
-        volume: f64,
-        repeat: bool,
-    ) -> Result<Self, String> {
-        let player = MediaPlayer::new().map_err(native_error)?;
+        create: impl FnOnce() -> Result<PlayerBackend, String>,
+    ) -> Result<Speaker, String> {
+        let _operation = SpeakerOperation(Some(self.witness()));
+        // Qwen only plays the original WAV. No voice enumeration is needed.
+        let mut speaker = Speaker {
+            volume: 0.5,
+            repeat: false,
+            engine: None,
+            pending: None,
+            voices: Vec::new(),
+        };
+        let result = speaker.load_wav(wav, rate, create, Some(self.witness()));
+        if result.is_err() {
+            drop(speaker.engine.take());
+        }
+        self.0.note(|p| {
+            if p.player == SpeakerPlayer::Pending {
+                p.player = SpeakerPlayer::NotCreated;
+                p.refs_released = true;
+            }
+            p.start = if result.is_ok() {
+                SpeakerStart::Started
+            } else {
+                SpeakerStart::Failed
+            };
+        });
+        result.map(|()| speaker)
+    }
+}
+
+struct SpeakerFailureHandler {
+    failure: Arc<Mutex<Option<String>>>,
+    witness: Option<SpeakerWitness>,
+}
+impl SpeakerFailureHandler {
+    fn report(&self, message: String) {
+        if let Ok(mut error) = self.failure.lock() {
+            *error = Some(message);
+        }
+    }
+}
+impl Drop for SpeakerFailureHandler {
+    fn drop(&mut self) {
+        if let Some(w) = &self.witness {
+            w.note(|p| p.handler = SpeakerHandler::Released);
+        }
+    }
+}
+
+trait PlayerControls {
+    fn configure(&mut self, rate: f64, volume: f64, repeat: bool) -> Result<(), String>;
+    fn install_handler(&mut self, handler: SpeakerFailureHandler) -> Result<(), String>;
+    fn play(&mut self) -> Result<(), String>;
+    fn resume(&mut self) -> Result<(), String> {
+        self.play()
+    }
+    fn pause(&mut self) -> Result<(), String>;
+    fn rewind(&mut self) -> Result<(), String>;
+    fn close(&mut self) -> Result<(), String>;
+    fn snapshot(&mut self) -> Result<PlaybackSnapshot, String>;
+    fn set_rate(&mut self, rate: f64) -> Result<(), String>;
+    fn set_volume(&mut self, volume: f64) -> Result<(), String>;
+    fn set_repeat(&mut self, repeat: bool) -> Result<(), String>;
+    fn seek(&mut self, seconds: f64) -> Result<(), String>;
+}
+#[cfg(test)]
+use PlayerControls as TestPlayer;
+enum PlayerBackend {
+    Native(NativePlayer),
+    #[cfg(test)]
+    Fixture(Box<dyn TestPlayer>),
+}
+impl PlayerBackend {
+    fn wav(wav: &[u8]) -> Result<Self, String> {
+        Self::native(wav_stream(wav)?, HSTRING::from("audio/wav"))
+    }
+    fn native(stream: IRandomAccessStream, content_type: HSTRING) -> Result<Self, String> {
+        Ok(Self::Native(NativePlayer {
+            player: MediaPlayer::new().map_err(native_error)?,
+            source: None,
+            stream,
+            content_type,
+            rate: 1.0,
+        }))
+    }
+    fn controls(&mut self) -> &mut dyn PlayerControls {
+        match self {
+            Self::Native(player) => player,
+            #[cfg(test)]
+            Self::Fixture(player) => player.as_mut(),
+        }
+    }
+}
+
+struct NativePlayer {
+    player: MediaPlayer,
+    source: Option<MediaSource>,
+    stream: IRandomAccessStream,
+    content_type: HSTRING,
+    rate: f64,
+}
+impl PlayerControls for NativePlayer {
+    fn configure(&mut self, rate: f64, volume: f64, repeat: bool) -> Result<(), String> {
+        self.rate = rate;
+        let player = &self.player;
         player.SetAutoPlay(false).map_err(native_error)?;
         player.SetVolume(volume).map_err(native_error)?;
         player.SetIsLoopingEnabled(repeat).map_err(native_error)?;
@@ -150,48 +358,187 @@ impl SpeechPlayback {
             .map_err(native_error)?
             .SetIsEnabled(false)
             .map_err(native_error)?;
-        let failure = Arc::new(Mutex::new(None));
-        let failed = failure.clone();
-        player
+        Ok(())
+    }
+    fn install_handler(&mut self, handler: SpeakerFailureHandler) -> Result<(), String> {
+        self.player
             .MediaFailed(&TypedEventHandler::new(
                 move |_: &Option<MediaPlayer>, args: &Option<MediaPlayerFailedEventArgs>| {
                     let code = args.as_ref().and_then(|a| a.ExtendedErrorCode().ok());
-                    if let Ok(mut error) = failed.lock() {
-                        *error = Some(match code {
-                            Some(code) => format!(
-                                "音声の再生に失敗した (0x{:08X})。出力デバイスを確認してください。",
-                                code.0 as u32
-                            ),
-                            None => "音声の再生に失敗した。出力デバイスを確認してください。".into(),
-                        });
-                    }
+                    handler.report(match code {
+                        Some(code) => format!(
+                            "音声の再生に失敗した (0x{:08X})。出力デバイスを確認してください。",
+                            code.0 as u32
+                        ),
+                        None => "音声の再生に失敗した。出力デバイスを確認してください。".into(),
+                    });
                     Ok(())
                 },
             ))
             .map_err(native_error)?;
-        let source = MediaSource::CreateFromStream(&stream, content_type).map_err(native_error)?;
-        let playback = Self {
-            player,
-            _source: source,
-            _stream: stream,
-            failure,
-        };
-        playback
-            .player
-            .SetSource(&playback._source)
+        let source = MediaSource::CreateFromStream(&self.stream, &self.content_type)
             .map_err(native_error)?;
-        playback
-            .player
+        self.player.SetSource(&source).map_err(native_error)?;
+        self.source = Some(source);
+        self.set_rate(self.rate)
+    }
+    fn play(&mut self) -> Result<(), String> {
+        self.player.Play().map_err(native_error)
+    }
+    fn resume(&mut self) -> Result<(), String> {
+        let session = self.player.PlaybackSession().map_err(native_error)?;
+        let duration = session.NaturalDuration().map_err(native_error)?.Duration;
+        if duration > 0 && session.Position().map_err(native_error)?.Duration >= duration {
+            session
+                .SetPosition(TimeSpan { Duration: 0 })
+                .map_err(native_error)?;
+        }
+        self.player.Play().map_err(native_error)
+    }
+    fn pause(&mut self) -> Result<(), String> {
+        self.player.Pause().map_err(native_error)
+    }
+    fn rewind(&mut self) -> Result<(), String> {
+        let session = self.player.PlaybackSession().map_err(native_error)?;
+        if session.Position().map_err(native_error)?.Duration > 0 {
+            session
+                .SetPosition(TimeSpan { Duration: 0 })
+                .map_err(native_error)?;
+        }
+        Ok(())
+    }
+    fn close(&mut self) -> Result<(), String> {
+        self.player.Close().map_err(native_error)
+    }
+    fn snapshot(&mut self) -> Result<PlaybackSnapshot, String> {
+        let session = self.player.PlaybackSession().map_err(native_error)?;
+        let state = session.PlaybackState().map_err(native_error)?;
+        Ok(PlaybackSnapshot {
+            loaded: true,
+            playing: state == MediaPlaybackState::Playing,
+            loading: state == MediaPlaybackState::Opening || state == MediaPlaybackState::Buffering,
+            can_seek: session.CanSeek().map_err(native_error)?,
+            position_seconds: session.Position().map_err(native_error)?.Duration.max(0) as f64
+                / 10_000_000.0,
+            duration_seconds: session
+                .NaturalDuration()
+                .map_err(native_error)?
+                .Duration
+                .max(0) as f64
+                / 10_000_000.0,
+            rate: session.PlaybackRate().map_err(native_error)?,
+            volume: self.player.Volume().map_err(native_error)?,
+            repeat: self.player.IsLoopingEnabled().map_err(native_error)?,
+        })
+    }
+
+    fn set_rate(&mut self, rate: f64) -> Result<(), String> {
+        self.player
             .PlaybackSession()
             .map_err(native_error)?
             .SetPlaybackRate(rate)
-            .map_err(native_error)?;
-        if play {
-            playback.player.Play().map_err(native_error)?;
+            .map_err(native_error)
+    }
+    fn set_volume(&mut self, volume: f64) -> Result<(), String> {
+        self.player.SetVolume(volume).map_err(native_error)
+    }
+    fn set_repeat(&mut self, repeat: bool) -> Result<(), String> {
+        self.player
+            .SetIsLoopingEnabled(repeat)
+            .map_err(native_error)
+    }
+    fn seek(&mut self, seconds: f64) -> Result<(), String> {
+        let session = self.player.PlaybackSession().map_err(native_error)?;
+        if !session.CanSeek().map_err(native_error)? {
+            return Err("この音声の再生位置はまだ変更できません。".into());
         }
+        let duration =
+            session.NaturalDuration().map_err(native_error)?.Duration as f64 / 10_000_000.0;
+        let position = bounded_position(seconds, duration)?;
+        session
+            .SetPosition(TimeSpan {
+                Duration: (position * 10_000_000.0).round() as i64,
+            })
+            .map_err(native_error)
+    }
+}
+
+struct SpeechPlayback {
+    backend: Option<PlayerBackend>,
+    failure: Arc<Mutex<Option<String>>>,
+    witness: Option<SpeakerWitness>,
+}
+impl SpeechPlayback {
+    fn new(
+        backend: PlayerBackend,
+        rate: f64,
+        volume: f64,
+        repeat: bool,
+        witness: Option<SpeakerWitness>,
+    ) -> Result<Self, String> {
+        // From the first fallible setting on, every exit goes through release.
+        let mut playback = Self {
+            backend: Some(backend),
+            failure: Arc::default(),
+            witness,
+        };
+        if let Some(w) = &playback.witness {
+            w.note(|p| p.player = SpeakerPlayer::Held);
+        }
+        playback.player().configure(rate, volume, repeat)?;
+        let handler = SpeakerFailureHandler {
+            failure: playback.failure.clone(),
+            witness: playback.witness.clone(),
+        };
+        if let Some(w) = &playback.witness {
+            w.note(|p| p.handler = SpeakerHandler::Held);
+        }
+        playback.player().install_handler(handler)?;
         Ok(playback)
     }
 
+    fn player(&mut self) -> &mut dyn PlayerControls {
+        self.backend.as_mut().expect("live playback").controls()
+    }
+
+    fn stop(&mut self) -> Result<(), String> {
+        let _operation = SpeakerOperation(self.witness.clone());
+        let result = self.player().pause().and_then(|()| self.player().rewind());
+        if let Some(w) = &self.witness {
+            w.note(|p| {
+                if p.stop != SpeakerStop::Failed {
+                    p.stop = if result.is_ok() {
+                        SpeakerStop::Succeeded
+                    } else {
+                        SpeakerStop::Failed
+                    };
+                }
+            });
+        }
+        result
+    }
+
+    fn release(&mut self) -> Result<(), String> {
+        let Some(mut backend) = self.backend.take() else {
+            return Ok(());
+        };
+        let _operation = SpeakerOperation(self.witness.clone());
+        let result = backend.controls().close();
+        if let Some(w) = &self.witness {
+            w.note(|p| {
+                p.player = if result.is_ok() {
+                    SpeakerPlayer::Closed
+                } else {
+                    SpeakerPlayer::CloseFailed
+                };
+            });
+        }
+        drop(backend);
+        if let Some(w) = &self.witness {
+            w.note(|p| p.refs_released = true);
+        }
+        result
+    }
     fn check_error(&self) -> Result<(), String> {
         if let Some(error) = self
             .failure
@@ -206,7 +553,7 @@ impl SpeechPlayback {
 }
 impl Drop for SpeechPlayback {
     fn drop(&mut self) {
-        let _ = self.player.Close();
+        let _ = self.release();
     }
 }
 
@@ -247,6 +594,7 @@ impl Speaker {
     }
 
     pub fn say_at_rate(&mut self, text: &str, voice_id: &str, rate: f64) -> Result<(), String> {
+        self.ensure_reusable()?;
         let rate = validate_playback_rate(rate)?;
         if text.trim().is_empty() {
             return Err("読み上げる文章がありません。".into());
@@ -288,28 +636,56 @@ impl Speaker {
         Ok(())
     }
 
+    pub(crate) fn tracked_identity(&self) -> Option<SpeakerIdentity> {
+        self.engine
+            .as_ref()?
+            .witness
+            .as_ref()
+            .map(SpeakerWitness::identity)
+    }
+    fn ensure_reusable(&self) -> Result<(), String> {
+        if self.tracked_identity().is_some() {
+            return Err("この再生中に別の音声は開始できません。".into());
+        }
+        Ok(())
+    }
+    pub(crate) fn stop_and_release(mut self) -> Result<(), String> {
+        // Detach before Pause so Speaker::drop never retries a failed or
+        // unwinding request. The local engine still owns Close on all exits.
+        let Some(mut engine) = self.engine.take() else {
+            return self.stop();
+        };
+        let stopped = engine.stop();
+        let released = engine.release();
+        stopped.and(released)
+    }
     /// Play a saved WAV through the same controllable player used for speech synthesis.
     pub fn play_wav(&mut self, wav: &[u8], rate: f64) -> Result<(), String> {
+        self.play_wav_with(wav, rate, || PlayerBackend::wav(wav))
+    }
+    fn play_wav_with(
+        &mut self,
+        wav: &[u8],
+        rate: f64,
+        create: impl FnOnce() -> Result<PlayerBackend, String>,
+    ) -> Result<(), String> {
+        self.load_wav(wav, rate, create, None)
+    }
+    fn load_wav(
+        &mut self,
+        wav: &[u8],
+        rate: f64,
+        create: impl FnOnce() -> Result<PlayerBackend, String>,
+        witness: Option<SpeakerWitness>,
+    ) -> Result<(), String> {
+        self.ensure_reusable()?;
         let rate = validate_playback_rate(rate)?;
         validate_wav(wav)?;
-        let stream = wav_stream(wav)?;
-        let playback = SpeechPlayback::new(
-            stream,
-            &HSTRING::from("audio/wav"),
-            rate,
-            false,
-            self.volume,
-            self.repeat,
-        )?;
+        let playback = SpeechPlayback::new(create()?, rate, self.volume, self.repeat, witness)?;
         self.stop()?;
         self.pending = None;
         self.engine = Some(playback);
-        self.engine
-            .as_ref()
-            .unwrap()
-            .player
-            .Play()
-            .map_err(native_error)
+        self.engine.as_mut().unwrap().player().play()
     }
 
     fn poll(&mut self) -> Result<(), String> {
@@ -324,14 +700,17 @@ impl Speaker {
         // GetResults is called only after completion and propagates errors.
         let stream = pending.operation.GetResults().map_err(native_error)?;
         let content_type = stream.ContentType().map_err(native_error)?;
-        self.engine = Some(SpeechPlayback::new(
-            stream.cast().map_err(native_error)?,
-            &content_type,
+        let mut playback = SpeechPlayback::new(
+            PlayerBackend::native(stream.cast().map_err(native_error)?, content_type)?,
             pending.rate,
-            pending.play_when_ready,
             self.volume,
             self.repeat,
-        )?);
+            None,
+        )?;
+        if pending.play_when_ready {
+            playback.player().play()?;
+        }
+        self.engine = Some(playback);
         Ok(())
     }
 
@@ -348,7 +727,7 @@ impl Speaker {
                 ..Default::default()
             });
         }
-        let Some(engine) = &self.engine else {
+        let Some(engine) = &mut self.engine else {
             return Ok(PlaybackSnapshot {
                 volume: self.volume,
                 repeat: self.repeat,
@@ -356,25 +735,7 @@ impl Speaker {
             });
         };
         engine.check_error()?;
-        let session = engine.player.PlaybackSession().map_err(native_error)?;
-        let state = session.PlaybackState().map_err(native_error)?;
-        Ok(PlaybackSnapshot {
-            loaded: true,
-            playing: state == MediaPlaybackState::Playing,
-            loading: state == MediaPlaybackState::Opening || state == MediaPlaybackState::Buffering,
-            can_seek: session.CanSeek().map_err(native_error)?,
-            position_seconds: session.Position().map_err(native_error)?.Duration.max(0) as f64
-                / 10_000_000.0,
-            duration_seconds: session
-                .NaturalDuration()
-                .map_err(native_error)?
-                .Duration
-                .max(0) as f64
-                / 10_000_000.0,
-            rate: session.PlaybackRate().map_err(native_error)?,
-            volume: engine.player.Volume().map_err(native_error)?,
-            repeat: engine.player.IsLoopingEnabled().map_err(native_error)?,
-        })
+        engine.player().snapshot()
     }
 
     pub fn pause(&mut self) -> Result<(), String> {
@@ -382,37 +743,24 @@ impl Speaker {
             pending.play_when_ready = false;
             return Ok(());
         }
-        let engine = self.engine.as_ref().ok_or("再生する音声がありません。")?;
-        engine.player.Pause().map_err(native_error)
+        let engine = self.engine.as_mut().ok_or("再生する音声がありません。")?;
+        engine.player().pause()
     }
     pub fn resume(&mut self) -> Result<(), String> {
         if let Some(pending) = &mut self.pending {
             pending.play_when_ready = true;
             return Ok(());
         }
-        let engine = self.engine.as_ref().ok_or("再生する音声がありません。")?;
+        let engine = self.engine.as_mut().ok_or("再生する音声がありません。")?;
         engine.check_error()?;
-        let session = engine.player.PlaybackSession().map_err(native_error)?;
-        let duration = session.NaturalDuration().map_err(native_error)?.Duration;
-        if duration > 0 && session.Position().map_err(native_error)?.Duration >= duration {
-            session
-                .SetPosition(TimeSpan { Duration: 0 })
-                .map_err(native_error)?;
-        }
-        engine.player.Play().map_err(native_error)
+        engine.player().resume()
     }
     pub fn stop(&mut self) -> Result<(), String> {
         if let Some(pending) = self.pending.take() {
             pending.operation.Cancel().map_err(native_error)?;
         }
-        if let Some(engine) = &self.engine {
-            engine.player.Pause().map_err(native_error)?;
-            let session = engine.player.PlaybackSession().map_err(native_error)?;
-            if session.Position().map_err(native_error)?.Duration > 0 {
-                session
-                    .SetPosition(TimeSpan { Duration: 0 })
-                    .map_err(native_error)?;
-            }
+        if let Some(engine) = &mut self.engine {
+            engine.stop()?;
         }
         Ok(())
     }
@@ -422,14 +770,9 @@ impl Speaker {
             pending.rate = rate;
             return Ok(());
         }
-        if let Some(engine) = &self.engine {
+        if let Some(engine) = &mut self.engine {
             engine.check_error()?;
-            engine
-                .player
-                .PlaybackSession()
-                .map_err(native_error)?
-                .SetPlaybackRate(rate)
-                .map_err(native_error)?;
+            engine.player().set_rate(rate)?;
         }
         Ok(())
     }
@@ -437,19 +780,16 @@ impl Speaker {
         if !volume.is_finite() || !(0.0..=1.0).contains(&volume) {
             return Err("音量は0〜100%で指定してください。".into());
         }
-        if let Some(engine) = &self.engine {
-            engine.player.SetVolume(volume).map_err(native_error)?;
+        if let Some(engine) = &mut self.engine {
+            engine.player().set_volume(volume)?;
         }
         self.volume = volume;
         Ok(())
     }
 
     pub fn set_repeat(&mut self, repeat: bool) -> Result<(), String> {
-        if let Some(engine) = &self.engine {
-            engine
-                .player
-                .SetIsLoopingEnabled(repeat)
-                .map_err(native_error)?;
+        if let Some(engine) = &mut self.engine {
+            engine.player().set_repeat(repeat)?;
         }
         self.repeat = repeat;
         Ok(())
@@ -458,20 +798,9 @@ impl Speaker {
         if self.pending.is_some() {
             return Err("音声を準備中のため、再生位置はまだ変更できません。".into());
         }
-        let engine = self.engine.as_ref().ok_or("再生する音声がありません。")?;
+        let engine = self.engine.as_mut().ok_or("再生する音声がありません。")?;
         engine.check_error()?;
-        let session = engine.player.PlaybackSession().map_err(native_error)?;
-        if !session.CanSeek().map_err(native_error)? {
-            return Err("この音声の再生位置はまだ変更できません。".into());
-        }
-        let duration =
-            session.NaturalDuration().map_err(native_error)?.Duration as f64 / 10_000_000.0;
-        let position = bounded_position(seconds, duration)?;
-        session
-            .SetPosition(TimeSpan {
-                Duration: (position * 10_000_000.0).round() as i64,
-            })
-            .map_err(native_error)
+        engine.player().seek(seconds)
     }
     pub fn seek_relative(&mut self, seconds: f64) -> Result<(), String> {
         let snapshot = self.snapshot()?;
@@ -591,5 +920,326 @@ mod tests {
             MediaPlaybackState::Playing
         );
         player.Close().unwrap();
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod c0_speaker_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+    pub(crate) const WAV:&[u8]=b"RIFF\x26\0\0\0WAVEfmt \x10\0\0\0\x01\0\x01\0\x40\x1f\0\0\x80\x3e\0\0\x02\0\x10\0data\x02\0\0\0\0\0";
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    pub(crate) enum Fault {
+        None,
+        Create,
+        Configure,
+        Install,
+        Play,
+        Pause,
+        Rewind,
+        Close,
+        Snapshot,
+    }
+    pub(crate) struct Probe {
+        pub(crate) creates: AtomicUsize,
+        calls: Mutex<Vec<&'static str>>,
+        pub(crate) fault: Mutex<Fault>,
+        retained: Mutex<Option<SpeakerFailureHandler>>,
+    }
+    impl Default for Probe {
+        fn default() -> Self {
+            Self {
+                creates: AtomicUsize::new(0),
+                calls: Mutex::new(vec![]),
+                fault: Mutex::new(Fault::None),
+                retained: Mutex::new(None),
+            }
+        }
+    }
+    impl Probe {
+        pub(crate) fn calls(&self) -> Vec<&'static str> {
+            self.calls.lock().unwrap().clone()
+        }
+        pub(crate) fn release(&self) {
+            self.retained.lock().unwrap().take();
+        }
+        pub(crate) fn late_failure(&self) {
+            self.retained
+                .lock()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .report("synthetic delayed failure".into());
+        }
+        fn call(&self, name: &'static str, fault: Fault) -> Result<(), String> {
+            self.calls.lock().unwrap().push(name);
+            if fault != Fault::None && *self.fault.lock().unwrap() == fault {
+                Err(format!("synthetic {name} failure"))
+            } else {
+                Ok(())
+            }
+        }
+    }
+    pub(crate) struct Case {
+        pub(crate) probe: Arc<Probe>,
+        pub(crate) retain: bool,
+    }
+    impl Default for Case {
+        fn default() -> Self {
+            Self {
+                probe: Arc::new(Probe::default()),
+                retain: false,
+            }
+        }
+    }
+    struct Player {
+        case: Case,
+        handler: Option<SpeakerFailureHandler>,
+        state: PlaybackSnapshot,
+    }
+    impl TestPlayer for Player {
+        fn configure(&mut self, rate: f64, volume: f64, repeat: bool) -> Result<(), String> {
+            self.case.probe.call("configure", Fault::Configure)?;
+            self.state.rate = rate;
+            self.state.volume = volume;
+            self.state.repeat = repeat;
+            Ok(())
+        }
+        fn install_handler(&mut self, h: SpeakerFailureHandler) -> Result<(), String> {
+            self.case.probe.call("install", Fault::Install)?;
+            self.handler = Some(h);
+            Ok(())
+        }
+        fn play(&mut self) -> Result<(), String> {
+            self.case.probe.call("play", Fault::Play)?;
+            self.state.playing = true;
+            Ok(())
+        }
+        fn pause(&mut self) -> Result<(), String> {
+            self.case.probe.call("pause", Fault::Pause)?;
+            self.state.playing = false;
+            Ok(())
+        }
+        fn rewind(&mut self) -> Result<(), String> {
+            self.case.probe.call("rewind", Fault::Rewind)?;
+            self.state.position_seconds = 0.;
+            Ok(())
+        }
+        fn close(&mut self) -> Result<(), String> {
+            self.case.probe.call("close", Fault::Close)
+        }
+        fn snapshot(&mut self) -> Result<PlaybackSnapshot, String> {
+            self.case.probe.call("snapshot", Fault::Snapshot)?;
+            Ok(self.state)
+        }
+        fn set_rate(&mut self, v: f64) -> Result<(), String> {
+            self.case.probe.call("rate", Fault::None)?;
+            self.state.rate = v;
+            Ok(())
+        }
+        fn set_volume(&mut self, v: f64) -> Result<(), String> {
+            self.case.probe.call("volume", Fault::None)?;
+            self.state.volume = v;
+            Ok(())
+        }
+        fn set_repeat(&mut self, v: bool) -> Result<(), String> {
+            self.case.probe.call("repeat", Fault::None)?;
+            self.state.repeat = v;
+            Ok(())
+        }
+        fn seek(&mut self, v: f64) -> Result<(), String> {
+            self.case.probe.call("seek", Fault::None)?;
+            self.state.position_seconds = v;
+            Ok(())
+        }
+    }
+    impl Drop for Player {
+        fn drop(&mut self) {
+            self.case.probe.calls.lock().unwrap().push("drop");
+            if self.case.retain {
+                *self.case.probe.retained.lock().unwrap() = self.handler.take();
+            }
+        }
+    }
+    fn backend(case: Case) -> Result<PlayerBackend, String> {
+        case.probe.creates.fetch_add(1, Ordering::SeqCst);
+        case.probe.call("create", Fault::Create)?;
+        Ok(PlayerBackend::Fixture(Box::new(Player {
+            case,
+            handler: None,
+            state: PlaybackSnapshot {
+                loaded: true,
+                can_seek: true,
+                position_seconds: 0.5,
+                duration_seconds: 1.,
+                ..Default::default()
+            },
+        })))
+    }
+    pub(crate) fn synthetic(
+        a: SpeakerAttempt,
+        wav: &[u8],
+        rate: f64,
+        case: Case,
+    ) -> Result<Speaker, String> {
+        a.play_wav_with(wav, rate, move || backend(case))
+    }
+    #[test]
+    fn s01_invalid_input_and_create_failure_never_create_live_player() {
+        for (wav, rate) in [
+            (b"invalid".as_slice(), 1.),
+            (WAV, f64::NAN),
+            (WAV, 0.49),
+            (WAV, 4.01),
+        ] {
+            let a = SpeakerAttempt::new();
+            let w = a.witness();
+            let case = Case::default();
+            let p = case.probe.clone();
+            assert!(synthetic(a, wav, rate, case).is_err());
+            assert_eq!(p.creates.load(Ordering::SeqCst), 0);
+            let s = w.observation();
+            assert_eq!(s.start, SpeakerStart::Failed);
+            assert_eq!(s.player, SpeakerPlayer::NotCreated);
+            assert!(s.refs_released);
+        }
+        let a = SpeakerAttempt::new();
+        let w = a.witness();
+        let case = Case::default();
+        let p = case.probe.clone();
+        *p.fault.lock().unwrap() = Fault::Create;
+        assert!(synthetic(a, WAV, 1., case).is_err());
+        assert_eq!(p.calls(), vec!["create"]);
+        assert_eq!(w.observation().player, SpeakerPlayer::NotCreated);
+    }
+    #[test]
+    fn s01_configure_handler_play_failures_close_once() {
+        for f in [Fault::Configure, Fault::Install, Fault::Play] {
+            let a = SpeakerAttempt::new();
+            let w = a.witness();
+            let c = Case::default();
+            let p = c.probe.clone();
+            *p.fault.lock().unwrap() = f;
+            assert!(synthetic(a, WAV, 1., c).is_err());
+            assert_eq!(p.calls().iter().filter(|&&x| x == "close").count(), 1);
+            assert_eq!(p.calls().iter().filter(|&&x| x == "drop").count(), 1);
+            let o = w.observation();
+            assert_eq!(o.start, SpeakerStart::Failed);
+            assert_eq!(o.player, SpeakerPlayer::Closed);
+            assert!(o.refs_released);
+            assert!(!o.lost);
+        }
+    }
+    #[test]
+    fn s01_release_keeps_retained_handler_pending_and_observation_passive() {
+        let a = SpeakerAttempt::new();
+        let w = a.witness();
+        let c = Case {
+            retain: true,
+            ..Case::default()
+        };
+        let p = c.probe.clone();
+        synthetic(a, WAV, 1., c)
+            .unwrap()
+            .stop_and_release()
+            .unwrap();
+        let o = w.observation();
+        assert_eq!(o.stop, SpeakerStop::Succeeded);
+        assert_eq!(o.player, SpeakerPlayer::Closed);
+        assert!(o.refs_released);
+        assert_eq!(o.handler, SpeakerHandler::Held);
+        let calls = p.calls();
+        for _ in 0..4 {
+            w.observation();
+        }
+        assert_eq!(p.calls(), calls);
+        p.release();
+        assert_eq!(w.observation().handler, SpeakerHandler::Released);
+    }
+    #[test]
+    fn s01_stop_close_failures_stay_distinct_and_do_not_repeat_on_drop() {
+        for f in [Fault::Pause, Fault::Rewind, Fault::Close] {
+            let a = SpeakerAttempt::new();
+            let w = a.witness();
+            let c = Case::default();
+            let p = c.probe.clone();
+            let s = synthetic(a, WAV, 1., c).unwrap();
+            *p.fault.lock().unwrap() = f;
+            assert!(s.stop_and_release().is_err());
+            assert_eq!(p.calls().iter().filter(|&&x| x == "close").count(), 1);
+            let o = w.observation();
+            assert!(o.refs_released);
+            if f == Fault::Close {
+                assert_eq!(o.player, SpeakerPlayer::CloseFailed);
+            } else {
+                assert_eq!(o.stop, SpeakerStop::Failed);
+                assert_eq!(o.player, SpeakerPlayer::Closed);
+            }
+        }
+    }
+    #[test]
+    fn s01_shared_stop_resume_preserves_volume_repeat_and_engine() {
+        let mut s = Speaker {
+            volume: 0.5,
+            repeat: false,
+            engine: None,
+            pending: None,
+            voices: vec![],
+        };
+        s.set_volume(0.7).unwrap();
+        s.set_repeat(true).unwrap();
+        let c = Case::default();
+        let p = c.probe.clone();
+        s.play_wav_with(WAV, 1., move || backend(c)).unwrap();
+        s.stop().unwrap();
+        assert!(!p.calls().contains(&"close"));
+        let paused = s.snapshot().unwrap();
+        assert!(paused.loaded);
+        assert!(!paused.playing);
+        assert_eq!(paused.volume, 0.7);
+        assert!(paused.repeat);
+        s.resume().unwrap();
+        assert!(s.snapshot().unwrap().playing);
+        drop(s);
+        assert_eq!(p.calls().iter().filter(|&&x| x == "close").count(), 1);
+    }
+
+    #[test]
+    fn s01_tracked_restart_rejected_before_second_create() {
+        let a = SpeakerAttempt::new();
+        let id = a.identity();
+        let mut s = synthetic(a, WAV, 1., Case::default()).unwrap();
+        let c = Case::default();
+        let p = c.probe.clone();
+        assert!(s.play_wav_with(WAV, 1., move || backend(c)).is_err());
+        assert_eq!(p.creates.load(Ordering::SeqCst), 0);
+        assert!(s.tracked_identity().as_ref() == Some(&id));
+        s.stop_and_release().unwrap();
+    }
+    #[test]
+    fn s01_drop_and_unwind_do_not_invent_release_success() {
+        for unwind in [false, true] {
+            let a = SpeakerAttempt::new();
+            let w = a.witness();
+            let c = Case::default();
+            let p = c.probe.clone();
+            let s = synthetic(a, WAV, 1., c).unwrap();
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _speaker = s;
+                if unwind {
+                    panic!("synthetic owner unwind");
+                }
+            }));
+            assert_eq!(result.is_err(), unwind);
+            assert_eq!(p.calls().iter().filter(|&&x| x == "close").count(), 1);
+            let o = w.observation();
+            if unwind {
+                assert!(o.lost || !o.refs_released);
+            } else {
+                assert!(o.refs_released);
+                assert_eq!(o.player, SpeakerPlayer::Closed);
+            }
+        }
     }
 }

@@ -26,7 +26,7 @@
 | 作業リスト | 所有候補・依存・規模 | 受入条件（各3点以内）とfocused検証 |
 | --- | --- | --- |
 | [x] **1R 録音終了証拠** | 既存3file `src/media.rs`, `src/app/qwen_reading_ui.rs`, `src/app/backup_ui.rs`。進行中の設計§9・既存handoffを維持。M | 同identityのstream正常Drop＋入力/障害callback寿命＋採用状態を照合する。pause/resume失敗時ゲート・部分音声・警告を保つ。通常/early-trialの既存R一覧・関連consumer回帰と独立Postで3形式の実captureを確認する。 |
-| [ ] **1S 再生終了証拠** | `src/media.rs`, `src/app/qwen_reading_ui.rs`, `src/app/backup_ui.rs` と専用test最大2file。1R所有返却後。M | Speaker停止要求と実解放/完了を分け、close・stop失敗後も同identityの証拠を保持する。世代の異なる再生完了を採用しない。実経路を通す開始/停止/失敗/閉鎖/再開回帰、未知は拒否する負例を通常/early-trialで確認する。 |
+| [x] **1S 再生終了証拠** | `src/media.rs`, `src/app/qwen_reading_ui.rs`, `src/app/backup_ui.rs` と専用test最大2file。1R所有返却後。M | Speaker停止要求と実解放/完了を分け、close・stop失敗後も同identityの証拠を保持する。世代の異なる再生完了を採用しない。実経路を通す開始/停止/失敗/閉鎖/再開回帰、未知は拒否する負例を通常/early-trialで確認する。 |
 | [ ] **1H host全coverageとReady** | `src/app.rs`, `src/app/backup_ui.rs`, `src/app/qwen_reading_ui.rs`, `src/qwen_reading.rs` と設計で特定する媒体境界1file以内。1S後。M | runtime/task、decoder残差、pending/batch/session/ink等の実ownerと未保存内容を網羅し、終了・採用先失効・保全の証拠でReadyを成立させる。未追跡/世代変化/ABA/overflow/未接続を拒否し、観測は非破壊である。C0-01〜05の実host正常Readyと各拒否を独立検証する。 |
 | [ ] **2 I3-C backup画面** | `src/app/backup_ui.rs`, `src/app.rs`、必要時新補助 `src/app/history_backup_ui.rs`、専用test最大2file。1H＋既存I3-P後。M | 保存済みsnapshotのexportと未収録範囲を表示する。preview差分確認・適用直前再観測で変化を拒否し、返却された保存値だけをUIへ採用する。v1履歴保持/v2全版union・取消し不変・確認前writer0/engine0/POST0、同期apply前の割込なしをUIからbackendまで確認する。 |
 | [ ] **3 I5残gateとC1** | 解析本体 `tools/acoustic-analysis/src/{praat,process,process_windows}.rs` と既存support/独立試験の必要箇所（最大2file）。C1は1〜2完了後。M、試験だけで足りれば本体dispatchなし | 残gateを既検証/今回実測/非対象に対応付け、起動後取消し・cleanup失敗・wait未確定lease・EXE/script/親dir競合等を既存契約で判定する。資源の実peakと書込bytesを分け、上限/同時1件を維持する。独立runner/Postと保存/backup/process横断C1で阻害指摘を解消する。 |
