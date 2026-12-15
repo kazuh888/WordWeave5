@@ -14,6 +14,95 @@ pub enum OpenRunKind {
     Advice,
 }
 
+#[derive(PartialEq)]
+pub(super) enum InterruptedRun {
+    Analysis(AnalysisRun),
+    Advice(AdviceRun),
+}
+
+impl InterruptedRun {
+    pub(super) fn read(
+        reader: &HistoryReader<'_>,
+        trial: &TrialRevision,
+        id: &RunId,
+    ) -> Result<Self, HistoryError> {
+        match (
+            trial.analysis.contains_key(id),
+            trial.advice.contains_key(id),
+        ) {
+            (true, false) => {
+                let run = reader.read_analysis(trial, id)?.run;
+                conflict(run.state == AnalysisRunState::Running)?;
+                Ok(Self::Analysis(run))
+            }
+            (false, true) => {
+                let run = reader.read_advice(trial, id)?.run;
+                conflict(run.state == AdviceRunState::Sending)?;
+                Ok(Self::Advice(run))
+            }
+            (false, false) => Err(error(HistoryErrorKind::MissingObject)),
+            (true, true) => Err(error(HistoryErrorKind::Conflict)),
+        }
+    }
+
+    pub(super) fn id(&self) -> &RunId {
+        match self {
+            Self::Analysis(run) => &run.id,
+            Self::Advice(run) => &run.id,
+        }
+    }
+
+    pub(super) fn matches_terminal(
+        &self,
+        expected: &TrialTarget,
+        mutation: &HistoryMutation,
+    ) -> bool {
+        match (self, mutation) {
+            (Self::Analysis(old), HistoryMutation::AddAnalysisRun { target, run }) => {
+                target == expected && old.id == run.id && run.state != AnalysisRunState::Running
+            }
+            (
+                Self::Advice(old),
+                HistoryMutation::AddAdviceRun { target, run }
+                | HistoryMutation::CompleteAdviceRun { target, run },
+            ) => target == expected && old.id == run.id && run.state != AdviceRunState::Sending,
+            _ => false,
+        }
+    }
+
+    pub(super) fn interrupt(&self, target: TrialTarget, at: RecordedAt) -> HistoryMutation {
+        let failure = |domain| {
+            Some(FailureCode {
+                domain,
+                code: "interrupted".into(),
+            })
+        };
+        match self {
+            Self::Analysis(old) => HistoryMutation::AddAnalysisRun {
+                target,
+                run: AnalysisRun {
+                    state: AnalysisRunState::Interrupted,
+                    ended_at: Some(at),
+                    failure: failure(FailureDomain::Analysis),
+                    result: None,
+                    ..old.clone()
+                },
+            },
+            Self::Advice(old) => HistoryMutation::AddAdviceRun {
+                target,
+                run: AdviceRun {
+                    state: AdviceRunState::Interrupted,
+                    send: SendCertainty::MayHaveBeenSent,
+                    ended_at: Some(at),
+                    failure: failure(FailureDomain::Advice),
+                    result: None,
+                    ..old.clone()
+                },
+            },
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct OpenRun {
     pub kind: OpenRunKind,

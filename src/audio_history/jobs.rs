@@ -20,8 +20,16 @@ use super::{
 use crate::store::{HistoryCommitOutcome, ProgressHistoryHead};
 use qwen_audio::AudioInput;
 
+mod advice;
 mod interrupted;
 mod local;
+#[cfg(test)]
+use advice::AdviceJobPoint;
+pub(crate) use advice::FreshSending;
+pub use advice::{
+    dispatch_advice, AdviceCompletion, AdviceFailure, AdvicePreparation, AdviceStop, StartedAdvice,
+};
+use interrupted::InterruptedRun;
 pub use interrupted::{
     InterruptedCursor, InterruptedPage, OpenRun, OpenRunKind, RecoveryApproval, RecoveryOverview,
 };
@@ -74,6 +82,9 @@ pub mod debug_worker {
 }
 
 #[cfg(test)]
+mod advice_tests;
+
+#[cfg(test)]
 mod local_tests;
 
 #[cfg(test)]
@@ -87,6 +98,7 @@ struct TestFaults;
 impl HistoryFaults for TestFaults {
     fn check(&self, point: HistoryCheckpoint) -> Result<(), HistoryError> {
         jobs_tests::history_checkpoint(point)?;
+        advice_tests::history_checkpoint(point)?;
         local_tests::history_checkpoint(point)
     }
 }
@@ -98,11 +110,16 @@ impl crate::store::ProgressFaults for TestFaults {
         point: crate::store::ProgressCheckpoint,
     ) -> Result<(), crate::store::ProgressFaultError> {
         jobs_tests::progress_checkpoint(point)?;
+        advice_tests::progress_checkpoint(point)?;
         local_tests::progress_checkpoint(point)
     }
 }
 
 fn quota_limit() -> HistoryQuota {
+    #[cfg(test)]
+    if let Some(quota) = advice_tests::test_quota() {
+        return quota;
+    }
     #[cfg(test)]
     if let Some(quota) = jobs_tests::test_quota() {
         return quota;
@@ -122,6 +139,10 @@ fn ids() -> Result<(TrialId, OperationId), HistoryError> {
 }
 
 fn recorded_now() -> RecordedAt {
+    #[cfg(test)]
+    if let Some(now) = advice_tests::test_now() {
+        return now;
+    }
     #[cfg(test)]
     if let Some(now) = local_tests::test_now() {
         return now;
@@ -950,6 +971,8 @@ impl HistoryWorker {
         jobs_tests::worker_checkpoint(jobs_tests::WorkerPoint::BeforeReadback)?;
         #[cfg(test)]
         local_tests::worker_checkpoint(jobs_tests::WorkerPoint::BeforeReadback)?;
+        #[cfg(test)]
+        advice_tests::worker_checkpoint(jobs_tests::WorkerPoint::BeforeReadback)?;
         let mutation = attempt.request.mutation();
         related(
             committed.operation == attempt.operation
@@ -1036,6 +1059,8 @@ impl HistoryWorker {
         jobs_tests::worker_checkpoint(jobs_tests::WorkerPoint::AfterReadback)?;
         #[cfg(test)]
         local_tests::worker_checkpoint(jobs_tests::WorkerPoint::AfterReadback)?;
+        #[cfg(test)]
+        advice_tests::worker_checkpoint(jobs_tests::WorkerPoint::AfterReadback)?;
         Ok(if already_terminal {
             PersistOutcome::AlreadyTerminal(saved)
         } else {
@@ -1049,7 +1074,7 @@ impl HistoryWorker {
 /// finishes. The worker independently rechecks the durable side of that decision.
 pub struct InterruptedPlan {
     saved: SavedTrial,
-    running: AnalysisRun,
+    running: InterruptedRun,
     candidates: Vec<RecoveryCandidate>,
     // Keep a digest of each verified intent instead of retaining up to 512 KiB
     // of private mutation JSON per candidate. request binds its exact JSON.
@@ -1064,6 +1089,13 @@ struct IntentObservation {
 }
 
 impl InterruptedPlan {
+    pub fn kind(&self) -> OpenRunKind {
+        match &self.running {
+            InterruptedRun::Analysis(_) => OpenRunKind::Analysis,
+            InterruptedRun::Advice(_) => OpenRunKind::Advice,
+        }
+    }
+
     pub fn candidates(&self) -> &[RecoveryCandidate] {
         &self.candidates
     }
@@ -1106,10 +1138,7 @@ impl HistoryWorker {
         run: &RunId,
     ) -> Result<InterruptedPlan, HistoryError> {
         let saved = self.load_saved(trial)?;
-        let running = HistoryReader::new(&self.storage)
-            .read_analysis(saved.trial(), run)?
-            .run;
-        conflict(running.state == AnalysisRunState::Running)?;
+        let running = InterruptedRun::read(&HistoryReader::new(&self.storage), saved.trial(), run)?;
         let mut plan = InterruptedPlan {
             saved,
             running,
@@ -1184,14 +1213,12 @@ impl HistoryWorker {
         operation: OperationId,
         payloads: Vec<Arc<[u8]>>,
     ) -> Result<SaveAttempt, HistoryError> {
-        conflict(plan.candidate_run(&operation) == Some(&plan.running.id))?;
+        conflict(plan.candidate_run(&operation) == Some(plan.running.id()))?;
         let attempt = Self::for_store(&self.storage)?.recovered_request(&operation, payloads)?;
-        conflict(matches!(
-            attempt.request.mutation(),
-            HistoryMutation::AddAnalysisRun { target, run }
-                if target == plan.saved.target() && run.id == plan.running.id
-                    && run.state != AnalysisRunState::Running
-        ))?;
+        conflict(
+            plan.running
+                .matches_terminal(plan.saved.target(), attempt.request.mutation()),
+        )?;
         conflict(
             plan.candidates
                 .iter()
@@ -1216,19 +1243,8 @@ impl HistoryWorker {
                 Some(self.recover_terminal(&plan, operation, vec![payload])?)
             }
             InterruptedChoice::ConfirmInterrupted => {
-                let mut run = plan.running.clone();
-                run.state = AnalysisRunState::Interrupted;
-                run.ended_at = Some(ended_at);
-                run.failure = Some(FailureCode {
-                    domain: FailureDomain::Analysis,
-                    code: "interrupted".into(),
-                });
-                run.result = None;
                 let attempt = self.freeze_mutation(
-                    HistoryMutation::AddAnalysisRun {
-                        target: plan.saved.target.clone(),
-                        run,
-                    },
+                    plan.running.interrupt(plan.saved.target.clone(), ended_at),
                     vec![],
                 )?;
                 conflict(!plan.intents.contains_key(attempt.operation()))?;
@@ -1250,7 +1266,7 @@ impl HistoryWorker {
         published: bool,
     ) -> Result<(), HistoryError> {
         let old = &resolution.plan;
-        let current = self.inspect_interrupted(old.saved.trial_id(), &old.running.id)?;
+        let current = self.inspect_interrupted(old.saved.trial_id(), old.running.id())?;
         conflict(
             current.saved.root == old.saved.root
                 && current.saved.target == old.saved.target
@@ -1270,7 +1286,7 @@ impl HistoryWorker {
         if let Some(candidate) = own_candidate {
             conflict(
                 &candidate.request == attempt.request_hash()
-                    && current.candidate_run(own) == Some(&old.running.id)
+                    && current.candidate_run(own) == Some(old.running.id())
                     && (!published || candidate.state == RecoveryState::PublishedUncommitted),
             )?;
             if let Some(previous) = old.candidates.iter().find(|c| &c.operation == own) {
@@ -1305,7 +1321,7 @@ impl HistoryWorker {
         resolution.stale_review.store(false, Ordering::Release);
         let plan = &resolution.plan;
         if plan.saved.trial_id() != trial
-            || &plan.running.id != run
+            || plan.running.id() != run
             || plan.saved.directory != self.storage.dir
         {
             return PersistOutcome::Failed(error(HistoryErrorKind::Conflict)).into();
@@ -1316,6 +1332,8 @@ impl HistoryWorker {
         let check = (|| {
             #[cfg(test)]
             jobs_tests::worker_checkpoint(jobs_tests::WorkerPoint::BeforeResolutionRecheck)?;
+            #[cfg(test)]
+            advice_tests::worker_checkpoint(jobs_tests::WorkerPoint::BeforeResolutionRecheck)?;
             if !attempt.confirm_only.load(Ordering::Acquire) && self.receipt(attempt)?.is_none() {
                 if let Err(e) = self.recheck(resolution, attempt, false) {
                     if e.kind == HistoryErrorKind::Conflict

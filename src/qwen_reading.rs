@@ -14,6 +14,9 @@ use tokio_util::sync::CancellationToken;
 use zeroize::Zeroizing;
 
 #[cfg(not(feature = "early-trial"))]
+pub mod saved;
+
+#[cfg(not(feature = "early-trial"))]
 pub const WORDWEAVE_QWEN_CREDENTIAL_TARGET: &str = "WordWeave5.QwenReading.Connection.v1";
 #[cfg(feature = "early-trial")]
 pub const WORDWEAVE_QWEN_CREDENTIAL_TARGET: &str =
@@ -115,10 +118,11 @@ impl Transport for GatedTransport {
     fn send<'a>(&'a self, request: ProviderRequest) -> TransportFuture<'a> {
         // Start and cancellation share one linearization point. Never hold this lock across await.
         let mut gate = self.gate.lock().unwrap_or_else(|e| e.into_inner());
-        if gate.cancelled {
+        if gate.cancelled || gate.started {
             return Box::pin(async { Err(TransportFailure::Network) });
         }
         gate.started = true;
+        drop(gate);
         self.inner.send(request)
     }
 }
@@ -1004,3 +1008,6 @@ mod c0_runtime_observation_tests {
         );
     }
 }
+#[cfg(all(test, not(feature = "early-trial")))]
+#[path = "qwen_reading/saved_tests.rs"]
+mod saved_tests;

@@ -1949,6 +1949,45 @@ impl Storage {
     where
         P: FnOnce(&Path, &[u8]) -> Result<(), String>,
     {
+        self.commit_history_observed(published, cancel, limit, faults, publish)
+            .map(|(outcome, _)| outcome)
+    }
+
+    #[cfg(all(windows, not(feature = "early-trial")))]
+    pub(crate) fn commit_sending(
+        &self,
+        published: &crate::audio_history::PublishedHistory,
+        cancel: &std::sync::atomic::AtomicBool,
+        faults: &dyn ProgressFaults,
+        #[cfg(test)] after_write: impl FnOnce() -> Result<(), HistoryError>,
+    ) -> Result<(HistoryCommitOutcome, bool), HistoryError> {
+        self.commit_history_observed(
+            published,
+            Some(cancel),
+            crate::commit::PROGRESS_LIMIT,
+            faults,
+            |path, bytes| {
+                atomic_write(path, bytes)?;
+                #[cfg(test)]
+                after_write().map_err(|_| "history publisher fault".to_owned())?;
+                Ok(())
+            },
+        )
+    }
+
+    // The second value requires a new write AND clean publication under this
+    // guard. The ordinary API deliberately recovers idempotent commits as well.
+    fn commit_history_observed<P>(
+        &self,
+        published: &crate::audio_history::PublishedHistory,
+        cancel: Option<&std::sync::atomic::AtomicBool>,
+        limit: u64,
+        faults: &dyn ProgressFaults,
+        publish: P,
+    ) -> Result<(HistoryCommitOutcome, bool), HistoryError>
+    where
+        P: FnOnce(&Path, &[u8]) -> Result<(), String>,
+    {
         use crate::audio_history::HistoryWriter;
 
         let guard = acquire_progress_write().map_err(history_commit_gate_error)?;
@@ -1972,7 +2011,7 @@ impl Storage {
                         kind: HistoryErrorKind::Conflict,
                     });
                 }
-                return Ok(HistoryCommitOutcome::Committed(committed));
+                return Ok((HistoryCommitOutcome::Committed(committed), false));
             }
             Err(error) if error.kind == HistoryErrorKind::Busy => {}
             Err(error) => return Err(error),
@@ -2008,21 +2047,23 @@ impl Storage {
         .map_err(history_commit_migration_error)?;
 
         if faults.check(ProgressCheckpoint::BeforePointer).is_err() {
-            return self.history_commit_readback(
-                published,
-                old_bytes.as_deref(),
-                &next_bytes,
-                limit,
-                &guard,
-                true,
-            );
+            return self
+                .history_commit_readback(
+                    published,
+                    old_bytes.as_deref(),
+                    &next_bytes,
+                    limit,
+                    &guard,
+                    true,
+                )
+                .map(|outcome| (outcome, false));
         }
         self.history_commit_snapshot_unchanged(old_bytes.as_deref(), limit)?;
         guard.ensure_writable().map_err(history_commit_gate_error)?;
         let path = self.dir.join("progress.json");
         // No callback, wait or further validation may intervene after this final acquire load.
         if cancel.is_some_and(|cancel| cancel.load(Ordering::Acquire)) {
-            return Ok(HistoryCommitOutcome::CancelledBeforeCommit);
+            return Ok((HistoryCommitOutcome::CancelledBeforeCommit, false));
         }
         let publish_failed = publish(&path, &next_bytes).is_err();
         let after_failed = faults.check(ProgressCheckpoint::AfterPointer).is_err();
@@ -2034,6 +2075,7 @@ impl Storage {
             &guard,
             publish_failed || after_failed,
         )
+        .map(|outcome| (outcome, !publish_failed && !after_failed))
     }
 
     fn history_commit_snapshot_unchanged(

@@ -17,7 +17,7 @@ use super::local_tests::{event, LocalEvent};
 const SCAN: usize = closure::DOCUMENT_CAP as usize;
 // Room for the history reader's current asset, JSON and integrity checks.
 // Only the single asset read overlaps the original in the 3GP callback.
-const HISTORY_IO: usize = 2 * SCAN + recovery::INTENT_CAP;
+pub(super) const HISTORY_IO: usize = 2 * SCAN + recovery::INTENT_CAP;
 const PCM_CAP: usize = 11_520_000;
 const REPORT: usize = closure::REPORT_CAP as usize;
 // C1 streams WAV/hash. Allow both old/new stdout and stderr allocations
@@ -26,9 +26,9 @@ const BACKEND_SCRATCH: usize = 3 * 1024 * 1024;
 
 #[derive(Clone)]
 pub struct JobControl {
-    generation: u64,
+    pub(super) generation: u64,
     retained: usize,
-    token: CancellationToken,
+    pub(super) token: CancellationToken,
     cancel_commit: Arc<AtomicBool>,
 }
 
@@ -51,12 +51,12 @@ impl JobControl {
         &self.cancel_commit
     }
 
-    fn same_job(&self, other: &Self) -> bool {
+    pub(super) fn same_job(&self, other: &Self) -> bool {
         self.generation == other.generation
             && Arc::ptr_eq(&self.cancel_commit, &other.cancel_commit)
     }
 
-    fn is_cancelled(&self) -> bool {
+    pub(super) fn is_cancelled(&self) -> bool {
         self.save_flag().load(Ordering::Acquire) || self.token.is_cancelled()
     }
 
@@ -70,7 +70,7 @@ impl JobControl {
         }
     }
 
-    fn available(&self, held: &[usize]) -> Result<usize, Kind> {
+    pub(super) fn available(&self, held: &[usize]) -> Result<usize, Kind> {
         std::iter::once(&self.retained)
             .chain(held)
             .try_fold(AnalysisLimits::v1().max_buffer_bytes, |n, &bytes| {
@@ -290,7 +290,7 @@ fn format_matches(format: AudioFormat, wire: &str) -> bool {
 }
 
 impl HistoryWorker {
-    fn work_root(&self, bytes: u64, entries: usize) -> Result<PathBuf, HistoryError> {
+    pub(super) fn work_root(&self, bytes: u64, entries: usize) -> Result<PathBuf, HistoryError> {
         recovery::guard(&self.storage)?;
         let work =
             std::path::absolute(self.storage.dir.join("audio-history/work")).map_err(io_error)?;
