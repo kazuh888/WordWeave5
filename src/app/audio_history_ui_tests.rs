@@ -984,6 +984,67 @@ fn legacy_click(f: &mut Fixture, key: &str) {
 
 #[test]
 fn u07_reanalysis_unsaved_close_retry_retains_run_without_analyzing_again() {
+    fn stable_click_once(f: &mut Fixture, key: &str, confirming_exit: bool) -> egui::FullOutput {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut previous = None;
+        let mut last = String::new();
+        for _ in 0..80 {
+            assert!(Instant::now() < deadline, "button deadline: {key}; {last}");
+            let frame = f.frame_capture(vec![]);
+            assert!(!closes(&frame), "waiting for {key} must not close the app");
+            let job = h::probe(&f.app);
+            assert_eq!(
+                job.exit_confirmation, confirming_exit,
+                "wrong view before {key}"
+            );
+            let state = b::browse(&f.app);
+            // Close cancels inflight reads. Their join is required, but their
+            // deliberately unadopted serial must not be treated as a failure.
+            let joined = !job.worker && !state.outstanding && state.joined_count == state.starts;
+            let (id, rect, clip, enabled) = if confirming_exit {
+                let c = control(f, key, None, None);
+                (c.id, c.rect, c.clip_rect, c.enabled)
+            } else {
+                let c = f.control(key);
+                (c.id, c.rect, c.clip, c.enabled)
+            };
+            let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, f.size);
+            let visible = rect.is_finite()
+                && rect.is_positive()
+                && clip.contains_rect(rect)
+                && screen.contains_rect(rect);
+            let current = (id, rect, clip);
+            last = format!(
+                "id={id:?} rect={rect:?} clip={clip:?} enabled={enabled} joined={joined} starts={} joins={} requested={} applied={:?}",
+                state.starts, state.joined_count, state.requested_serial, state.applied_serial
+            );
+            assert!(enabled, "disabled real button: {key}; {last}");
+            if joined && visible && previous == Some(current) {
+                // Exactly one press/release; never retry a dropped click.
+                let out = click_rect(f, rect);
+                assert!(Instant::now() < deadline, "click deadline: {key}; {last}");
+                return out;
+            }
+            previous = (joined && visible).then_some(current);
+            if !visible {
+                let delta = if rect.bottom() > clip.intersect(screen).bottom() {
+                    -80.
+                } else {
+                    80.
+                };
+                f.frame(vec![
+                    egui::Event::PointerMoved(clip.intersect(screen).center()),
+                    egui::Event::MouseWheel {
+                        unit: egui::MouseWheelUnit::Point,
+                        delta: egui::vec2(0., delta),
+                        modifiers: Default::default(),
+                    },
+                ]);
+            }
+        }
+        panic!("real button did not stabilize within 80 attempts: {key}; {last}");
+    }
+
     let (mut f, saved) = base();
     open_detail(&mut f, saved.trial_id());
     h::install(&mut f.app, None, Fault::TerminalSaveOnce);
@@ -999,9 +1060,15 @@ fn u07_reanalysis_unsaved_close_retry_retains_run_without_analyzing_again() {
     let out = harness_tests::frame(&f.ctx, &mut f.app, true);
     assert!(!closes(&out));
     assert!(h::probe(&f.app).exit_confirmation);
-    click(&mut f, "history-exit-cancel", None, None);
+    let out = stable_click_once(&mut f, "history-exit-cancel", true);
+    assert!(!closes(&out));
+    assert!(
+        !h::probe(&f.app).exit_confirmation,
+        "one real cancel click must leave exit confirmation"
+    );
     assert_eq!(h::probe(&f.app).retained, Some(retained.clone()));
-    legacy_click(&mut f, "history-retry-save");
+    let out = stable_click_once(&mut f, "history-retry-save", false);
+    assert!(!closes(&out));
     f.settle();
     let after = h::probe(&f.app);
     assert!(after.retained.is_none());
