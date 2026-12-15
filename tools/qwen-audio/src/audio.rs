@@ -190,7 +190,7 @@ impl AudioInput {
     /// Decode a saved snapshot off the UI thread. The two status flags report
     /// confirmed child termination and a job-local cleanup warning, even on error.
     pub fn decode_observed(
-        mut bytes: Vec<u8>,
+        bytes: Vec<u8>,
         cancel: &CancellationToken,
         deadline: Instant,
         work_root: &Path,
@@ -201,12 +201,71 @@ impl AudioInput {
         bool,
         bool,
     ) {
+        Self::decode_saved(
+            bytes,
+            cancel,
+            deadline,
+            work_root,
+            buffer_budget,
+            allow_copy,
+            |mut bytes, info, format, pcm, _| {
+                let pcm = match pcm {
+                    Pcm::WaveData(range) => {
+                        let len = range.len();
+                        bytes.copy_within(range, 0);
+                        bytes.truncate(len);
+                        #[cfg(test)]
+                        audio_backend::history_decode::point(
+                            audio_backend::history_decode::Point::Riff,
+                        );
+                        bytes
+                    }
+                    Pcm::Decoded(pcm) => pcm,
+                };
+                Ok((info, format.wire(), pcm))
+            },
+        )
+    }
+
+    /// Validate the saved original for sending and build its playback preview.
+    /// As in `decode_observed`, the flags report confirmed child termination
+    /// and a job-local cleanup warning, including when assembly fails.
+    pub fn decode_for_saved_evaluation(
+        bytes: Vec<u8>,
+        cancel: &CancellationToken,
+        deadline: Instant,
+        work_root: &Path,
+        buffer_budget: usize,
+        allow_copy: &mut dyn FnMut(u64) -> bool,
+    ) -> (Result<Self, SafeError>, bool, bool) {
+        Self::decode_saved(
+            bytes,
+            cancel,
+            deadline,
+            work_root,
+            buffer_budget,
+            allow_copy,
+            |bytes, info, format, pcm, budget| {
+                Self::assemble_saved(bytes, info, format, pcm, budget, cancel, deadline)
+            },
+        )
+    }
+
+    fn decode_saved<T>(
+        bytes: Vec<u8>,
+        cancel: &CancellationToken,
+        deadline: Instant,
+        work_root: &Path,
+        buffer_budget: usize,
+        allow_copy: &mut dyn FnMut(u64) -> bool,
+        finish: impl FnOnce(Vec<u8>, AudioInfo, AudioFormat, Pcm, usize) -> Result<T, SafeError>,
+    ) -> (Result<T, SafeError>, bool, bool) {
         let mut trace = DecoderTrace::default();
         let mut cleanup_warning = false;
         let result = (|| {
             checkpoint(cancel, Some(deadline))?;
-            let remaining = buffer_budget
-                .min(64 * 1024 * 1024)
+            let budget = buffer_budget.min(64 * 1024 * 1024);
+            let remaining = budget
                 .checked_sub(bytes.capacity())
                 .ok_or_else(|| err(ErrorCode::AudioTooLarge))?;
             let job = DecodeJob {
@@ -217,23 +276,99 @@ impl AudioInput {
                 cleanup_warning: &mut cleanup_warning,
             };
             let (info, format, pcm) = Self::decode_parts(&bytes, cancel, &mut trace, Some(job))?;
-            let pcm = match pcm {
-                Pcm::WaveData(range) => {
-                    let len = range.len();
-                    bytes.copy_within(range, 0);
-                    bytes.truncate(len);
-                    #[cfg(test)]
-                    audio_backend::history_decode::point(
-                        audio_backend::history_decode::Point::Riff,
-                    );
-                    bytes
-                }
-                Pcm::Decoded(pcm) => pcm,
-            };
+            let output = finish(bytes, info, format, pcm, budget)?;
             checkpoint(cancel, Some(deadline))?;
-            Ok((info, format.wire(), pcm))
+            Ok(output)
         })();
         (result, trace.stopped(), cleanup_warning)
+    }
+
+    fn assemble_saved(
+        bytes: Vec<u8>,
+        info: AudioInfo,
+        format: AudioFormat,
+        pcm: Pcm,
+        budget: usize,
+        cancel: &CancellationToken,
+        deadline: Instant,
+    ) -> Result<Self, SafeError> {
+        #[cfg(test)]
+        use audio_backend::history_decode::{point, Point};
+
+        // The original Arc stays live throughout. Charge both sides of each
+        // copy before allocating, then release the source before the next copy.
+        let remaining = budget
+            .checked_sub(bytes.len())
+            .ok_or_else(|| err(ErrorCode::AudioTooLarge))?;
+        let check_pair = |a: usize, b: usize| {
+            if a.checked_add(b).is_none_or(|total| total > remaining) {
+                Err(err(ErrorCode::AudioTooLarge))
+            } else {
+                Ok(())
+            }
+        };
+        let pcm_capacity = match &pcm {
+            Pcm::WaveData(_) => 0,
+            Pcm::Decoded(data) => data.capacity(),
+        };
+        check_pair(bytes.capacity(), pcm_capacity)?;
+        let original: Arc<[u8]> = Arc::from(bytes.as_slice());
+        #[cfg(test)]
+        point(Point::SavedAssemblyCapacity {
+            input: bytes.capacity(),
+            pcm: pcm_capacity,
+            wav: 0,
+            input_arc: original.len(),
+            wav_arc: 0,
+            scratch: 0,
+        });
+        drop(bytes);
+        checkpoint(cancel, Some(deadline))?;
+        let playback_wav = match pcm {
+            Pcm::WaveData(_) => {
+                #[cfg(test)]
+                point(Point::Riff);
+                original.clone()
+            }
+            Pcm::Decoded(pcm) => {
+                let wav_len = pcm
+                    .len()
+                    .checked_add(PCM_WAV_HEADER)
+                    .ok_or_else(|| err(ErrorCode::AudioTooLarge))?;
+                check_pair(pcm.capacity(), wav_len)?;
+                let wav = pcm_wav(&pcm, info.sample_rate, info.channels);
+                #[cfg(test)]
+                point(Point::SavedAssemblyCapacity {
+                    input: 0,
+                    pcm: pcm.capacity(),
+                    wav: wav.capacity(),
+                    input_arc: original.len(),
+                    wav_arc: 0,
+                    scratch: 0,
+                });
+                drop(pcm);
+                checkpoint(cancel, Some(deadline))?;
+                check_pair(wav.capacity(), wav.len())?;
+                let playback: Arc<[u8]> = Arc::from(wav.as_slice());
+                #[cfg(test)]
+                point(Point::SavedAssemblyCapacity {
+                    input: 0,
+                    pcm: 0,
+                    wav: wav.capacity(),
+                    input_arc: original.len(),
+                    wav_arc: playback.len(),
+                    scratch: 0,
+                });
+                drop(wav);
+                playback
+            }
+        };
+        Ok(Self {
+            bytes: original,
+            info,
+            format,
+            playback_wav,
+        })
     }
 
     fn decode_parts(
@@ -283,8 +418,9 @@ pub(crate) fn check_cancel(cancel: &CancellationToken) -> Result<(), SafeError> 
         Ok(())
     }
 }
+const PCM_WAV_HEADER: usize = 44;
 fn pcm_wav(pcm: &[u8], rate: u32, channels: u16) -> Vec<u8> {
-    let mut wav = Vec::with_capacity(pcm.len() + 44);
+    let mut wav = Vec::with_capacity(pcm.len() + PCM_WAV_HEADER);
     wav.extend_from_slice(b"RIFF");
     wav.extend_from_slice(&(pcm.len() as u32 + 36).to_le_bytes());
     wav.extend_from_slice(b"WAVEfmt \x10\0\0\0\x01\0");

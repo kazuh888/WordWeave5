@@ -149,6 +149,10 @@ impl Connection {
     pub fn host(&self) -> &ApiHost {
         &self.host
     }
+    /// Compare the canonical destination and key without exporting the key.
+    pub fn same_credentials(&self, other: &Self) -> bool {
+        self.host == other.host && self.key.value() == other.key.value()
+    }
     /// Retain the opaque key only for the same canonical destination.
     pub fn with_host(&self, host: ApiHost) -> Result<Self, SafeError> {
         if host != self.host {

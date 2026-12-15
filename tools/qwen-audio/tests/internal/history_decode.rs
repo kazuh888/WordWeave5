@@ -377,6 +377,14 @@ pub(crate) enum Point {
     ProbeDone,
     DecodeDone,
     OutputCapacity(usize),
+    SavedAssemblyCapacity {
+        input: usize,
+        pcm: usize,
+        wav: usize,
+        input_arc: usize,
+        wav_arc: usize,
+        scratch: usize,
+    },
     CopyUnpinned,
     DirectoryUnpinned,
 }
@@ -1216,3 +1224,6 @@ fn probe_info_rejects_array_stream_even_when_fields_match_struct_order() {
         "each stream must be an object"
     );
 }
+
+#[path = "saved_decode.rs"]
+mod saved_decode;
