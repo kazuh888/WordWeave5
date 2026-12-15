@@ -24,6 +24,12 @@ const WRITE_STOP: &str =
     "保存状態を確認できず書き込みを停止しています。未保存の内容を保持しています。";
 const RETAINED_AUDIO_LIMIT: usize = 6 * 1024 * 1024 + 11_520_044;
 
+struct AdvicePlayback {
+    prepared: PreparedId,
+    witness: media::SpeakerWitness,
+    stop_requested: bool,
+}
+
 #[derive(Clone, PartialEq, Eq)]
 pub(super) struct HistoryObservation {
     owner: u64,
@@ -483,6 +489,8 @@ enum Exit {
 #[derive(Default)]
 pub(super) struct HistoryJobs {
     local: ui::LocalView,
+    advice_playback: Option<AdvicePlayback>,
+    advice_playback_loss: Option<&'static str>,
     #[cfg(test)]
     pub(super) test_transport:
         Option<Result<Arc<dyn qwen_audio::Transport>, qwen_audio::SafeError>>,
@@ -629,6 +637,10 @@ impl HistoryJobs {
 
     pub(super) fn needs_repaint(&self) -> bool {
         self.active.is_some()
+            || self.advice_playback.as_ref().is_some_and(|p| {
+                let evidence = p.witness.observation();
+                !evidence.failed() && !evidence.released()
+            })
     }
 
     pub(super) fn restored(&mut self) {
@@ -636,6 +648,7 @@ impl HistoryJobs {
         self.advice_expected = None;
         self.last_advice = None;
         self.advice_error = None;
+        self.advice_playback = None;
         self.local = ui::LocalView::default();
         self.saved = None;
         self.review = None;
@@ -653,20 +666,28 @@ impl HistoryJobs {
 impl WordApp {
     pub(super) fn observe_history_jobs(&self) -> HistoryObservation {
         let j = &self.history_jobs;
+        let preview = j.advice_playback.as_ref().map(|p| p.witness.observation());
         HistoryObservation {
             owner: j.id,
             epoch: j.epoch,
             busy: j.active.is_some()
                 || j.advice.confirming()
                 || j.advice.gate.borrow().is_some()
+                || preview.is_some_and(|o| !o.released())
                 || j.writer_pending
                 || j.unconfirmed
                 || j.review.is_some()
                 || j.exit != Exit::Open,
             unsaved: j.pending.is_some() || j.deferred_persist || j.progress_failed,
-            loss: j.first_loss.or_else(|| {
-                j.registration_issue(&self.restore_runtime_evidence, self.history_owner)
-            }),
+            loss: j
+                .first_loss
+                .or(j.advice_playback_loss)
+                .or(preview
+                    .filter(|o| o.failed())
+                    .map(|_| "Advice preview release unknown"))
+                .or_else(|| {
+                    j.registration_issue(&self.restore_runtime_evidence, self.history_owner)
+                }),
         }
     }
 
@@ -758,6 +779,9 @@ impl WordApp {
         shown: &SavedTrial,
     ) -> Result<(), String> {
         self.allow_history_action(false, true)?;
+        self.restore_runtime_evidence
+            .check_history_output_available()?;
+        self.stop_advice_before_claim(id)?;
         let j = &mut self.history_jobs;
         let context = AdviceContext {
             input_generation: j.generation,
@@ -1065,6 +1089,27 @@ impl WordApp {
 
     pub(super) fn poll_history_jobs(&mut self) {
         let j = &mut self.history_jobs;
+        let retired_preview = j
+            .advice_playback
+            .as_ref()
+            .filter(|playback| {
+                let evidence = playback.witness.observation();
+                !evidence.failed()
+                    && evidence.released()
+                    && !j
+                        .advice
+                        .prepared
+                        .borrow()
+                        .as_ref()
+                        .and_then(PreparedAdvice::preview)
+                        .is_some_and(|preview| preview.id == playback.prepared)
+            })
+            .map(|playback| playback.prepared);
+        if let Some(prepared) = retired_preview {
+            j.advice_playback = None;
+            j.local.clear_advice_playback(prepared);
+            j.advance();
+        }
         if let Some(issue) =
             j.registration_issue(&self.restore_runtime_evidence, self.history_owner)
         {

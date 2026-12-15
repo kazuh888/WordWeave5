@@ -433,6 +433,8 @@ mod history_job_ui_tests;
 mod history_jobs;
 #[cfg(all(test, windows, not(feature = "early-trial")))]
 mod history_jobs_tests;
+#[cfg(all(test, windows, not(feature = "early-trial")))]
+mod history_playback_tests;
 mod home_art;
 #[cfg(test)]
 mod home_render_tests;
@@ -1003,6 +1005,7 @@ impl WordApp {
         }
         let restore_runtime_evidence =
             std::rc::Rc::new(backup_ui::RestoreRuntimeEvidence::new_qwen_scope());
+        speaker.bind_history_output(restore_runtime_evidence.history_output().clone());
         #[cfg(not(feature = "early-trial"))]
         let (history_jobs, history_owner) =
             history_jobs::HistoryJobs::register(&restore_runtime_evidence);
@@ -1623,11 +1626,13 @@ impl WordApp {
         if self.pending.is_some() {
             return false;
         }
-        if self
-            .restore_runtime_evidence
-            .spawn_host_worker(work)
-            .is_err()
-        {
+        let spawn = if pending.kind == Activity::Playback {
+            self.restore_runtime_evidence
+                .spawn_recorded_playback_worker(work)
+        } else {
+            self.restore_runtime_evidence.spawn_host_worker(work)
+        };
+        if spawn.is_err() {
             // A reservation has already been persisted. Do not retry it on every tick.
             self.set_batch_running(false);
             self.set_fetch_then_generate(false);
@@ -1734,7 +1739,21 @@ impl WordApp {
         self.message = "AIに送信中…（待ち時間は学習タイマーに含めない）".into();
     }
     fn launch_recorded_playback(&mut self) {
+        self.launch_recorded_playback_with(media::playback);
+    }
+
+    fn launch_recorded_playback_with(
+        &mut self,
+        play: impl FnOnce(Vec<u8>, PathBuf) -> Result<(), String> + Send + 'static,
+    ) {
         if self.pending.is_some() {
+            return;
+        }
+        if let Err(error) = self
+            .restore_runtime_evidence
+            .check_history_output_available()
+        {
+            self.notify_error(error);
             return;
         }
         if let (Some(wav), Some(storage)) = (self.wav.clone(), self.storage.as_ref()) {
@@ -1749,7 +1768,7 @@ impl WordApp {
                     cancel: None,
                 },
                 move || {
-                    let _ = tx.send(media::playback(wav, dir).map(|_| AiResult::Played));
+                    let _ = tx.send(play(wav, dir).map(|_| AiResult::Played));
                 },
             ) {
                 return;

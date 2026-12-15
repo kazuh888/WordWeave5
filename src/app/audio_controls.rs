@@ -393,7 +393,16 @@ mod tests {
 
 impl WordApp {
     pub(super) fn check_speech_start(&self) -> Result<(), String> {
-        check_speech_start(self.recorder.is_some())
+        check_speech_start(self.recorder.is_some())?;
+        if !self
+            .speaker
+            .history_output_matches(self.restore_runtime_evidence.history_output())
+        {
+            self.restore_runtime_evidence.mark_lost();
+            return Err("音声出力の管理状態を確認できません。".into());
+        }
+        self.restore_runtime_evidence
+            .check_history_output_available()
     }
     pub(super) fn speech_rate(&self) -> f64 {
         self.progress
@@ -544,7 +553,8 @@ impl WordApp {
                 if snapshot.playing {
                     self.speaker.pause()
                 } else {
-                    self.speaker.resume()
+                    self.check_speech_start()
+                        .and_then(|()| self.speaker.resume())
                 },
                 if snapshot.playing {
                     DiagnosticEvent::Paused

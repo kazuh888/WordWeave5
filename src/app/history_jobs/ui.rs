@@ -217,6 +217,12 @@ pub(super) struct LocalView {
 }
 
 impl LocalView {
+    pub(super) fn clear_advice_playback(&mut self, prepared: PreparedId) {
+        if self.advice_playback == Some(prepared) {
+            self.advice_playback = None;
+        }
+    }
+
     pub(super) fn show_storage(&self, ui: &mut egui::Ui) {
         if let Some(reason) = self.issue {
             ui.strong(explain(reason));
@@ -1033,7 +1039,6 @@ impl WordApp {
             Action::AdvicePlay(id) => self.play_advice_preview(id),
             Action::AdviceStop => self.stop_advice_preview(),
             Action::AdviceSend(id) => {
-                self.stop_advice_preview()?;
                 let saved = self.history_jobs.saved.clone().ok_or(STALE)?;
                 self.send_saved_advice(id, &saved)
             }

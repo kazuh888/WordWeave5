@@ -415,6 +415,9 @@ pub(super) struct RestoreRuntimeEvidence {
     #[cfg(not(feature = "early-trial"))]
     pub(super) advice_owner: RefCell<std::rc::Weak<history_jobs::AdviceConsent>>,
     scope: Rc<()>,
+    history_output: Rc<Cell<Option<u64>>>,
+    #[cfg(not(feature = "early-trial"))]
+    last_history_playback: Cell<u64>,
     state: RefCell<RuntimeEvidenceState>,
     coverage_lost: Cell<bool>,
     last_epoch: Cell<u64>,
@@ -474,6 +477,8 @@ pub(super) enum RetirementRecordOutcome {
 struct HostWorker {
     handle: Option<std::thread::JoinHandle<()>>,
     codex: wordweave5::codex::CodexWorkerWitness,
+    #[cfg(not(feature = "early-trial"))]
+    recorded_playback: bool,
 }
 impl HostWorker {
     // Checked only by the ordinary UI collector. Reading a snapshot never joins.
@@ -491,6 +496,115 @@ impl HostWorker {
 }
 
 impl RestoreRuntimeEvidence {
+    pub(super) fn history_output(&self) -> &Rc<Cell<Option<u64>>> {
+        &self.history_output
+    }
+
+    pub(super) fn history_playback_generation(&self) -> Option<u64> {
+        self.history_output.get()
+    }
+
+    pub(super) fn check_history_output_available(&self) -> Result<(), String> {
+        if self.history_playback_generation().is_some() {
+            return Err("履歴の原音再生が終了してから操作してください。".into());
+        }
+        Ok(())
+    }
+
+    // The playback owner acquires this before stopping any prior output.
+    #[cfg(not(feature = "early-trial"))]
+    pub(super) fn reserve_history_playback(&self, generation: u64) -> Result<(), String> {
+        self.check_history_output_available()?;
+        if generation <= self.last_history_playback.get() || generation == u64::MAX {
+            return Err("履歴の再生番号を確定できません。".into());
+        }
+        if self.coverage_lost.get() || !self.history_transition() {
+            return Err("再生の管理状態を確認できません。".into());
+        }
+        self.last_history_playback.set(generation);
+        self.history_output.set(Some(generation));
+        Ok(())
+    }
+
+    // The playback owner calls this only after collecting this generation.
+    #[cfg(not(feature = "early-trial"))]
+    pub(super) fn release_history_playback(&self, generation: u64) -> bool {
+        if self.history_playback_generation() != Some(generation)
+            || self.coverage_lost.get()
+            || !self.history_transition()
+        {
+            return false;
+        }
+        self.history_output.set(None);
+        true
+    }
+
+    #[cfg(not(feature = "early-trial"))]
+    pub(super) fn history_recorded_output_pending(&self) -> Result<bool, &'static str> {
+        let state = self
+            .state
+            .try_borrow()
+            .map_err(|_| "Playback evidence unavailable")?;
+        if self.coverage_lost.get() || state.epoch == u64::MAX {
+            return Err("Playback evidence unavailable");
+        }
+        Ok(state
+            .host_workers
+            .values()
+            .any(|worker| worker.recorded_playback))
+    }
+
+    #[cfg(not(feature = "early-trial"))]
+    pub(super) fn history_prior_output_pending(&self) -> Result<bool, &'static str> {
+        let state = self
+            .state
+            .try_borrow()
+            .map_err(|_| "Playback evidence unavailable")?;
+        if self.coverage_lost.get() || state.epoch == u64::MAX {
+            return Err("Playback evidence unavailable");
+        }
+        let mut pending = state
+            .host_workers
+            .values()
+            .any(|worker| worker.recorded_playback);
+        for (id, record) in &state.speakers {
+            let observed = record.observe(id, state.speaker_witnesses.get(id));
+            if observed.failed() {
+                return Err("Qwen playback evidence unavailable");
+            }
+            pending |= !(observed.collected && observed.quiesced);
+        }
+        Ok(pending)
+    }
+
+    pub(super) fn check_qwen_playback_start(
+        &self,
+        owner: u64,
+        generation: u64,
+    ) -> Result<(), String> {
+        self.check_history_output_available()?;
+        let state = self
+            .state
+            .try_borrow()
+            .map_err(|_| "音声出力を確認できません。")?;
+        let registered = !self.coverage_lost.get()
+            && state.epoch < u64::MAX
+            && state.owners.get(&owner).is_some_and(|r| {
+                r.observation.retirement.is_none() && r.observation.generation == generation
+            })
+            && state.witnesses.get(&owner).is_some_and(|w| {
+                let current = w.snapshot();
+                current.owner() == owner
+                    && current.generation() == generation
+                    && current.state() == ReadingRetirementState::OwnerAlive
+            });
+        if !registered {
+            self.mark_lost();
+            return Err("音声出力の登録を確認できません。".into());
+        }
+        Ok(())
+    }
+
     #[cfg(not(feature = "early-trial"))]
     pub(super) fn history_transition(&self) -> bool {
         let before = self.last_epoch.get();
@@ -510,6 +624,23 @@ impl RestoreRuntimeEvidence {
 
     pub(super) fn spawn_host_worker(
         &self,
+        work: impl FnOnce() + Send + 'static,
+    ) -> std::io::Result<()> {
+        self.spawn_host_worker_kind(false, work)
+    }
+
+    pub(super) fn spawn_recorded_playback_worker(
+        &self,
+        work: impl FnOnce() + Send + 'static,
+    ) -> std::io::Result<()> {
+        self.check_history_output_available()
+            .map_err(std::io::Error::other)?;
+        self.spawn_host_worker_kind(true, work)
+    }
+
+    fn spawn_host_worker_kind(
+        &self,
+        #[cfg_attr(feature = "early-trial", allow(unused_variables))] recorded_playback: bool,
         work: impl FnOnce() + Send + 'static,
     ) -> std::io::Result<()> {
         let mut state = self.state.try_borrow_mut().map_err(|_| {
@@ -554,6 +685,8 @@ impl RestoreRuntimeEvidence {
                     HostWorker {
                         handle: Some(handle),
                         codex,
+                        #[cfg(not(feature = "early-trial"))]
+                        recorded_playback,
                     },
                 );
                 Ok(())
@@ -596,6 +729,9 @@ impl RestoreRuntimeEvidence {
             #[cfg(not(feature = "early-trial"))]
             advice_owner: RefCell::default(),
             scope: Rc::new(()),
+            history_output: Rc::default(),
+            #[cfg(not(feature = "early-trial"))]
+            last_history_playback: Cell::new(0),
             state: RefCell::new(RuntimeEvidenceState {
                 epoch: 0,
                 host_workers: BTreeMap::new(),
@@ -629,10 +765,20 @@ impl RestoreRuntimeEvidence {
             r.quiesced = false;
         }
     }
+    #[cfg(test)]
     pub(super) fn register_speaker(&self, owner: u64, generation: u64, witness: SpeakerWitness) {
+        self.try_register_speaker(owner, generation, witness);
+    }
+
+    pub(super) fn try_register_speaker(
+        &self,
+        owner: u64,
+        generation: u64,
+        witness: SpeakerWitness,
+    ) -> bool {
         let Ok(mut state) = self.state.try_borrow_mut() else {
             self.mark_lost();
-            return;
+            return false;
         };
         let id = witness.identity();
         let observation = witness.observation();
@@ -657,10 +803,11 @@ impl RestoreRuntimeEvidence {
                 .any(|r| r.owner == owner && r.disposition != SpeakerDisposition::Retired);
         if !valid {
             self.lose_speaker(&mut state, &id);
-            return;
+            return false;
         }
-        if !self.advance(&mut state) {
-            return;
+        if !self.advance(&mut state) || state.epoch == u64::MAX {
+            self.mark_lost();
+            return false;
         }
         state.speakers.insert(
             id.clone(),
@@ -675,6 +822,7 @@ impl RestoreRuntimeEvidence {
             },
         );
         state.speaker_witnesses.insert(id, witness);
+        true
     }
     fn activate_speaker(&self, state: &mut RuntimeEvidenceState, owner: u64, id: &SpeakerIdentity) {
         let Some(record) = state.speakers.get(id) else {
@@ -1674,6 +1822,12 @@ impl WordApp {
             unknown.push("Untracked Qwen settings editor");
         }
         for (present, reason) in [
+            (
+                self.restore_runtime_evidence
+                    .history_playback_generation()
+                    .is_some(),
+                "History playback reserved",
+            ),
             (
                 evidence.host_workers_pending,
                 "Host worker awaiting collection",

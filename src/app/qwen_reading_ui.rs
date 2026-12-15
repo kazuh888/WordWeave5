@@ -385,6 +385,9 @@ pub(super) struct QwenDialog {
     runtime_evidence: Option<std::rc::Rc<super::backup_ui::RestoreRuntimeEvidence>>,
     runtime_retirement_recorded: bool,
     runtime_unbound_activity: bool,
+    host_playback_scope_mismatch: bool,
+    #[cfg(test)]
+    synthetic_speaker_only: bool,
     runtime_retirement_observation: Option<QwenRetirementObservation>,
     pub(super) controller: ReadingController,
     pub(super) raw_audio: Option<Vec<u8>>,
@@ -484,6 +487,9 @@ impl QwenDialog {
             runtime_evidence: None,
             runtime_retirement_recorded: false,
             runtime_unbound_activity: false,
+            host_playback_scope_mismatch: false,
+            #[cfg(test)]
+            synthetic_speaker_only: false,
             runtime_retirement_observation: None,
             controller,
             raw_audio: None,
@@ -718,7 +724,7 @@ impl QwenDialog {
             evidence.retire_speaker(self.controller.runtime_snapshot().owner(), id);
         }
     }
-    fn stop_playback(&mut self) -> bool {
+    pub(super) fn stop_playback(&mut self) -> bool {
         if let Some(speaker) = self.speaker.take() {
             let id = speaker.tracked_identity();
             let stopped = speaker.stop_and_release();
@@ -1050,21 +1056,44 @@ impl QwenDialog {
                     if self.local_busy || self.audio_loading() {
                         continue;
                     }
+                    let c = self.controller.runtime_snapshot();
+                    let permitted = self
+                        .runtime_evidence
+                        .as_ref()
+                        .filter(|_| !self.host_playback_scope_mismatch)
+                        .ok_or_else(|| "音声出力の管理状態を確認できません。".to_owned())
+                        .and_then(|e| e.check_qwen_playback_start(c.owner(), c.generation()));
+                    if let Err(error) = permitted {
+                        self.notice = Some(error);
+                        continue;
+                    }
                     if self.playback().is_some() && self.stop_playback() {
                         let attempt = SpeakerAttempt::new();
                         let id = attempt.identity();
                         self.runtime_unbound_activity = true;
-                        if let Some(evidence) = &self.runtime_evidence {
-                            let c = self.controller.runtime_snapshot();
-                            evidence.register_speaker(c.owner(), c.generation(), attempt.witness());
+                        if !self.runtime_evidence.as_ref().is_some_and(|e| {
+                            e.try_register_speaker(c.owner(), c.generation(), attempt.witness())
+                        }) {
+                            self.notice = Some("音声出力の登録を確認できません。".into());
+                            continue;
                         }
                         #[cfg(test)]
                         let factory = self.speaker_factory.take();
+                        #[cfg(test)]
+                        {
+                            self.synthetic_speaker_only |= factory.is_some();
+                        }
                         let raw = self.playback().expect("audio checked above");
                         #[cfg(test)]
                         let result = match factory {
                             Some(factory) => factory(attempt, raw, 1.0),
-                            None => attempt.play_wav(raw, 1.0),
+                            None => {
+                                assert!(
+                                    !self.synthetic_speaker_only,
+                                    "unexpected Qwen WAV backend creation without a fixture"
+                                );
+                                attempt.play_wav(raw, 1.0)
+                            }
                         };
                         #[cfg(not(test))]
                         let result = attempt.play_wav(raw, 1.0);
@@ -1898,6 +1927,8 @@ impl WordApp {
         #[cfg(not(feature = "early-trial"))]
         let permitted = self.local_input_permission();
         if let Some(dialog) = self.qwen_dialog.as_mut() {
+            dialog.host_playback_scope_mismatch =
+                !dialog.runtime_evidence_matches(&self.restore_runtime_evidence);
             let entry = self.deck.iter().find(|e| e.id == dialog.target_id);
             dialog.check_target(entry);
             #[cfg(not(feature = "early-trial"))]
@@ -3078,6 +3109,91 @@ pub(super) mod c0_speaker_owner_tests {
         d.close();
         drop(d);
         assert_eq!(p.calls(), calls, "release must not repeat on close or Drop");
+    }
+
+    #[cfg(not(feature = "early-trial"))]
+    #[test]
+    fn hpq01_registered_qwen_play_is_blocked_by_history_reservation_then_explicitly_starts() {
+        let e = Rc::new(RestoreRuntimeEvidence::new_qwen_scope());
+        let mut d = c0_qwen_owner_tests::bound(e.clone());
+        audio(&mut d);
+        let raw = d.raw_audio.clone();
+        let reference = d.reference.clone();
+        let p = install(&mut d, Case::default());
+        e.reserve_history_playback(8).unwrap();
+        d.dispatch_frame(&[QwenAction::Play], &egui::Context::default());
+        assert_eq!(p.creates.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert!(d.speaker.is_none());
+        assert_eq!(d.raw_audio, raw);
+        assert_eq!(d.reference, reference);
+        assert!(e.release_history_playback(8));
+        d.dispatch_frame(&[QwenAction::Play], &egui::Context::default());
+        assert_eq!(p.creates.load(std::sync::atomic::Ordering::SeqCst), 1);
+        d.dispatch_frame(&[QwenAction::StopPlayback], &egui::Context::default());
+        e.collect_finished();
+    }
+
+    #[test]
+    fn hpq02_foreign_owner_generation_is_not_authorized_by_another_scope() {
+        let e = Rc::new(RestoreRuntimeEvidence::new_qwen_scope());
+        let foreign = Rc::new(RestoreRuntimeEvidence::new_qwen_scope());
+        let mut d = c0_qwen_owner_tests::bound(e.clone());
+        audio(&mut d);
+        let p = install(&mut d, Case::default());
+        let current = d.controller.runtime_snapshot();
+        assert!(e
+            .check_qwen_playback_start(current.owner(), current.generation())
+            .is_ok());
+        assert!(foreign
+            .check_qwen_playback_start(current.owner(), current.generation())
+            .is_err());
+        // Fault injection changes only the binding. Exercise the real dispatch gate.
+        for binding in [None, Some(foreign.clone())] {
+            d.runtime_evidence = binding;
+            d.dispatch_frame(&[QwenAction::Play], &egui::Context::default());
+            assert_eq!(p.creates.load(std::sync::atomic::Ordering::SeqCst), 0);
+            assert!(d.speaker.is_none());
+        }
+        d.runtime_evidence = Some(e.clone());
+        assert!(e
+            .check_qwen_playback_start(
+                current.owner(),
+                current.generation().checked_add(1).unwrap()
+            )
+            .is_err());
+    }
+
+    #[test]
+    fn hpq03_retired_qwen_handler_is_not_released_by_stop_request_or_dialog_hide() {
+        struct Held(Arc<Probe>);
+        impl Drop for Held {
+            fn drop(&mut self) {
+                self.0.release();
+            }
+        }
+        let e = Rc::new(RestoreRuntimeEvidence::new_qwen_scope());
+        let mut d = c0_qwen_owner_tests::bound(e.clone());
+        audio(&mut d);
+        let p = install(
+            &mut d,
+            Case {
+                retain: true,
+                ..Default::default()
+            },
+        );
+        let _release_on_unwind = Held(p.clone());
+        d.dispatch_frame(&[QwenAction::Play], &egui::Context::default());
+        let id = d.speaker.as_ref().unwrap().tracked_identity().unwrap();
+        d.dispatch_frame(&[QwenAction::StopPlayback], &egui::Context::default());
+        e.collect_finished();
+        assert!(p.calls().contains(&"close"));
+        assert!(!evidence::record(&e, &id).quiesced);
+        drop(d);
+        e.collect_finished();
+        assert!(!evidence::record(&e, &id).quiesced);
+        p.release();
+        e.collect_finished();
+        assert!(evidence::record(&e, &id).quiesced);
     }
 }
 

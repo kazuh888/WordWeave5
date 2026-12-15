@@ -2190,4 +2190,539 @@ mod saved_advice_ui {
         }
         assert_eq!(f.wire.count(), 1);
     }
+    // Local external-boundary wrapper inside saved_advice_ui; shared Wire unchanged.
+    struct PreviewPostObserver {
+        wire: std::sync::Arc<Wire>,
+        observer: std::sync::Mutex<Option<std::sync::Arc<dyn Fn() + Send + Sync>>>,
+    }
+    impl PreviewPostObserver {
+        fn observe_send(&self, observer: impl Fn() + Send + Sync + 'static) {
+            assert!(self
+                .observer
+                .lock()
+                .unwrap()
+                .replace(std::sync::Arc::new(observer))
+                .is_none());
+        }
+    }
+    impl qwen_audio::Transport for PreviewPostObserver {
+        fn send<'a>(
+            &'a self,
+            request: qwen_audio::ProviderRequest,
+        ) -> qwen_audio::TransportFuture<'a> {
+            let observer = self.observer.lock().unwrap().clone();
+            if let Some(observer) = observer {
+                observer();
+            }
+            qwen_audio::Transport::send(self.wire.as_ref(), request)
+        }
+    }
+    fn bup_ordered_fixture() -> (Fixture, std::sync::Arc<PreviewPostObserver>) {
+        let mut f = fixture(Reply::Feedback(wire_fixture::ASSESSED), None);
+        let observed = std::sync::Arc::new(PreviewPostObserver {
+            wire: f.wire.clone(),
+            observer: std::sync::Mutex::new(None),
+        });
+        // Registration precedes save/prepare; active consent is never replaced.
+        h::install_advice(&mut f.app, f.store.clone(), observed.clone());
+        (f, observed)
+    }
+
+    use crate::media::c0_speaker_tests::{
+        self as shared_fixture, Case as SpeakerCase, Fault as SpeakerFault, Probe as SpeakerProbe,
+    };
+    use std::sync::atomic::Ordering as PlaybackOrdering;
+
+    // Ensure a failed RED assertion does not strand a deliberately held handler.
+    struct BupHeld(std::sync::Arc<SpeakerProbe>);
+    impl Drop for BupHeld {
+        fn drop(&mut self) {
+            self.0.release();
+        }
+    }
+
+    fn bup_play(f: &mut Fixture, retain: bool) -> std::sync::Arc<SpeakerProbe> {
+        let case = SpeakerCase {
+            retain,
+            ..Default::default()
+        };
+        let probe = case.probe.clone();
+        let inspected = std::rc::Rc::new(std::cell::Cell::new(0));
+        let count = inspected.clone();
+        let expected = wav();
+        shared_fixture::observe_next_shared_wav(&mut f.app.speaker, case, move |actual, rate| {
+            assert_eq!(
+                actual,
+                expected.as_slice(),
+                "fixed WAV at real backend boundary"
+            );
+            assert_eq!(rate, 1.0);
+            count.set(count.get() + 1);
+        });
+        click(f, PLAY);
+        assert_eq!(
+            inspected.get(),
+            1,
+            "actual UI Play did not reach synthetic backend"
+        );
+        assert_eq!(probe.creates.load(PlaybackOrdering::SeqCst), 1);
+        assert_eq!(probe.calls().iter().filter(|&&c| c == "play").count(), 1);
+        posts(f, 0);
+        probe
+    }
+
+    #[test]
+    fn bup01_actual_play_then_send_releases_same_player_before_transport_entry() {
+        let (mut f, observer) = bup_ordered_fixture();
+        let target = save_local(&mut f, false);
+        let before = local_records(&f);
+        prepare(&mut f);
+        let probe = bup_play(&mut f, false);
+        let checked = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = checked.clone();
+        let source = probe.clone();
+        observer.observe_send(move || {
+            for required in ["play", "pause", "rewind", "close", "drop"] {
+                assert!(
+                    source.calls().contains(&required),
+                    "transport entry preceded same player's {required}"
+                );
+            }
+            assert!(
+                !source.failed_handler_retained(),
+                "transport entry preceded handler release"
+            );
+            count.fetch_add(1, PlaybackOrdering::SeqCst);
+        });
+        click(&mut f, SEND);
+        f.settle();
+        posts(&f, 1);
+        assert_eq!(checked.load(PlaybackOrdering::SeqCst), 1);
+        f.wire.assert_request(0, wire_fixture::HOST, &wav());
+        assert_eq!(advice(&f, &target).len(), 1);
+        assert_eq!(local_records(&f), before);
+        assert_eq!(probe.creates.load(PlaybackOrdering::SeqCst), 1);
+    }
+
+    #[test]
+    fn bup02_retained_handler_blocks_send_until_release_and_new_explicit_action() {
+        let (mut f, observer) = bup_ordered_fixture();
+        let target = save_local(&mut f, false);
+        let id = prepare(&mut f);
+        let probe = bup_play(&mut f, true);
+        let _release_on_unwind = BupHeld(probe.clone());
+        let checked = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = checked.clone();
+        let source = probe.clone();
+        observer.observe_send(move || {
+            assert!(
+                !source.failed_handler_retained(),
+                "retained confirmation handler reached Transport"
+            );
+            assert!(source.calls().contains(&"close"));
+            assert!(source.calls().contains(&"drop"));
+            count.fetch_add(1, PlaybackOrdering::SeqCst);
+        });
+        click(&mut f, SEND);
+        assert!(probe.calls().contains(&"close"));
+        assert!(probe.calls().contains(&"drop"));
+        posts(&f, 0);
+        assert_eq!(checked.load(PlaybackOrdering::SeqCst), 0);
+        assert!(
+            advice(&f, &target).is_empty(),
+            "Sending must not be saved while handler lives"
+        );
+        assert_eq!(
+            h::preview(&f.app).unwrap().id,
+            id,
+            "blocked send consumed consent"
+        );
+        for _ in 0..3 {
+            f.frame(vec![]);
+            posts(&f, 0);
+        }
+        probe.release();
+        for _ in 0..3 {
+            f.frame(vec![]);
+            posts(&f, 0);
+        }
+        assert!(advice(&f, &target).is_empty());
+        click(&mut f, SEND);
+        f.settle();
+        posts(&f, 1);
+        assert_eq!(checked.load(PlaybackOrdering::SeqCst), 1);
+        assert_eq!(advice(&f, &target).len(), 1);
+    }
+
+    fn bup_assert_local_loss_and_retire_unrelated_qwen(f: &mut Fixture) {
+        use super::super::backup_ui::{c0_evidence_tests as evidence, RestoreRuntimeDecision};
+        assert!(matches!(
+            f.app.observe_restore_runtime().decision(),
+            RestoreRuntimeDecision::Unknown
+        ));
+        assert!(
+            h::probe(&f.app).first_loss.is_some(),
+            "failed playback must retain history loss"
+        );
+        posts(f, 0);
+        let scope = f.app.restore_runtime_evidence.clone();
+        assert!(
+            !evidence::probe(&scope).lost,
+            "local playback failure poisoned unrelated Qwen scope"
+        );
+        let owner = f
+            .app
+            .qwen_dialog
+            .as_ref()
+            .unwrap()
+            .controller
+            .runtime_snapshot()
+            .owner();
+        u::close_reading(&mut f.app).unwrap();
+        f.wait(|_| {
+            evidence::probe(&scope)
+                .owners
+                .iter()
+                .any(|p| p.owner == owner && p.lifecycle == "Quiesced")
+        });
+        let observed = evidence::probe(&scope);
+        assert!(!observed.lost);
+        let retired = observed.owners.iter().find(|p| p.owner == owner).unwrap();
+        assert!(retired.adoption_revoked && retired.retirement.is_some());
+        assert!(!retired.runtime_unknown);
+        assert_eq!(retired.media_lost, [false; 3]);
+        assert!(matches!(
+            f.app.observe_restore_runtime().decision(),
+            RestoreRuntimeDecision::Unknown
+        ));
+        assert!(h::probe(&f.app).first_loss.is_some());
+        posts(f, 0);
+    }
+
+    #[test]
+    fn bup03_stop_or_close_failure_prevents_sending_and_post() {
+        for (fault, call) in [
+            (SpeakerFault::Pause, "pause"),
+            (SpeakerFault::Rewind, "rewind"),
+            (SpeakerFault::Close, "close"),
+        ] {
+            let mut f = fixture(Reply::Feedback(wire_fixture::ASSESSED), None);
+            let target = save_local(&mut f, false);
+            let before = local_records(&f);
+            prepare(&mut f);
+            let probe = bup_play(&mut f, true);
+            let _release_on_unwind = BupHeld(probe.clone());
+            *probe.fault.lock().unwrap() = fault;
+            click(&mut f, SEND);
+            assert!(
+                probe.calls().contains(&call),
+                "requested fault must be reached"
+            );
+            posts(&f, 0);
+            assert!(advice(&f, &target).is_empty());
+            // Later local success cannot silently consume a previously blocked send.
+            *probe.fault.lock().unwrap() = SpeakerFault::None;
+            probe.release();
+            for _ in 0..3 {
+                f.frame(vec![]);
+                posts(&f, 0);
+            }
+            assert!(advice(&f, &target).is_empty());
+            assert_eq!(local_records(&f), before);
+            assert!(
+                f.app.speaker.restore_observation().lost,
+                "stop/close failure must remain Unknown"
+            );
+            bup_assert_local_loss_and_retire_unrelated_qwen(&mut f);
+        }
+    }
+
+    #[test]
+    fn bup04_cancel_invalidates_consent_even_when_stop_fails() {
+        for fault in [SpeakerFault::None, SpeakerFault::Pause, SpeakerFault::Close] {
+            let mut f = fixture(Reply::Feedback(wire_fixture::ASSESSED), None);
+            let target = save_local(&mut f, false);
+            let before = local_records(&f);
+            let id = prepare(&mut f);
+            let probe = bup_play(&mut f, true);
+            let _release_on_unwind = BupHeld(probe.clone());
+            *probe.fault.lock().unwrap() = fault;
+            click(&mut f, CANCEL);
+            posts(&f, 0);
+            assert!(h::preview(&f.app).is_none());
+            assert!(
+                f.app.send_saved_advice(id, &target).is_err(),
+                "negative stale permission seam"
+            );
+            for _ in 0..3 {
+                f.frame(vec![]);
+                posts(&f, 0);
+                assert!(h::preview(&f.app).is_none());
+            }
+            assert!(advice(&f, &target).is_empty());
+            assert_eq!(local_records(&f), before);
+            if fault != SpeakerFault::None {
+                assert!(f.app.speaker.restore_observation().lost);
+            }
+            *probe.fault.lock().unwrap() = SpeakerFault::None;
+            probe.release();
+            if fault != SpeakerFault::None {
+                bup_assert_local_loss_and_retire_unrelated_qwen(&mut f);
+            }
+        }
+    }
+
+    #[test]
+    fn bup06_play_and_explicit_stop_alone_never_send() {
+        let mut f = fixture(Reply::Feedback(wire_fixture::ASSESSED), None);
+        let target = save_local(&mut f, false);
+        let id = prepare(&mut f);
+        let probe = bup_play(&mut f, false);
+        click(&mut f, "history-advice-stop");
+        assert!(probe.calls().contains(&"close"));
+        for _ in 0..3 {
+            f.frame(vec![]);
+            posts(&f, 0);
+        }
+        assert_eq!(h::preview(&f.app).unwrap().id, id);
+        assert!(advice(&f, &target).is_empty());
+    }
+
+    fn bup_order_at_post(
+        observer: &PreviewPostObserver,
+        probe: std::sync::Arc<SpeakerProbe>,
+    ) -> std::sync::Arc<std::sync::atomic::AtomicUsize> {
+        let count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let seen = count.clone();
+        observer.observe_send(move || {
+            let calls = probe.calls();
+            for required in ["play", "pause", "rewind", "close", "drop"] {
+                assert!(
+                    calls.contains(&required),
+                    "POST preceded same player's {required}"
+                );
+            }
+            assert!(
+                !probe.failed_handler_retained(),
+                "POST preceded final retained handler release"
+            );
+            seen.fetch_add(1, PlaybackOrdering::SeqCst);
+        });
+        count
+    }
+
+    #[test]
+    fn bup07_claim_entry_and_post_are_after_same_player_release() {
+        let (mut f, observer) = bup_ordered_fixture();
+        let target = save_local(&mut f, false);
+        prepare(&mut f);
+        let probe = bup_play(&mut f, false);
+        let order = bup_order_at_post(&observer, probe.clone());
+        let (entered, arrived) = std::sync::mpsc::channel();
+        let (release, held) = std::sync::mpsc::channel();
+        h::install(
+            &mut f.app,
+            Some(Gate {
+                phase: Phase::AdviceBegin,
+                entered,
+                release: held,
+            }),
+            Fault::None,
+        );
+        click(&mut f, SEND);
+        f.wait(|_| arrived.try_recv().is_ok());
+        for required in ["pause", "rewind", "close", "drop"] {
+            assert!(probe.calls().contains(&required));
+        }
+        assert!(!probe.failed_handler_retained());
+        posts(&f, 0);
+        release.send(()).unwrap();
+        f.settle();
+        posts(&f, 1);
+        assert_eq!(order.load(PlaybackOrdering::SeqCst), 1);
+        assert_eq!(advice(&f, &target).len(), 1);
+    }
+
+    #[test]
+    fn bup08_retained_or_failed_stop_never_reaches_claim_worker_or_sending() {
+        for fault in [
+            SpeakerFault::None,
+            SpeakerFault::Pause,
+            SpeakerFault::Rewind,
+            SpeakerFault::Close,
+        ] {
+            let (mut f, observer) = bup_ordered_fixture();
+            let target = save_local(&mut f, false);
+            let id = prepare(&mut f);
+            let probe = bup_play(&mut f, true);
+            let _release_on_unwind = BupHeld(probe.clone());
+            *probe.fault.lock().unwrap() = fault;
+            observer.observe_send(|| panic!("unreleased preview reached POST"));
+            let (entered, arrived) = std::sync::mpsc::channel();
+            let (_release, held) = std::sync::mpsc::channel();
+            h::install(
+                &mut f.app,
+                Some(Gate {
+                    phase: Phase::AdviceBegin,
+                    entered,
+                    release: held,
+                }),
+                Fault::None,
+            );
+            click(&mut f, SEND);
+            for _ in 0..3 {
+                f.frame(vec![]);
+                posts(&f, 0);
+            }
+            assert!(
+                arrived.try_recv().is_err(),
+                "claim worker began while preview stop incomplete"
+            );
+            assert!(!h::probe(&f.app).worker);
+            assert!(advice(&f, &target).is_empty());
+            assert_eq!(
+                h::preview(&f.app).unwrap().id,
+                id,
+                "blocked send must not consume consent"
+            );
+            click(&mut f, CANCEL);
+            assert!(h::preview(&f.app).is_none());
+            *probe.fault.lock().unwrap() = SpeakerFault::None;
+            probe.release();
+        }
+    }
+
+    #[test]
+    fn bup09_escape_or_hide_retires_preview_without_recreating_consent_or_sending() {
+        for exit in ["cancel", "escape", "hide"] {
+            let mut f = fixture(Reply::Feedback(wire_fixture::ASSESSED), None);
+            let target = save_local(&mut f, false);
+            let id = prepare(&mut f);
+            let probe = bup_play(&mut f, true);
+            let _release_on_unwind = BupHeld(probe.clone());
+            if exit == "hide" {
+                u::close_reading(&mut f.app).unwrap();
+            } else if exit == "cancel" {
+                click(&mut f, CANCEL);
+            } else {
+                f.frame(vec![key_event(egui::Key::Escape, true, false)]);
+                f.frame(vec![key_event(egui::Key::Escape, false, false)]);
+            }
+            assert!(h::preview(&f.app).is_none());
+            posts(&f, 0);
+            assert!(probe.calls().contains(&"close"));
+            if exit == "hide" {
+                assert!(
+                    !f.app.notification_error.contains("原音を解放しています。"),
+                    "ordinary handler retirement must not persist an error on hide"
+                );
+            }
+            assert!(f.app.send_saved_advice(id, &target).is_err());
+            for _ in 0..3 {
+                f.frame(vec![]);
+                posts(&f, 0);
+                assert!(h::preview(&f.app).is_none());
+            }
+            assert!(advice(&f, &target).is_empty());
+            probe.release();
+            for _ in 0..3 {
+                f.frame(vec![]);
+                posts(&f, 0);
+                assert!(h::preview(&f.app).is_none());
+                assert!(
+                    !matches!(
+                        f.app.observe_restore_runtime().decision(),
+                        super::super::backup_ui::RestoreRuntimeDecision::Unknown
+                    ),
+                    "normal handler retirement became Unknown after {exit}"
+                );
+                if exit == "hide" {
+                    assert!(!f.app.notification_error.contains("原音を解放しています。"));
+                }
+            }
+            assert!(!probe.failed_handler_retained());
+            assert!(advice(&f, &target).is_empty());
+            // A new explicit operation must work after the old handler retires.
+            // history-show is a toggle: only hide needs to reopen the detail.
+            if exit == "hide" {
+                click(&mut f, "history-show");
+            }
+            click(&mut f, PREPARE);
+            f.wait(|f| h::preview(&f.app).is_some() && !h::probe(&f.app).worker);
+            let next_id = h::preview(&f.app).unwrap().id;
+            assert_ne!(next_id, id);
+            let next = bup_play(&mut f, false);
+            assert_eq!(next.creates.load(PlaybackOrdering::SeqCst), 1);
+            click(&mut f, CANCEL);
+            posts(&f, 0);
+            assert!(advice(&f, &target).is_empty());
+        }
+    }
+
+    #[test]
+    fn bup10_history_reservation_blocks_real_preview_button_before_backend_and_post() {
+        let mut f = fixture(Reply::Feedback(wire_fixture::ASSESSED), None);
+        let target = save_local(&mut f, false);
+        prepare(&mut f);
+        let case = SpeakerCase::default();
+        let probe = case.probe.clone();
+        shared_fixture::observe_next_shared_wav(&mut f.app.speaker, case, |_, _| {
+            panic!("reserved preview reached backend")
+        });
+        f.app
+            .restore_runtime_evidence
+            .reserve_history_playback(72)
+            .unwrap();
+        // This existing action is expected to remain an explicit rejected request;
+        // if U disables the button, assert disabled via actual Control instead.
+        let c = visible(&mut f, PLAY);
+        if c.enabled {
+            click(&mut f, PLAY);
+        } else {
+            assert!(!c.enabled);
+        }
+        assert_eq!(probe.creates.load(PlaybackOrdering::SeqCst), 0);
+        posts(&f, 0);
+        assert!(advice(&f, &target).is_empty());
+        assert!(f.app.restore_runtime_evidence.release_history_playback(72));
+        click(&mut f, CANCEL);
+    }
+
+    #[test]
+    fn bup11_compressed_original_and_playback_wav_stay_distinct_through_real_send() {
+        let (mut f, observer) = bup_ordered_fixture();
+        let original = include_bytes!("../../tools/qwen-audio/tests/fixtures/formats/tone.mp3");
+        let path = f.root.join("synthetic-preview.mp3");
+        fs::write(&path, original).unwrap();
+        u::selected(&mut f.app, path.clone()).unwrap();
+        f.wait(|f| !u::preview(&f.app).loading && u::quota(&f.app).is_some());
+        let expected = u::preview(&f.app).playback;
+        assert!(expected.starts_with(b"RIFF"));
+        assert_ne!(expected.as_slice(), original);
+        fs::write(path, b"changed source path").unwrap();
+        click(&mut f, "history-save");
+        f.settle();
+        let target = saved(&f, 0);
+        prepare(&mut f);
+        let case = SpeakerCase::default();
+        let probe = case.probe.clone();
+        let inspected = std::rc::Rc::new(std::cell::Cell::new(false));
+        let seen = inspected.clone();
+        shared_fixture::observe_next_shared_wav(&mut f.app.speaker, case, move |wav, rate| {
+            assert_eq!(wav, expected.as_slice());
+            assert_eq!(rate, 1.0);
+            seen.set(true);
+        });
+        click(&mut f, PLAY);
+        assert!(inspected.get());
+        posts(&f, 0);
+        let order = bup_order_at_post(&observer, probe);
+        click(&mut f, SEND);
+        f.settle();
+        posts(&f, 1);
+        assert_eq!(order.load(PlaybackOrdering::SeqCst), 1);
+        f.wire.assert_request(0, wire_fixture::HOST, original);
+        assert_eq!(f.trials()[0].original, original);
+        assert_eq!(advice(&f, &target).len(), 1);
+    }
 }

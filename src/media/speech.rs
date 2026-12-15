@@ -1,6 +1,10 @@
 //! Local Windows speech synthesis and independently controllable playback.
 //! Synthesis is polled, not blocked on the UI thread. No audio is sent to a server.
-use std::sync::{Arc, Mutex};
+use std::{
+    cell::Cell,
+    rc::Rc,
+    sync::{Arc, Mutex},
+};
 use windows::{
     core::{Interface, HSTRING},
     Foundation::{AsyncStatus, IAsyncOperation, TimeSpan, TypedEventHandler},
@@ -592,10 +596,21 @@ pub(crate) struct SharedSpeakerObservation {
 struct SharedSpeech {
     epoch: u64,
     lost: bool,
+    history_output: Option<Rc<Cell<Option<u64>>>>,
+    #[cfg(not(feature = "early-trial"))]
+    last_attempt: Option<SpeakerWitness>,
     // A started player stays here from before configuration until Close,
     // release of all backend references and release of its own handler.
     players: Vec<SpeakerWitness>,
     retired: Vec<Box<dyn SynthesisOperation>>,
+    #[cfg(test)]
+    next_wav: Option<c0_speaker_tests::SharedWav>,
+    #[cfg(test)]
+    synthetic_wav_only: bool,
+    #[cfg(test)]
+    next_tts: Option<Arc<c0_speaker_tests::TtsProbe>>,
+    #[cfg(test)]
+    synthetic_tts_only: bool,
 }
 impl SharedSpeech {
     fn advance(&mut self) {
@@ -620,10 +635,10 @@ fn synthesis_finished(operation: &dyn SynthesisOperation) -> Result<bool, String
 }
 
 impl SpeakerObservation {
-    fn failed(self) -> bool {
+    pub(crate) fn failed(self) -> bool {
         self.lost || self.stop == SpeakerStop::Failed || self.player == SpeakerPlayer::CloseFailed
     }
-    fn released(self) -> bool {
+    pub(crate) fn released(self) -> bool {
         self.refs_released
             && self.handler != SpeakerHandler::Held
             && match self.start {
@@ -651,6 +666,41 @@ pub struct Speaker {
     pub voices: Vec<(String, String)>,
 }
 impl Speaker {
+    pub(crate) fn bind_history_output(&mut self, scope: Rc<Cell<Option<u64>>>) {
+        let shared = self.shared.as_mut().expect("shared app speaker");
+        if shared.history_output.is_some() || shared.epoch != 0 {
+            shared.lost = true;
+            return;
+        }
+        shared.history_output = Some(scope);
+    }
+
+    pub(crate) fn history_output_matches(&self, expected: &Rc<Cell<Option<u64>>>) -> bool {
+        self.shared
+            .as_ref()
+            .and_then(|shared| shared.history_output.as_ref())
+            .is_some_and(|scope| Rc::ptr_eq(scope, expected))
+    }
+
+    fn history_output_reserved(&self) -> bool {
+        self.shared
+            .as_ref()
+            .and_then(|shared| shared.history_output.as_ref())
+            .is_some_and(|scope| scope.get().is_some())
+    }
+
+    fn check_output_start(&self) -> Result<(), String> {
+        if self.history_output_reserved() {
+            return Err("履歴の原音再生が終了してから操作してください。".into());
+        }
+        Ok(())
+    }
+
+    #[cfg(not(feature = "early-trial"))]
+    pub(crate) fn shared_latest_witness(&self) -> Option<SpeakerWitness> {
+        self.shared.as_ref()?.last_attempt.clone()
+    }
+
     pub(crate) fn restore_observation(&self) -> SharedSpeakerObservation {
         let active = self.engine.is_some() || self.pending.is_some();
         let Some(shared) = self.shared.as_ref() else {
@@ -767,10 +817,22 @@ impl Speaker {
     }
 
     pub fn say_at_rate(&mut self, text: &str, voice_id: &str, rate: f64) -> Result<(), String> {
+        self.check_output_start()?;
         self.ensure_reusable()?;
         let rate = validate_playback_rate(rate)?;
         if text.trim().is_empty() {
             return Err("読み上げる文章がありません。".into());
+        }
+        #[cfg(test)]
+        if let Some(shared) = self.shared.as_mut() {
+            if let Some(next) = shared.next_tts.take() {
+                return self
+                    .begin_synthesis(Box::new(c0_speaker_tests::SyntheticSynthesis(next)), rate);
+            }
+            assert!(
+                !shared.synthetic_tts_only,
+                "unexpected TTS synthesis without a fixture"
+            );
         }
         let voices = SpeechSynthesizer::AllVoices().map_err(native_error)?;
         let voice = voices
@@ -860,6 +922,32 @@ impl Speaker {
     }
     /// Play a saved WAV through the same controllable player used for speech synthesis.
     pub fn play_wav(&mut self, wav: &[u8], rate: f64) -> Result<(), String> {
+        #[cfg(test)]
+        {
+            let synthetic_only = self
+                .shared
+                .as_ref()
+                .is_some_and(|shared| shared.synthetic_wav_only);
+            let mut fixture = self
+                .shared
+                .as_mut()
+                .and_then(|shared| shared.next_wav.take());
+            let played = self.play_wav_with(wav, rate, || match fixture.take() {
+                Some(fixture) => fixture.make(wav, rate),
+                None => {
+                    assert!(
+                        !synthetic_only,
+                        "unexpected WAV backend creation without a fixture"
+                    );
+                    PlayerBackend::wav(wav)
+                }
+            });
+            if let Some(shared) = &mut self.shared {
+                shared.next_wav = fixture;
+            }
+            played
+        }
+        #[cfg(not(test))]
         self.play_wav_with(wav, rate, || PlayerBackend::wav(wav))
     }
     fn play_wav_with(
@@ -877,6 +965,7 @@ impl Speaker {
         create: impl FnOnce() -> Result<PlayerBackend, String>,
         witness: Option<SpeakerWitness>,
     ) -> Result<(), String> {
+        self.check_output_start()?;
         self.ensure_reusable()?;
         let rate = validate_playback_rate(rate)?;
         validate_wav(wav)?;
@@ -890,10 +979,16 @@ impl Speaker {
         create: impl FnOnce() -> Result<PlayerBackend, String>,
         witness: Option<SpeakerWitness>,
     ) -> Result<(), String> {
+        self.check_output_start()?;
         let attempt = self.shared.as_mut().map(|shared| {
             let attempt = SpeakerAttempt::new();
             shared.advance();
-            shared.players.push(attempt.witness());
+            let witness = attempt.witness();
+            #[cfg(not(feature = "early-trial"))]
+            {
+                shared.last_attempt = Some(witness.clone());
+            }
+            shared.players.push(witness);
             attempt
         });
         let witness = attempt.as_ref().map(SpeakerAttempt::witness).or(witness);
@@ -920,6 +1015,15 @@ impl Speaker {
     }
 
     fn poll(&mut self) -> Result<(), String> {
+        if self.history_output_reserved() {
+            if let Some(pending) = self.pending.take() {
+                self.shared
+                    .as_mut()
+                    .expect("shared pending synthesis")
+                    .retire(pending.operation)?;
+            }
+            return Ok(());
+        }
         let Some(pending) = self.pending.as_ref() else {
             return Ok(());
         };
@@ -976,6 +1080,7 @@ impl Speaker {
         engine.player().pause()
     }
     pub fn resume(&mut self) -> Result<(), String> {
+        self.check_output_start()?;
         if let Some(pending) = &mut self.pending {
             pending.play_when_ready = true;
             return Ok(());
@@ -1189,6 +1294,9 @@ pub(crate) mod c0_speaker_tests {
         }
     }
     impl Probe {
+        pub(crate) fn failed_handler_retained(&self) -> bool {
+            self.retained.lock().unwrap().is_some()
+        }
         pub(crate) fn calls(&self) -> Vec<&'static str> {
             self.calls.lock().unwrap().clone()
         }
@@ -1293,6 +1401,32 @@ pub(crate) mod c0_speaker_tests {
             }
         }
     }
+    pub(super) struct SharedWav {
+        case: Case,
+        inspect: Box<dyn FnOnce(&[u8], f64)>,
+    }
+
+    impl SharedWav {
+        pub(super) fn make(self, wav: &[u8], rate: f64) -> Result<PlayerBackend, String> {
+            (self.inspect)(wav, rate);
+            backend(self.case)
+        }
+    }
+
+    pub(crate) fn observe_next_shared_wav(
+        speaker: &mut Speaker,
+        case: Case,
+        inspect: impl FnOnce(&[u8], f64) + 'static,
+    ) {
+        let shared = speaker.shared.as_mut().expect("shared app speaker");
+        assert!(shared.next_wav.is_none());
+        shared.synthetic_wav_only = true;
+        shared.next_wav = Some(SharedWav {
+            case,
+            inspect: Box::new(inspect),
+        });
+    }
+
     fn backend(case: Case) -> Result<PlayerBackend, String> {
         case.probe.creates.fetch_add(1, Ordering::SeqCst);
         case.probe.call("create", Fault::Create)?;
@@ -1588,6 +1722,9 @@ pub(crate) mod c0_speaker_tests {
         pub(crate) fn terminal(&self) {
             *self.status.lock().unwrap() = Ok(AsyncStatus::Canceled);
         }
+        pub(crate) fn complete(&self) {
+            *self.status.lock().unwrap() = Ok(AsyncStatus::Completed);
+        }
         pub(crate) fn calls(&self) -> [usize; 4] {
             [
                 &self.status_calls,
@@ -1598,7 +1735,7 @@ pub(crate) mod c0_speaker_tests {
             .map(|v| v.load(Ordering::SeqCst))
         }
     }
-    struct SyntheticSynthesis(Arc<TtsProbe>);
+    pub(super) struct SyntheticSynthesis(pub(super) Arc<TtsProbe>);
     impl SynthesisOperation for SyntheticSynthesis {
         fn status(&self) -> Result<AsyncStatus, String> {
             self.0.status_calls.fetch_add(1, Ordering::SeqCst);
@@ -1628,6 +1765,15 @@ pub(crate) mod c0_speaker_tests {
             .begin_synthesis(Box::new(SyntheticSynthesis(p.clone())), 1.)
             .unwrap();
         p
+    }
+
+    pub(crate) fn observe_next_shared_tts(speaker: &mut Speaker) -> Arc<TtsProbe> {
+        let shared = speaker.shared.as_mut().expect("shared app speaker");
+        assert!(shared.next_tts.is_none());
+        let probe = TtsProbe::new();
+        shared.synthetic_tts_only = true;
+        shared.next_tts = Some(probe.clone());
+        probe
     }
 
     #[test]

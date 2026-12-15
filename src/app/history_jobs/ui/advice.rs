@@ -205,7 +205,9 @@ impl WordApp {
     }
 
     pub(in crate::app) fn hide_unclaimed_advice(&mut self) {
-        let _ = self.stop_advice_preview();
+        if let Err(error) = self.retire_advice_preview() {
+            self.notify_error(error);
+        }
         if self.history_jobs.confirming_advice()
             || self
                 .history_jobs
@@ -222,14 +224,109 @@ impl WordApp {
         self.history_jobs.local.detail = false;
     }
 
-    pub(super) fn stop_advice_preview(&mut self) -> Result<(), String> {
-        if self.history_jobs.local.advice_playback.is_some() {
-            if !self.stop_speech() {
-                return Err("原音の再生を停止できませんでした。".into());
+    pub(in crate::app) fn stop_advice_before_claim(
+        &mut self,
+        id: PreparedId,
+    ) -> Result<(), String> {
+        if let Some(owner) = self.history_jobs.advice_playback.as_ref() {
+            if owner.prepared != id || !self.advice_playback_is_latest(owner) {
+                return Err(
+                    "送信確認の原音を照合できません。確認画面で再生し直してください。".into(),
+                );
             }
-            self.history_jobs.local.advice_playback = None;
+            if owner.witness.observation().start == media::SpeakerStart::Failed {
+                return Err("確認画面の原音を再生できませんでした。再生し直してください。".into());
+            }
+        }
+        self.stop_advice_preview()
+    }
+
+    fn advice_playback_is_latest(&self, owner: &AdvicePlayback) -> bool {
+        self.speaker
+            .shared_latest_witness()
+            .is_some_and(|latest| latest.identity() == owner.witness.identity())
+    }
+
+    fn lose_advice_playback(&mut self, reason: &'static str) {
+        self.history_jobs.advice_playback_loss.get_or_insert(reason);
+        self.restore_runtime_evidence.mark_lost();
+    }
+
+    fn record_advice_playback_failure(
+        &mut self,
+        evidence: media::SpeakerObservation,
+        reason: &'static str,
+    ) {
+        if !evidence.lost
+            && evidence.start != media::SpeakerStart::Pending
+            && (evidence.stop == media::SpeakerStop::Failed
+                || evidence.player == media::SpeakerPlayer::CloseFailed)
+        {
+            self.history_jobs.advice_playback_loss.get_or_insert(reason);
+        } else {
+            self.lose_advice_playback(reason);
+        }
+    }
+
+    pub(super) fn stop_advice_preview(&mut self) -> Result<(), String> {
+        if !self.retire_advice_preview()? {
+            return Err("原音を解放しています。停止を確認後、再度操作してください。".into());
         }
         Ok(())
+    }
+
+    // False means only the tracked handler still holds a reference after Close.
+    fn retire_advice_preview(&mut self) -> Result<bool, String> {
+        let Some(owner) = self.history_jobs.advice_playback.as_ref() else {
+            if self.history_jobs.local.advice_playback.is_some() {
+                self.lose_advice_playback("Untracked advice preview");
+                return Err("原音の停止を確認できません。".into());
+            }
+            return Ok(true);
+        };
+        let witness = owner.witness.clone();
+        let before = witness.observation();
+        if before.failed() {
+            self.record_advice_playback_failure(before, "Advice preview release unknown");
+            return Err("原音の停止を確認できません。".into());
+        }
+        if !owner.stop_requested && before.player == media::SpeakerPlayer::Held {
+            if !self.advice_playback_is_latest(owner) {
+                self.lose_advice_playback("Advice preview identity mismatch");
+                return Err("停止する原音を照合できません。".into());
+            }
+            self.history_jobs
+                .advice_playback
+                .as_mut()
+                .unwrap()
+                .stop_requested = true;
+            if !self.stop_speech() {
+                self.record_advice_playback_failure(
+                    witness.observation(),
+                    "Advice preview stop failed",
+                );
+                return Err("原音の再生を停止できませんでした。".into());
+            }
+        }
+        let after = witness.observation();
+        if after.failed() || after.start == media::SpeakerStart::Pending {
+            self.record_advice_playback_failure(after, "Advice preview release unknown");
+            return Err("原音の停止を確認できません。".into());
+        }
+        if !after.released() {
+            if after.player == media::SpeakerPlayer::Closed
+                && after.refs_released
+                && after.handler == media::SpeakerHandler::Held
+                && (after.start == media::SpeakerStart::Failed
+                    || after.stop == media::SpeakerStop::Succeeded)
+            {
+                return Ok(false);
+            }
+            self.lose_advice_playback("Advice preview release evidence inconsistent");
+            return Err("原音の解放を確認できません。".into());
+        }
+        self.history_jobs.local.advice_playback = None;
+        Ok(true)
     }
 
     pub(super) fn play_advice_preview(&mut self, id: PreparedId) -> Result<(), String> {
@@ -250,6 +347,7 @@ impl WordApp {
                 .ok_or(STALE)?
         };
         self.check_speech_start()?;
+        self.stop_advice_preview()?;
         if self
             .qwen_dialog
             .as_ref()
@@ -258,9 +356,24 @@ impl WordApp {
         {
             return Err("録音や再生が終了してから、原音を再生してください。".into());
         }
-        self.history_jobs.local.advice_playback = None;
-        self.speaker.play_wav(audio.playback_wav(), 1.0)?;
-        self.history_jobs.local.advice_playback = Some(id);
-        Ok(())
+        let before = self.speaker.shared_latest_witness().map(|w| w.identity());
+        let played = self.speaker.play_wav(audio.playback_wav(), 1.0);
+        if let Some(witness) = self
+            .speaker
+            .shared_latest_witness()
+            .filter(|w| Some(w.identity()) != before)
+        {
+            self.history_jobs.advice_playback = Some(AdvicePlayback {
+                prepared: id,
+                witness,
+                stop_requested: false,
+            });
+            self.history_jobs.local.advice_playback = played.is_ok().then_some(id);
+            self.history_jobs.advance();
+        } else if played.is_ok() {
+            self.lose_advice_playback("Untracked advice preview start");
+            return Err("再生した原音の管理状態を確認できません。".into());
+        }
+        played
     }
 }
