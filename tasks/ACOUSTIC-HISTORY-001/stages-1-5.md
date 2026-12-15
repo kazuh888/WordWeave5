@@ -33,7 +33,7 @@
 | [x] **4A 保存済み試行と解析job** | 新 `src/audio_history/jobs.rs`、`src/audio_history.rs`, `src/audio_history/results.rs`, `src/app/qwen_reading_ui.rs`、専用test1file。C1後。M | 原音・固定参照を保存してからrun intent→解析を開始する。結果保存失敗から同RunIdの保存だけ再試行し解析回数を増やさない。取消し/終了/遅延結果/再起動Interruptedと、I3境界への実owner登録・未接続拒否を独立fault/mock回帰で検証する。 |
 | [x] **4B 同試行のQwen評価** | `src/qwen_reading.rs`, `src/audio_history/jobs.rs`, `src/app/qwen_reading_ui.rs`, `src/app/qwen_reading_tests.rs`、必要補助1file。4A後。M | Saved試行の固定音声/参照・接続generation・PreparedIdで毎送信確認とintentを束縛する。ReceivedUnsavedの保存再試行はPOST0、送信後不明は自動再送せず既保存原音/解析を保つ。同意失効・mock POST数・secret sentinel・閉じる/再表示/終了確認・遅延採用五要素を独立回帰する。 |
 | [x] **5A 履歴詳細と原音再生** | 新 `src/app/audio_history_ui.rs`, `src/app.rs`, `src/app/qwen_reading_ui.rs`、必要表示補助/専用test最大2file。4B＋I7後。M | 保存状態・Run版・欠測/警告・Qwen出所を一覧/詳細へ示す。本人/日時/例文一致の確認を既存比較契約へ接続し、未確認/競合を参考表示に分ける。初回/前回/今回の原音hash・Speaker世代・停止を照合し、1/2件、欠損、失敗後の結果保全を検証する。 |
-| [ ] **5B 比較表とグラフ** | `src/app/audio_history_ui.rs`、新 `src/app/audio_history_compare_ui.rs`、専用test最大2file。5A後。M | I7結果を再計算せず表/単位別グラフへ同じ値として表示し、0/1件・欠測線切断・異条件・再解析回数を正しく扱う。良否色/自動上達評価なし、日時軸と単位・出所を明示する。日本語、狭幅、拡大、keyboard/表導線を合成UIで確認し、実機確認は別記する。 |
+| [x] **5B 比較表とグラフ** | `src/app/audio_history_ui.rs`、新 `src/app/audio_history_compare_ui.rs`、専用test最大2file。5A後。M | I7結果を再計算せず表/単位別グラフへ同じ値として表示し、0/1件・欠測線切断・異条件・再解析回数を正しく扱う。良否色/自動上達評価なし、日時軸と単位・出所を明示する。日本語、狭幅、拡大、keyboard/表導線を合成UIで確認し、実機確認は別記する。 |
 
 全coverageが5fileに収まらない場合、1Hを設計で特定した独立owner群に分ける。decoder Unknownを消すだけの修正、未搭載I6のfake Ready、手動reset、close/Drop呼出しだけによる停止推定は採らない。I5の残gateもoracle・fixtureが異なる場合だけ分割し、未測定を理由なく恒久的な対象外へ移さない。
 

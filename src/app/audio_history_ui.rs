@@ -57,6 +57,7 @@ pub(super) struct Browser {
     reader: Option<Reader>,
     pending: Option<Request>,
     query: HistoryQuery,
+    view_needs_refresh: bool,
     wanted: Option<TrialId>,
     analysis: Option<RunId>,
     advice: Option<RunId>,
@@ -96,7 +97,16 @@ impl Browser {
     }
 
     pub(super) fn cancel_inflight(&mut self) {
-        self.pending = None;
+        // An exit prompt pauses browsing. If the user dismisses it, the
+        // requested view still needs to be read after the cancelled reader joins.
+        self.pending = if self.open && self.view_needs_refresh && self.read_pending() {
+            Some(Request::View(
+                self.query.clone(),
+                self.requested_offset_minutes,
+            ))
+        } else {
+            None
+        };
         self.cancel_reader();
     }
 
@@ -154,6 +164,7 @@ impl Browser {
 
     fn queue_view(&mut self) -> Result<(), &'static str> {
         self.query.display_generation = self.display_generation;
+        self.view_needs_refresh = true;
         self.queue(Request::View(
             self.query.clone(),
             self.requested_offset_minutes,
@@ -176,6 +187,7 @@ impl Browser {
         self.invalidate_display()?;
         self.open = false;
         self.view = None;
+        self.view_needs_refresh = false;
         self.applied_period = None;
         self.pending = None;
         self.wanted = None;
@@ -227,6 +239,9 @@ impl Browser {
     }
 
     fn queue_detail(&mut self) -> Result<(), &'static str> {
+        if self.view_needs_refresh {
+            return self.queue_view();
+        }
         let key = self.wanted.as_ref().and_then(|id| self.key_for(id));
         self.detail_key.clone_from(&key);
         self.query.detail.clone_from(&key);
@@ -277,6 +292,7 @@ impl Browser {
                 }
                 let first_view_for_root = self.view.is_none();
                 self.view = Some(view);
+                self.view_needs_refresh = false;
                 if first_view_for_root {
                     self.show_wanted_in_list();
                 }
@@ -286,8 +302,18 @@ impl Browser {
                 {
                     self.adoptions += 1;
                 }
-                if self.detail.is_none() {
+                let key = self.wanted.as_ref().and_then(|id| self.key_for(id));
+                if self.detail.as_ref().map(|detail| &detail.key) != key.as_ref() {
+                    if self.detail.take().is_some() {
+                        self.focus = None;
+                        if let Some(draft) = &mut self.draft {
+                            draft.invalidate();
+                        }
+                    }
                     self.queue_detail()?;
+                } else {
+                    self.detail_key.clone_from(&key);
+                    self.query.detail = key;
                 }
             }
             Reply::Detail(Ok(detail)) => {
@@ -325,12 +351,21 @@ impl Browser {
     }
 
     pub(super) fn comparison_view(&self) -> Option<(&HistoryViewModel, Option<&HistoryDetail>)> {
+        if self.view_needs_refresh {
+            return None;
+        }
         let view = self.view.as_ref().filter(|view| view.root == self.root)?;
         let detail = self
             .detail
             .as_ref()
             .filter(|detail| self.detail_key.as_ref() == Some(&detail.key));
         Some((view, detail))
+    }
+
+    fn comparison_open(&self, id: &TrialId) -> Option<Action> {
+        self.comparison_view()?;
+        let key = self.key_for(id)?;
+        Some(Action::OpenComparison(self.current_stamp(), key))
     }
 
     pub(super) fn discard_saved_confirmation_draft(&mut self, saved: &ConfirmationDraft) {
@@ -637,7 +672,7 @@ fn show_detail(
         }
         show_exclusions(ui, row);
         let AnalysisAction { analysis, advice } =
-            show_versions(ui, detail, row, &eligibility.stamp);
+            show_versions(ui, detail, row, &eligibility.stamp, focus);
         if let Some(run) = analysis {
             *action = Some(Action::Analysis(id.clone(), run));
         }
@@ -748,6 +783,7 @@ fn show_versions(
     detail: &HistoryDetail,
     row: &HistoryRow,
     stamp: &ViewStamp,
+    focus: &mut Option<FocusTarget>,
 ) -> AnalysisAction {
     let id = &detail.key.target.id;
     let mut action = AnalysisAction {
@@ -820,6 +856,11 @@ fn show_versions(
             ui.label("解析版は選択されていません。");
         }
     };
+    if matches!(focus.as_ref(), Some(FocusTarget::Comparison(expected)) if expected == &detail.key)
+        && reveal_analysis_header(ui, &_analysis_section.header_response)
+    {
+        *focus = None;
+    }
     #[cfg(test)]
     test_support::record(
         ui,
@@ -874,6 +915,34 @@ fn show_versions(
         None,
     );
     action
+}
+
+fn reveal_analysis_header(ui: &egui::Ui, response: &egui::Response) -> bool {
+    if !response.has_focus() {
+        response.request_focus();
+    }
+    let viewport = ui.clip_rect().intersect(ui.ctx().screen_rect());
+    if !viewport.is_positive() {
+        return false;
+    }
+    let rect = response.rect;
+    let fits = rect.height() <= viewport.height();
+    if viewport.min.y <= rect.min.y && rect.max.y <= viewport.max.y
+        || !fits && viewport.intersects(rect)
+    {
+        return true;
+    }
+
+    let align = if fits {
+        egui::Align::Center
+    } else {
+        egui::Align::Min
+    };
+    response.scroll_to_me_animation(Some(align), egui::style::ScrollAnimation::none());
+    // The scroll area stores its new offset after this pass has laid out the header.
+    ui.ctx()
+        .request_discard("reveal selected audio history analysis header");
+    false
 }
 
 fn show_confirmation(
@@ -1131,6 +1200,7 @@ pub(super) mod test_support {
 
     pub(in crate::app) fn clear_frame(ctx: &egui::Context) {
         ctx.data_mut(|d| d.remove::<Vec<Control>>(controls_id()));
+        super::super::audio_history_compare_ui::test_support::clear(ctx);
     }
 
     pub(in crate::app) fn record(
@@ -1351,6 +1421,7 @@ impl WordApp {
             {
                 browser.joins += 1;
             }
+            let had_detail = browser.detail.is_some();
             let result = match (joined, read.result.try_recv()) {
                 (Ok(()), Ok(reply)) => {
                     if browser.open
@@ -1370,6 +1441,9 @@ impl WordApp {
                 }
                 _ => Err("History reader completion could not be collected"),
             };
+            if had_detail && browser.detail.is_none() {
+                self.invalidate_history_playback_display();
+            }
             self.finish_history_browse_transition(result);
         }
 
@@ -1525,6 +1599,7 @@ impl ConfirmationDraft {
 enum FocusTarget {
     PracticeConfirmation,
     ExampleConfirmation,
+    Comparison(DetailKey),
 }
 
 pub(super) enum ConfirmationCommand {
@@ -1570,6 +1645,7 @@ fn history_error(kind: HistoryErrorKind) -> &'static str {
 
 pub(super) enum Action {
     Open(TrialId),
+    OpenComparison(ViewStamp, DetailKey),
     Analysis(TrialId, Option<RunId>),
     Advice(ViewStamp, DetailKey, RunId),
     Reflection(usize),
@@ -1684,6 +1760,21 @@ impl WordApp {
                 )
             }
             Action::Open(trial) => self.open_audio_history_trial(trial),
+            Action::OpenComparison(stamp, key) => {
+                let b = &self.history_jobs.browser;
+                if !b.open
+                    || b.current_stamp() != stamp
+                    || b.comparison_view().is_none()
+                    || b.key_for(&key.target.id).as_ref() != Some(&key)
+                    || self.progress.audio_history.as_ref() != Some(&key.root)
+                {
+                    return Err(history_error(HistoryErrorKind::Conflict).into());
+                }
+                self.open_audio_history_trial(key.target.id)?;
+                let b = &mut self.history_jobs.browser;
+                b.focus = b.detail_key.clone().map(FocusTarget::Comparison);
+                Ok(())
+            }
             Action::Analysis(id, run) => {
                 self.close_unclaimed_history_advice_for_browse();
                 self.invalidate_history_playback_display();
@@ -1827,6 +1918,14 @@ fn draw_browser(
             ui.label("比較条件が変わりました。比較の基準または今回を選び直してください。");
         }
         show_comparison_roles(browser, view, ui, playing, &mut action);
+        let jump_to_comparison = button(
+            ui,
+            "history-compare-jump",
+            "数値の変化へ",
+            !browser.view_needs_refresh,
+            None,
+            None,
+        );
         if ui.available_width() >= 860.0 {
             ui.columns(2, |cols| {
                 show_trial_list(
@@ -1872,6 +1971,23 @@ fn draw_browser(
                 ui,
                 &mut action,
             );
+        }
+        if let Some((view, detail)) = browser.comparison_view() {
+            if jump_to_comparison {
+                let anchor =
+                    egui::Rect::from_min_size(ui.next_widget_position(), egui::Vec2::splat(1.0));
+                ui.scroll_to_rect_animation(
+                    anchor,
+                    Some(egui::Align::Min),
+                    egui::style::ScrollAnimation::none(),
+                );
+            }
+            let offset = browser.applied_period.map_or(0, |(_, offset)| offset);
+            if let Some(Action::Open(trial)) =
+                super::audio_history_compare_ui::draw_comparison(ui, view, detail, offset)
+            {
+                action = browser.comparison_open(&trial);
+            }
         }
     }
     action
@@ -2011,21 +2127,24 @@ fn show_comparison_roles(
         ));
     }
     ui.horizontal_wrapped(|ui| {
-        for (id, role, chosen, outside) in [
+        for (play_id, open_id, role, chosen, outside) in [
             (
                 "history-play-first",
+                "history-open-first",
                 "初回",
                 &view.selection.first,
                 &view.outside_period.first,
             ),
             (
                 "history-play-previous",
+                "history-open-previous",
                 "前回",
                 &view.selection.previous,
                 &view.outside_period.previous,
             ),
             (
                 "history-play-current",
+                "history-open-current",
                 "今回",
                 &view.selection.current,
                 &view.outside_period.current,
@@ -2044,13 +2163,39 @@ fn show_comparison_roles(
             };
             if button(
                 ui,
-                id,
+                play_id,
                 &label,
-                key.is_some() && row.is_some_and(|r| r.original_available),
+                !browser.view_needs_refresh
+                    && key.is_some()
+                    && row.is_some_and(|r| r.original_available),
                 None,
                 None,
             ) {
                 *action = key.map(Action::Play);
+            }
+            if let Some(outside) = outside {
+                let outside_key = browser.key_for(outside);
+                if let Some(at) = view
+                    .rows
+                    .get(outside)
+                    .and_then(|row| row.summary.performed_at)
+                {
+                    let at = RecordedAt {
+                        offset_minutes: browser.applied_period.map_or(0, |(_, offset)| offset),
+                        ..at
+                    };
+                    ui.label(format!("{role}　{}（期間外）", format_at(at)));
+                }
+                if button(
+                    ui,
+                    open_id,
+                    &format!("{role}の試行を開く"),
+                    !browser.view_needs_refresh && outside_key.is_some(),
+                    Some(outside),
+                    outside_key.as_ref().and_then(|key| key.analysis.as_ref()),
+                ) {
+                    *action = browser.comparison_open(outside);
+                }
             }
         }
         if button(ui, "history-play-stop", "再生を停止", playing, None, None) {

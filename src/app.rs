@@ -416,6 +416,8 @@ mod chat_ui;
 use activity::Activity;
 mod audio_controls;
 #[cfg(all(windows, not(feature = "early-trial")))]
+mod audio_history_compare_ui;
+#[cfg(all(windows, not(feature = "early-trial")))]
 mod audio_history_ui;
 mod backup_ui;
 mod chat_media;

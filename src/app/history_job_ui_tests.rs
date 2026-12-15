@@ -1213,6 +1213,8 @@ mod recovery_approval;
 
 #[cfg(debug_assertions)]
 mod saved_advice_ui {
+    mod history_compare_journey;
+
     use super::super::audio_history_ui::test_support as browse;
     use super::*;
     use wordweave5::audio_history::jobs::{HistoryWorker, SavedTrial};
@@ -2783,3 +2785,4 @@ mod saved_advice_ui {
 
 #[path = "audio_history_ui_tests.rs"]
 mod audio_history_ui_tests;
+mod history_compare_ui;

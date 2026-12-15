@@ -196,15 +196,29 @@ fn visible_notice_glyphs_in_layer(
     viewport: egui::Rect,
     layer: Option<egui::LayerId>,
 ) -> Vec<bool> {
+    visible_glyphs_in_layer(ctx, marker, viewport, layer, false)
+}
+
+fn visible_glyphs_in_layer(
+    ctx: &egui::Context,
+    marker: &str,
+    viewport: egui::Rect,
+    layer: Option<egui::LayerId>,
+    exact_ink: bool,
+) -> Vec<bool> {
     fn found(
         shape: &egui::Shape,
         clip: egui::Rect,
         marker: &str,
         seen: &mut [bool],
         pixels_per_point: f32,
+        exact_ink: bool,
     ) {
         match shape {
             egui::Shape::Text(text) => {
+                if exact_ink && text.galley.text() != marker {
+                    return;
+                }
                 let mut content = String::new();
                 let mut visible = Vec::new();
                 for row in &text.galley.rows {
@@ -217,8 +231,17 @@ fn visible_notice_glyphs_in_layer(
                                 (local_left_top.y * pixels_per_point).round() / pixels_per_point,
                             );
                         let glyph_rect = egui::Rect::from_min_size(left_top, glyph.uv_rect.size);
-                        visible.push(!glyph.uv_rect.is_nothing() && clip.contains_rect(glyph_rect));
+                        visible.push(
+                            (exact_ink && glyph.chr.is_whitespace())
+                                || (!glyph.uv_rect.is_nothing() && clip.contains_rect(glyph_rect)),
+                        );
                     }
+                }
+                if exact_ink {
+                    if content == marker && visible.into_iter().all(|glyph| glyph) {
+                        seen.fill(true);
+                    }
+                    return;
                 }
                 for (byte_index, _) in content.match_indices(marker) {
                     let start = content[..byte_index].chars().count();
@@ -231,7 +254,7 @@ fn visible_notice_glyphs_in_layer(
             }
             egui::Shape::Vec(parts) => {
                 for part in parts {
-                    found(part, clip, marker, seen, pixels_per_point);
+                    found(part, clip, marker, seen, pixels_per_point, exact_ink);
                 }
             }
             _ => {}
@@ -254,6 +277,7 @@ fn visible_notice_glyphs_in_layer(
                         marker,
                         &mut seen,
                         pixels_per_point,
+                        exact_ink,
                     );
                 }
             }
@@ -273,15 +297,480 @@ fn capture_error(message: impl Into<String>) -> eframe::Error {
 }
 
 #[cfg(not(feature = "early-trial"))]
+mod comparison_preview {
+    use super::*;
+    use wordweave5::audio_history::{
+        compare::ExclusionReason,
+        hash_capture, hash_reference,
+        jobs::{
+            CalendarDate, DraftMetadata, HistoryPeriod, HistoryWorker, PersistOutcome, SaveDraft,
+            SavedTrial,
+        },
+        AnalysisRun, AnalysisRunState, BlobRef, CaptureProfile, DecoderIdentity,
+        FrozenHistoryRequest, HistoryError, HistoryMutation, HistoryQuota, HistoryWriter,
+        MatchEvidence, OperationId, Origin, PracticeClaim, PrepareOutcome, PublishOutcome,
+        RecordedAt, RootRef, RunId, Sha256, SourceTag, TrialId,
+    };
+    use wordweave5::store::{HistoryCommitOutcome, ProgressHistoryHead};
+
+    const COMPARE_RATE: u32 = 16_000;
+    const COMPARE_FRAMES: usize = 19_200;
+    const COMPARE_FIRST: i64 = 1_797_346_800_000;
+
+    fn fixture_hash(bytes: &[u8]) -> Result<Sha256, String> {
+        Sha256::parse(&wordweave5::assets::sha256(bytes)?).map_err(|error| format!("{error:?}"))
+    }
+
+    fn fixture_at(index: usize) -> RecordedAt {
+        RecordedAt {
+            utc_millis: COMPARE_FIRST + index as i64 * 86_400_000,
+            offset_minutes: 540,
+        }
+    }
+
+    fn history_fixture_error(error: HistoryError) -> String {
+        format!("合成比較履歴を保存できません。{:?}", error.kind)
+    }
+
+    fn comparison_pcm(hz: Option<f64>) -> Vec<i16> {
+        (0..COMPARE_FRAMES)
+            .map(|sample| {
+                if let Some(hz) = hz {
+                    let t = sample as f64 / f64::from(COMPARE_RATE);
+                    let envelope = if (0.20..0.65).contains(&t) {
+                        96.0
+                    } else {
+                        4096.0
+                    };
+                    return ((std::f64::consts::TAU * hz * t).sin() * envelope).round() as i16;
+                }
+                0
+            })
+            .collect()
+    }
+
+    fn comparison_wav(pcm: &[i16]) -> Vec<u8> {
+        let pcm_bytes = (pcm.len() * 2) as u32;
+        let mut wav = Vec::with_capacity(44 + pcm_bytes as usize);
+        wav.extend(b"RIFF");
+        wav.extend((36 + pcm_bytes).to_le_bytes());
+        wav.extend(b"WAVEfmt ");
+        wav.extend(16u32.to_le_bytes());
+        wav.extend(1u16.to_le_bytes());
+        wav.extend(1u16.to_le_bytes());
+        wav.extend(COMPARE_RATE.to_le_bytes());
+        wav.extend((COMPARE_RATE * 2).to_le_bytes());
+        wav.extend(2u16.to_le_bytes());
+        wav.extend(16u16.to_le_bytes());
+        wav.extend(b"data");
+        wav.extend(pcm_bytes.to_le_bytes());
+        for sample in pcm {
+            wav.extend(sample.to_le_bytes());
+        }
+        wav
+    }
+
+    struct ComparisonPitch {
+        hz: Option<f64>,
+        identity: acoustic_analysis::EngineIdentity,
+    }
+
+    impl acoustic_analysis::PitchBackend for ComparisonPitch {
+        fn identity(&self) -> Option<acoustic_analysis::EngineIdentity> {
+            Some(self.identity.clone())
+        }
+
+        fn extract(
+            &self,
+            _pcm: acoustic_analysis::MonoPcm<'_>,
+            _profile: &acoustic_analysis::PitchProfile,
+            _deadline: Instant,
+            _cancel: &tokio_util::sync::CancellationToken,
+        ) -> Result<acoustic_analysis::PitchTrack, acoustic_analysis::AnalysisError> {
+            use acoustic_analysis::{MissingReason, PitchTrack, SampleValue, TimedValue};
+            let value = self.hz.map_or(
+                SampleValue::Missing(MissingReason::Unvoiced),
+                SampleValue::Finite,
+            );
+            Ok(PitchTrack {
+                frames: [0.031, 0.057, 0.094, 0.810, 1.130]
+                    .map(|time_seconds| TimedValue {
+                        time_seconds,
+                        value: value.clone(),
+                    })
+                    .into(),
+            })
+        }
+    }
+
+    struct ComparisonCaptureFixture {
+        root: RootRef,
+        expected: Vec<(TrialId, RunId, Option<f64>)>,
+        excluded: TrialId,
+    }
+
+    fn commit_comparison_fixture(
+        store: &mut Storage,
+        saved: &SavedTrial,
+        mutation: HistoryMutation,
+        payloads: Vec<Arc<[u8]>>,
+        sequence: &mut u32,
+    ) -> Result<SavedTrial, String> {
+        *sequence += 1;
+        let operation = OperationId::parse(&format!("50000000-0000-4000-8000-{:012x}", *sequence))
+            .map_err(|error| format!("{error:?}"))?;
+        let frozen =
+            FrozenHistoryRequest::new(mutation, payloads).map_err(history_fixture_error)?;
+        let published = {
+            let mut writer = HistoryWriter::new(store, &ProgressHistoryHead, HistoryQuota::v1())
+                .map_err(history_fixture_error)?;
+            let PrepareOutcome::Ready(prepared) = writer
+                .prepare(operation, Some(saved.root()), &frozen)
+                .map_err(history_fixture_error)?
+            else {
+                return Err("新規の合成比較操作を準備できません。".into());
+            };
+            let PublishOutcome::Published(published) =
+                writer.publish(&prepared).map_err(history_fixture_error)?
+            else {
+                return Err("合成比較操作を公開できません。".into());
+            };
+            published
+        };
+        let HistoryCommitOutcome::Committed(committed) = store
+            .commit_history(&published, None)
+            .map_err(history_fixture_error)?
+        else {
+            return Err("合成比較操作を保存できません。".into());
+        };
+        HistoryWriter::new(store, &ProgressHistoryHead, HistoryQuota::v1())
+            .and_then(|mut writer| writer.finish(&committed))
+            .map_err(history_fixture_error)?;
+        HistoryWorker::for_store(store)
+            .and_then(|worker| worker.load_saved(saved.trial_id()))
+            .map_err(history_fixture_error)
+    }
+
+    fn seed_comparison_capture(store: &mut Storage) -> Result<ComparisonCaptureFixture, String> {
+        use acoustic_analysis::{
+            AnalysisLimits, AnalysisProfile, AnalysisRequest, AnalysisStatus, EngineIdentity,
+            PcmView,
+        };
+        use std::sync::atomic::AtomicBool;
+        let mut capture = CaptureProfile {
+            device: Some("合成マイク".into()),
+            distance: Some("20 cm".into()),
+            gain: Some("固定".into()),
+            environment: Some("合成室".into()),
+            confirmed_at: Some(fixture_at(0)),
+            version: fixture_hash(b"capture seed")?,
+        };
+        capture.version = hash_capture(&capture).map_err(history_fixture_error)?;
+        let reference = "The weather will be clear again tomorrow.";
+        let profile = AnalysisProfile::v1();
+        let engine = EngineIdentity {
+            name: "synthetic-pitch".into(),
+            version: "1".into(),
+            binary_sha256: Some(fixture_hash(b"pitch fixture backend")?.as_str().into()),
+            script_sha256: Some(fixture_hash(b"pitch fixture data")?.as_str().into()),
+        };
+        let decoder = DecoderIdentity {
+            name: "synthetic-pcm".into(),
+            version: "1".into(),
+            binary_sha256: Some(fixture_hash(b"PCM fixture")?),
+        };
+        let mut sequence = 0;
+        let mut expected = Vec::new();
+        let mut reference_trial = None;
+        for (index, hz) in [Some(176.0), None, Some(193.0), Some(201.0), Some(150.0)]
+            .into_iter()
+            .enumerate()
+        {
+            let is_reference = index == 4;
+            let at = fixture_at(index);
+            let pcm = comparison_pcm(hz);
+            let wav = comparison_wav(&pcm);
+            let pcm_hash = fixture_hash(&wav[44..])?;
+            let audio =
+                qwen_audio::AudioInput::parse(wav).map_err(|error| error.message().to_owned())?;
+            let draft = SaveDraft::new(
+                audio,
+                DraftMetadata {
+                    source: SourceTag {
+                        host: "wordweave5".into(),
+                        id: "native-comparison-fixture".into(),
+                        version: "1".into(),
+                    },
+                    reference: reference.into(),
+                    origin: Origin::CapturedWav,
+                    warnings: Vec::new(),
+                    capture: capture.clone(),
+                    claim: if is_reference {
+                        PracticeClaim::Reference
+                    } else {
+                        PracticeClaim::Practice {
+                            performed_at: at,
+                            self_speaker_confirmed_at: at,
+                            time_confirmed_at: at,
+                            duplicate_confirmed: false,
+                        }
+                    },
+                },
+            )
+            .map_err(history_fixture_error)?;
+            let saved = {
+                let mut worker = HistoryWorker::for_store(store).map_err(history_fixture_error)?;
+                let attempt = worker.freeze(draft).map_err(history_fixture_error)?;
+                match worker.persist(&attempt, &AtomicBool::new(false)).outcome {
+                    PersistOutcome::Committed(saved) => saved,
+                    PersistOutcome::Failed(error) | PersistOutcome::Unconfirmed(error) => {
+                        return Err(history_fixture_error(error))
+                    }
+                    _ => return Err("合成音声の保存を確認できません。".into()),
+                }
+            };
+            if is_reference {
+                reference_trial = Some((saved.root().clone(), saved.trial_id().clone()));
+                continue;
+            }
+            // The fixture records known synthetic evidence. No playback or user record is used.
+            let saved = commit_comparison_fixture(
+                store,
+                &saved,
+                HistoryMutation::AddMatchEvidence {
+                    target: saved.target().clone(),
+                    evidence: MatchEvidence::HumanConfirmed {
+                        at,
+                        audio: saved.audio_hash().clone(),
+                        reference: hash_reference(reference).map_err(history_fixture_error)?,
+                    },
+                },
+                Vec::new(),
+                &mut sequence,
+            )?;
+            let report = acoustic_analysis::analyze(
+                AnalysisRequest {
+                    pcm: PcmView::new(&pcm, COMPARE_RATE, 1)
+                        .map_err(|error| format!("{:?}", error.kind))?,
+                    profile: &profile,
+                    limits: &AnalysisLimits::v1(),
+                },
+                &ComparisonPitch {
+                    hz,
+                    identity: engine.clone(),
+                },
+                &tokio_util::sync::CancellationToken::new(),
+            )
+            .map_err(|error| format!("合成音声の解析に失敗しました。{:?}", error.kind))?;
+            report
+                .validate()
+                .map_err(|error| format!("合成解析版を検証できません。{:?}", error.kind))?;
+            let id = RunId::parse(&format!("60000000-0000-4000-8000-{index:012x}"))
+                .map_err(|error| format!("{error:?}"))?;
+            let mut run = AnalysisRun {
+                schema_version: 1,
+                id: id.clone(),
+                trial: saved.trial_id().clone(),
+                audio: saved.audio_hash().clone(),
+                pcm: pcm_hash,
+                decoder: decoder.clone(),
+                profile: profile.clone(),
+                state: AnalysisRunState::Running,
+                started_at: at,
+                ended_at: None,
+                result: None,
+                failure: None,
+            };
+            let saved = commit_comparison_fixture(
+                store,
+                &saved,
+                HistoryMutation::AddAnalysisRun {
+                    target: saved.target().clone(),
+                    run: run.clone(),
+                },
+                Vec::new(),
+                &mut sequence,
+            )?;
+            run.state = match report.status {
+                AnalysisStatus::Complete => AnalysisRunState::Complete,
+                AnalysisStatus::Partial => AnalysisRunState::Partial,
+            };
+            run.ended_at = Some(RecordedAt {
+                utc_millis: at.utc_millis + 100,
+                ..at
+            });
+            let payload: Arc<[u8]> = serde_json::to_vec(&report)
+                .map_err(|error| error.to_string())?
+                .into();
+            run.result = Some(BlobRef {
+                sha256: fixture_hash(&payload)?,
+                bytes: payload.len() as u64,
+            });
+            let saved = commit_comparison_fixture(
+                store,
+                &saved,
+                HistoryMutation::AddAnalysisRun {
+                    target: saved.target().clone(),
+                    run,
+                },
+                vec![payload],
+                &mut sequence,
+            )?;
+            expected.push((saved.trial_id().clone(), id, hz));
+        }
+        let (root, excluded) = reference_trial.ok_or("参考音声を保存できません。")?;
+        Ok(ComparisonCaptureFixture {
+            root,
+            expected,
+            excluded,
+        })
+    }
+
+    #[derive(Clone, Copy)]
+    enum ComparisonCaptureStep {
+        Baseline,
+        Current,
+        Period,
+        Detail,
+        Paint,
+    }
+
+    pub(super) struct ComparisonCapture {
+        fixture: ComparisonCaptureFixture,
+        step: ComparisonCaptureStep,
+    }
+
+    impl ComparisonCapture {
+        pub(super) fn new(store: &mut Storage) -> Result<Self, String> {
+            Ok(Self {
+                fixture: seed_comparison_capture(store)?,
+                step: ComparisonCaptureStep::Baseline,
+            })
+        }
+
+        pub(super) fn current(&self) -> &TrialId {
+            &self.fixture.expected[3].0
+        }
+
+        // Drive the same dispatcher as the browser buttons. Each step waits for
+        // the adopted root/view/selection from the previous step's real reader.
+        pub(super) fn advance(&mut self, app: &mut WordApp) -> Result<(), String> {
+            use crate::app::audio_history_ui::Action;
+            if !app.history_preview_ready(None) {
+                return Ok(());
+            }
+            let Some((view, _)) = app.history_jobs.browser.comparison_view() else {
+                return Ok(());
+            };
+            if view.root.as_ref() != Some(&self.fixture.root) {
+                return Err("合成履歴の保存版が一致しません。".into());
+            }
+            let (step, action) = match self.step {
+                ComparisonCaptureStep::Baseline => (
+                    ComparisonCaptureStep::Current,
+                    Action::Baseline(self.fixture.expected[0].0.clone()),
+                ),
+                ComparisonCaptureStep::Current => {
+                    let (id, run, _) = &self.fixture.expected[0];
+                    if !view
+                        .baseline
+                        .as_ref()
+                        .is_some_and(|basis| &basis.trial == id && &basis.run == run)
+                    {
+                        return Err("合成比較の基準を採用できません。".into());
+                    }
+                    (
+                        ComparisonCaptureStep::Period,
+                        Action::Current(self.current().clone()),
+                    )
+                }
+                ComparisonCaptureStep::Period => {
+                    let date = |day| CalendarDate {
+                        year: 2026,
+                        month: 12,
+                        day,
+                    };
+                    let period = HistoryPeriod::from_dates(date(16), date(20), 540)
+                        .map_err(|error| format!("{error:?}"))?;
+                    (
+                        ComparisonCaptureStep::Detail,
+                        Action::Period(Some(period), 540),
+                    )
+                }
+                ComparisonCaptureStep::Detail => {
+                    if !self.fixture_matches(view) {
+                        return Err("合成系列の採用値を確認できません。".into());
+                    }
+                    (
+                        ComparisonCaptureStep::Paint,
+                        Action::Open(self.current().clone()),
+                    )
+                }
+                ComparisonCaptureStep::Paint => return Ok(()),
+            };
+            self.step = step;
+            app.apply_audio_history_action(action);
+            Ok(())
+        }
+
+        fn fixture_matches(
+            &self,
+            view: &wordweave5::audio_history::jobs::HistoryViewModel,
+        ) -> bool {
+            use acoustic_analysis::{MissingReason, SampleValue};
+            let expected = &self.fixture.expected;
+            view.root.as_ref() == Some(&self.fixture.root)
+                && view.selection.current.as_ref() == Some(self.current())
+                && view.points.iter().eq(expected.iter().map(|row| &row.0))
+                && view.visible_points == view.points
+                && view.excluded_count == 1
+                && view
+                    .rows
+                    .get(&self.fixture.excluded)
+                    .is_some_and(|row| row.reasons.contains(&ExclusionReason::ReferenceAudio))
+                && expected.iter().all(|(id, run, hz)| {
+                    view.rows.get(id).is_some_and(|row| {
+                        row.summary.selected_run.as_ref() == Some(run)
+                            && row.summary.values.as_ref().is_some_and(|values| {
+                                values.f0_median_hz
+                                    == hz.map_or(
+                                        SampleValue::Missing(MissingReason::Unvoiced),
+                                        SampleValue::Finite,
+                                    )
+                            })
+                    })
+                })
+        }
+
+        pub(super) fn ready(&self, app: &WordApp) -> bool {
+            matches!(self.step, ComparisonCaptureStep::Paint)
+                && app.history_preview_ready(Some(self.current()))
+                && app
+                    .history_jobs
+                    .browser
+                    .comparison_view()
+                    .is_some_and(|(view, detail)| {
+                        self.fixture_matches(view)
+                            && detail.is_some_and(|detail| {
+                                detail.key.analysis.as_ref() == Some(&self.fixture.expected[3].1)
+                            })
+                    })
+        }
+    }
+}
+
+#[cfg(not(feature = "early-trial"))]
 #[derive(Clone, Copy)]
 enum HistoryCaptureMode {
     List,
     Detail,
+    Compare,
 }
 
 #[cfg(not(feature = "early-trial"))]
 fn run_history_capture(args: &[String], output: PathBuf) -> eframe::Result<()> {
-    let usage = || capture_error("--ui-check PNG_PATH --audio-history list|detail [--small]");
+    let usage =
+        || capture_error("--ui-check PNG_PATH --audio-history list|detail|compare [--small]");
     let [_, check, _, option, mode, tail @ ..] = args else {
         return Err(usage());
     };
@@ -292,6 +781,7 @@ fn run_history_capture(args: &[String], output: PathBuf) -> eframe::Result<()> {
     let mode = match mode.as_str() {
         "list" => HistoryCaptureMode::List,
         "detail" => HistoryCaptureMode::Detail,
+        "compare" => HistoryCaptureMode::Compare,
         _ => return Err(usage()),
     };
     let root = std::env::temp_dir().join(format!(
@@ -303,8 +793,20 @@ fn run_history_capture(args: &[String], output: PathBuf) -> eframe::Result<()> {
     ));
     std::fs::create_dir(&root)
         .map_err(|error| capture_error(format!("合成データ用の保存先を作成できません。{error}")))?;
-    let store = Storage::at(root.join("data")).map_err(capture_error)?;
-    let fixture = seed_history_capture(&store).map_err(capture_error)?;
+    let mut store = Storage::at(root.join("data")).map_err(capture_error)?;
+    let (detail, comparison) = match mode {
+        HistoryCaptureMode::Compare => (
+            None,
+            Some(comparison_preview::ComparisonCapture::new(&mut store).map_err(capture_error)?),
+        ),
+        HistoryCaptureMode::List | HistoryCaptureMode::Detail => {
+            let fixture = seed_history_capture(&store).map_err(capture_error)?;
+            (
+                matches!(mode, HistoryCaptureMode::Detail).then_some(fixture.detail),
+                None,
+            )
+        }
+    };
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("WordWeave 5 — UI確認（実データ不使用）")
@@ -331,14 +833,11 @@ fn run_history_capture(args: &[String], output: PathBuf) -> eframe::Result<()> {
             let zoom = if small { 1.6 } else { 0.8 };
             cc.egui_ctx.set_zoom_factor(zoom);
             app.open_audio_history_preview();
-            let detail = match mode {
-                HistoryCaptureMode::List => None,
-                HistoryCaptureMode::Detail => Some(fixture.detail),
-            };
             Ok(Box::new(HistoryCapture {
                 app,
                 output,
                 detail,
+                comparison,
                 outcome: reporting,
                 zoom,
                 frames: 0,
@@ -460,6 +959,7 @@ struct HistoryCapture {
     app: WordApp,
     output: PathBuf,
     detail: Option<wordweave5::audio_history::TrialId>,
+    comparison: Option<comparison_preview::ComparisonCapture>,
     outcome: std::rc::Rc<std::cell::RefCell<Option<Result<(), String>>>>,
     zoom: f32,
     frames: usize,
@@ -480,22 +980,28 @@ impl HistoryCapture {
     }
 
     fn visible(&self, ctx: &egui::Context) -> bool {
-        let marker = if self.detail.is_some() {
-            "保存した英文"
+        let markers: &[&str] = if self.comparison.is_some() {
+            &["数値の変化", "基本周波数の中央値", "201.0 Hz"]
+        } else if self.detail.is_some() {
+            &["保存した英文"]
         } else {
-            "本人・日時確認済み"
+            &["本人・日時確認済み"]
         };
-        visible_notice_glyphs_in_layer(
-            ctx,
-            marker,
-            ctx.screen_rect(),
-            Some(egui::LayerId::new(
-                egui::Order::Foreground,
-                egui::Id::new("audio-history-local"),
-            )),
-        )
-        .into_iter()
-        .all(|visible| visible)
+        let modal = egui::LayerId::new(
+            egui::Order::Foreground,
+            egui::Id::new("audio-history-local"),
+        );
+        markers.iter().all(|marker| {
+            visible_glyphs_in_layer(
+                ctx,
+                marker,
+                ctx.screen_rect(),
+                Some(modal),
+                self.comparison.is_some(),
+            )
+            .into_iter()
+            .all(|visible| visible)
+        })
     }
 }
 
@@ -516,7 +1022,14 @@ impl eframe::App for HistoryCapture {
                         .push(egui::Event::PointerMoved(visible_area.center()));
                     input.events.push(egui::Event::MouseWheel {
                         unit: egui::MouseWheelUnit::Point,
-                        delta: egui::vec2(0.0, -75.0),
+                        delta: egui::vec2(
+                            0.0,
+                            if self.comparison.is_some() {
+                                -45.0
+                            } else {
+                                -75.0
+                            },
+                        ),
                         modifiers: egui::Modifiers::NONE,
                     });
                 }
@@ -534,7 +1047,15 @@ impl eframe::App for HistoryCapture {
         self.app.update_ui(ctx);
         self.frames += 1;
 
-        if self.detail.is_some() && !self.detail_requested && self.app.history_preview_ready(None) {
+        if let Some(comparison) = self.comparison.as_mut() {
+            if let Err(error) = comparison.advance(&mut self.app) {
+                self.complete(ctx, Err(error));
+                return;
+            }
+        } else if self.detail.is_some()
+            && !self.detail_requested
+            && self.app.history_preview_ready(None)
+        {
             let detail = self.detail.clone().expect("detail capture fixture");
             self.detail_requested = true;
             if let Err(error) = self.app.open_audio_history_trial(detail) {
@@ -543,7 +1064,10 @@ impl eframe::App for HistoryCapture {
             }
         }
 
-        let ready = self.app.history_preview_ready(self.detail.as_ref());
+        let ready = match &self.comparison {
+            Some(comparison) => comparison.ready(&self.app),
+            None => self.app.history_preview_ready(self.detail.as_ref()),
+        };
         let visible = ready && self.visible(ctx);
         self.scroll = ready && !visible && !self.requested;
         if visible {
@@ -588,8 +1112,13 @@ impl eframe::App for HistoryCapture {
         }
 
         if Instant::now() >= self.deadline {
-            let message = format!("音読履歴の撮影に必要な表示を確認できません。対象={:?} 読取り完了={ready} 表示確認={visible} {}",
-                self.detail, self.app.history_preview_diagnostic());
+            let target = self.detail.as_ref().or_else(|| {
+                self.comparison
+                    .as_ref()
+                    .map(|comparison| comparison.current())
+            });
+            let message = format!("音読履歴の撮影に必要な表示を確認できません。対象={target:?} 読取り完了={ready} 表示確認={visible} {}",
+                self.app.history_preview_diagnostic());
             self.complete(ctx, Err(message));
             return;
         }
