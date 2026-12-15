@@ -124,7 +124,12 @@ impl HistoryJobs {
             };
             ui.label("保存済みの原音と英文を確認した後、今回の送信を選べます。");
             ui.push_id((saved.trial_id().as_str(), self.epoch), |ui| {
-                if button(ui, "history-advice-prepare", label, ready) {
+                if button(
+                    ui,
+                    "history-advice-prepare",
+                    label,
+                    ready && !self.browser.read_pending(),
+                ) {
                     *action = Some(Action::AdvicePrepare);
                 }
             });
@@ -132,7 +137,11 @@ impl HistoryJobs {
     }
 }
 
-pub(super) fn show_result(ui: &mut egui::Ui, run: &AdviceRun, result: Option<&AdviceResult>) {
+pub(in crate::app) fn show_result(
+    ui: &mut egui::Ui,
+    run: &AdviceRun,
+    result: Option<&AdviceResult>,
+) {
     ui.label(format!("実行　{}", run.id.as_str()));
     if run.state == AdviceRunState::Sending {
         ui.strong("送信・結果不明。自動で再送信しません。");
@@ -220,7 +229,7 @@ impl WordApp {
     }
 
     pub(in crate::app) fn close_history_detail(&mut self) {
-        self.cancel_history_playback();
+        self.close_audio_history_browser();
         self.hide_unclaimed_advice();
         self.history_jobs.local.detail = false;
     }

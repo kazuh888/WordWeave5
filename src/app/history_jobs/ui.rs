@@ -4,7 +4,7 @@ use super::*;
 use crate::app::{controls::UiControls, qwen_reading_ui::QwenDialog};
 use acoustic_analysis::{AnalysisReport, MissingReason, SampleValue};
 use chrono::{DateTime, Local};
-mod advice;
+pub(super) mod advice;
 
 type Key = (u64, u64);
 const STALE: &str = "音声または教材が変わりました。もう一度選んでください。";
@@ -75,7 +75,7 @@ fn field(text: &str) -> Option<String> {
     (!text.trim().is_empty()).then(|| text.trim().to_owned())
 }
 
-fn now() -> RecordedAt {
+pub(super) fn now() -> RecordedAt {
     let t = Local::now();
     RecordedAt {
         utc_millis: t.timestamp_millis(),
@@ -113,9 +113,17 @@ impl Fields {
     }
 
     fn edit(&mut self, ui: &mut egui::Ui) -> bool {
-        fn check(ui: &mut egui::Ui, value: &mut Option<RecordedAt>, label: &str) -> bool {
+        fn check(
+            ui: &mut egui::Ui,
+            value: &mut Option<RecordedAt>,
+            key: &'static str,
+            label: &str,
+        ) -> bool {
             let mut checked = value.is_some();
-            if ui.checkbox(&mut checked, label).changed() {
+            let response = ui.push_id(key, |ui| ui.checkbox(&mut checked, label)).inner;
+            #[cfg(test)]
+            ui_test_support::record(ui, key, &response);
+            if response.changed() {
                 *value = checked.then(now);
                 true
             } else {
@@ -123,21 +131,47 @@ impl Fields {
             }
         }
         ui.label("本人と練習日時の両方を確認するまで、参考音声として保存します。");
-        let mut changed = check(ui, &mut self.speaker, "自分の音読であることを確認");
+        let mut changed = check(
+            ui,
+            &mut self.speaker,
+            "history-input-speaker",
+            "自分の音読であることを確認",
+        );
         ui.label("練習日時（例 2026-12-16T10:30:00+09:00）");
-        if ui.text_edit_singleline(&mut self.performed).changed() {
+        let response = ui.add(
+            egui::TextEdit::singleline(&mut self.performed).id_salt("history-input-performed"),
+        );
+        #[cfg(test)]
+        ui_test_support::record(ui, "history-input-performed", &response);
+        if response.changed() {
             self.time = None;
             changed = true;
         }
-        changed |= check(ui, &mut self.time, "時差を含む練習日時を確認");
-        for (label, value) in [
-            ("機器", &mut self.device),
-            ("マイクとの距離", &mut self.distance),
-            ("入力ゲイン", &mut self.gain),
-            ("収録環境", &mut self.environment),
+        changed |= check(
+            ui,
+            &mut self.time,
+            "history-input-time",
+            "時差を含む練習日時を確認",
+        );
+        for (key, label, value) in [
+            ("history-capture-device", "機器", &mut self.device),
+            (
+                "history-capture-distance",
+                "マイクとの距離",
+                &mut self.distance,
+            ),
+            ("history-capture-gain", "入力ゲイン", &mut self.gain),
+            (
+                "history-capture-environment",
+                "収録環境",
+                &mut self.environment,
+            ),
         ] {
             ui.label(label);
-            if ui.text_edit_singleline(value).changed() {
+            let response = ui.add(egui::TextEdit::singleline(value).id_salt(key));
+            #[cfg(test)]
+            ui_test_support::record(ui, key, &response);
+            if response.changed() {
                 self.confirmed = None;
                 changed = true;
             }
@@ -146,6 +180,7 @@ impl Fields {
             | check(
                 ui,
                 &mut self.confirmed,
+                "history-capture-confirm",
                 "記入した収録条件を確認（空欄は不明）",
             )
     }
@@ -210,10 +245,12 @@ pub(super) struct LocalView {
     invalidated: bool,
     destination: PathBuf,
     detail: bool,
+    restore_history_entry_focus: bool,
     notice: Option<String>,
     summary: Option<(RunId, String)>,
     submitted: Option<(Key, String, String)>,
     saved_input: Option<(Key, TrialId)>,
+    pub(super) reveal_confirmation_duplicate: Cell<bool>,
 }
 
 impl LocalView {
@@ -284,7 +321,7 @@ impl LocalView {
     }
 }
 
-fn explain(kind: HistoryErrorKind) -> &'static str {
+pub(super) fn explain(kind: HistoryErrorKind) -> &'static str {
     match kind {
         HistoryErrorKind::QuotaExceeded => {
             "容量上限を超えます。既存履歴は保持します。ごみ箱への移動では容量を解放できません。"
@@ -321,7 +358,7 @@ fn sample(value: &SampleValue, unit: &str) -> String {
     }
 }
 
-fn summary(report: &AnalysisReport) -> String {
+pub(super) fn summary(report: &AnalysisReport) -> String {
     let m = &report.measures;
     let pitch = match &m.pitch.median_hz {
         SampleValue::Missing(reason) => format!(
@@ -372,6 +409,7 @@ pub(in crate::app) enum Action {
     Decline,
     Page(Option<OperationId>),
     Recover(RecoveryApproval),
+    OpenExpiredConfirmation(OperationId),
     Interrupted(Option<InterruptedCursor>),
     Inspect(TrialId, RunId),
     KeepPending,
@@ -382,6 +420,20 @@ fn button(ui: &mut egui::Ui, id: &'static str, label: &str, enabled: bool) -> bo
     button_for(ui, id, label, enabled, None)
 }
 
+pub(super) fn browser_exit_button(
+    ui: &mut egui::Ui,
+    key: &'static str,
+    label: &str,
+    enabled: bool,
+) -> bool {
+    let response = ui
+        .push_id(key, |ui| ui.add_enabled(enabled, Button::new(label).wrap()))
+        .inner;
+    #[cfg(test)]
+    audio_history_ui::test_support::record(ui, key, &response, None, None, None);
+    response.clicked()
+}
+
 fn button_for(
     ui: &mut egui::Ui,
     id: &'static str,
@@ -389,6 +441,17 @@ fn button_for(
     enabled: bool,
     _run: Option<&OpenRun>,
 ) -> bool {
+    let response = history_button_response(ui, id, label, enabled, _run);
+    history_button_activated(ui, &response)
+}
+
+fn history_button_response(
+    ui: &mut egui::Ui,
+    id: &'static str,
+    label: &str,
+    enabled: bool,
+    _run: Option<&OpenRun>,
+) -> egui::Response {
     let mut control = if id == "history-save-analyze" {
         Button::new(egui::RichText::new(label).strong())
     } else {
@@ -412,7 +475,11 @@ fn button_for(
     if let Some(run) = _run {
         ui_test_support::record_run(ui, &r, run);
     }
-    r.clicked()
+    r
+}
+
+fn history_button_activated(ui: &egui::Ui, response: &egui::Response) -> bool {
+    response.clicked()
         && !ui.input(|i| {
             i.events.iter().any(|e| {
                 matches!(
@@ -675,24 +742,53 @@ impl HistoryJobs {
         let Some(prompt) = &self.duplicate else {
             return;
         };
+        let confirmation = matches!(self.pending.as_deref(), Some(Write::Confirmation(..)));
         ui.push_id(self.epoch, |ui| {
-            ui.strong(format!(
-                "同じ音声の試行が{}件あります。追加しますか？",
+            let heading = ui.strong(format!(
+                "同じ音声の試行が{}件あります。",
                 prompt.matches().len()
             ));
+            if confirmation && self.local.reveal_confirmation_duplicate.replace(false) {
+                heading.scroll_to_me_animation(
+                    Some(egui::Align::Min),
+                    egui::style::ScrollAnimation::none(),
+                );
+            }
+            if let Some(draft) = self.pending.as_deref().and_then(Write::practice_draft) {
+                ui.label(format!("確認対象の試行　{}", draft.trial_id().as_str()));
+                if let Some(at) = draft.performed_at() {
+                    ui.label(format!(
+                        "保存する練習日時　{}",
+                        audio_history_ui::format_at(at)
+                    ));
+                }
+            }
             for id in prompt.matches() {
                 ui.label(id.as_str());
             }
             if self.continue_analysis {
                 ui.label("追加後に解析を開始します。");
             }
-            if button(ui, "history-duplicate-cancel", "追加を取り消す", true) {
+            if button(
+                ui,
+                "history-duplicate-cancel",
+                if confirmation {
+                    "確認を取り消す"
+                } else {
+                    "追加を取り消す"
+                },
+                true,
+            ) {
                 *action = Some(Action::Decline);
             }
             if button(
                 ui,
                 "history-duplicate-confirm",
-                "別の試行として追加する",
+                if confirmation {
+                    "この試行を練習として登録"
+                } else {
+                    "別の試行として追加する"
+                },
                 true,
             ) {
                 *action = Some(Action::Confirm);
@@ -766,7 +862,11 @@ impl HistoryJobs {
                 *action = Some(Action::Retry);
             }
         }
-        if let Some(saved) = &self.saved {
+        if let Some(saved) = self
+            .saved
+            .as_ref()
+            .filter(|_| input || !self.browser.has_selection())
+        {
             ui.label(format!(
                 "保存済みの原音と英文　試行 {}",
                 saved.trial_id().as_str()
@@ -896,6 +996,38 @@ impl HistoryJobs {
                         c.request.as_str(),
                         c.missing.len()
                     ));
+                    if let Some(expired) = overview.expired_confirmation(&c.operation) {
+                        let kind = match expired.kind {
+                            ConfirmationKind::Practice => "本人と練習日時の確認",
+                            ConfirmationKind::Match => "例文一致の確認",
+                        };
+                        ui.label(format!(
+                            "試行 {} の{kind}が失効しました。",
+                            expired.trial.as_str()
+                        ));
+                        if input {
+                            ui.label(
+                                "録音画面を閉じた後、音読履歴から対象の試行を開いてください。",
+                            );
+                            return;
+                        }
+                        ui.label("最新の試行を開いて、同じ確認をやり直してください。");
+                        let response =
+                            ui.add_enabled(ready, Button::new("対象の試行を開く").wrap());
+                        #[cfg(test)]
+                        audio_history_ui::test_support::record(
+                            ui,
+                            "history-expired-confirmation-open",
+                            &response,
+                            Some(&expired.trial),
+                            None,
+                            Some(&c.operation),
+                        );
+                        if response.clicked() {
+                            *action = Some(Action::OpenExpiredConfirmation(c.operation.clone()));
+                        }
+                        return;
+                    }
                     if let Some(run) = overview.terminals.get(&c.operation) {
                         inspect_button(ui, "history-inspect-recovery", run, ready, action);
                         return;
@@ -935,6 +1067,27 @@ impl HistoryJobs {
 }
 
 impl WordApp {
+    #[cfg(test)]
+    pub(in crate::app) fn has_history_local_submission(&self) -> bool {
+        self.history_jobs.local.submitted.is_some()
+    }
+
+    #[cfg(debug_assertions)]
+    pub(in crate::app) fn open_audio_history_preview(&mut self) {
+        self.history_jobs.local.detail = true;
+        self.open_audio_history();
+    }
+
+    #[cfg(debug_assertions)]
+    pub(in crate::app) fn history_preview_ready(&self, wanted: Option<&TrialId>) -> bool {
+        self.history_jobs.browser.preview_ready(wanted)
+    }
+
+    #[cfg(debug_assertions)]
+    pub(in crate::app) fn history_preview_diagnostic(&self) -> String {
+        self.history_jobs.browser.preview_diagnostic()
+    }
+
     pub(in crate::app) fn local_input_permission(&self) -> Result<(), String> {
         self.allow_history(false)
     }
@@ -1095,6 +1248,12 @@ impl WordApp {
             Action::Cancel => self.cancel_current(),
             Action::Retry => self.retry_save(),
             Action::Confirm => {
+                if matches!(
+                    self.history_jobs.pending.as_deref(),
+                    Some(Write::Confirmation(..))
+                ) {
+                    return self.confirm_history_duplicate(now());
+                }
                 let (key, entry, version) =
                     self.history_jobs.local.submitted.as_ref().ok_or(STALE)?;
                 let e = self.deck.iter().find(|e| &e.id == entry).ok_or(STALE)?;
@@ -1109,21 +1268,29 @@ impl WordApp {
             }
             Action::Decline => {
                 let j = &mut self.history_jobs;
+                let confirmation = matches!(j.pending.as_deref(), Some(Write::Confirmation(..)));
                 if j.active.is_some()
                     || j.unconfirmed
                     || j.duplicate.is_none()
-                    || !matches!(j.pending.as_deref(), Some(Write::Original(_)))
+                    || (!confirmation && !matches!(j.pending.as_deref(), Some(Write::Original(_))))
                 {
                     return Err(BUSY.into());
                 }
                 j.pending = None;
                 j.duplicate = None;
                 j.continue_analysis = false;
-                j.status = "試行の追加を取り消しました。既存の記録は残っています。";
+                j.status = if confirmation {
+                    "確認の保存を取り消しました。"
+                } else {
+                    "試行の追加を取り消しました。既存の記録は残っています。"
+                };
                 j.invalidate();
                 Ok(())
             }
             Action::Page(after) => self.recovery_page(after),
+            Action::OpenExpiredConfirmation(operation) => {
+                self.open_expired_confirmation(&operation)
+            }
             Action::Recover(review) => {
                 let payload = if review.candidate().state == RecoveryState::OriginalMissing {
                     vec![Arc::from(self.selection().ok_or(STALE)?.audio.bytes())]
@@ -1151,22 +1318,27 @@ impl WordApp {
     pub(in crate::app) fn history_entry(&mut self, ui: &mut egui::Ui) {
         let j = &mut self.history_jobs;
         let label = if j.first_loss.is_some() || j.progress_failed {
-            "音声履歴・要確認"
+            "音読履歴・要確認"
         } else if j.review.is_some() {
-            "音声履歴・中断確認"
+            "音読履歴・中断確認"
         } else if j.duplicate.is_some() {
-            "音声履歴・重複"
+            "音読履歴・重複"
         } else if j.pending.is_some() {
-            "音声履歴・未保存"
+            "音読履歴・未保存"
         } else if j.active.is_some() {
-            "音声履歴・処理中"
+            "音読履歴・処理中"
         } else if matches!(&j.local.latest_quota, Some(Ok(q)) if q.warning) {
-            "音声履歴・容量警告"
+            "音読履歴・容量警告"
         } else {
-            "音声履歴"
+            "音読履歴"
         };
-        if button(ui, "history-show", label, true) {
+        let entry = history_button_response(ui, "history-show", label, true, None);
+        if entry.enabled() && std::mem::take(&mut j.local.restore_history_entry_focus) {
+            entry.request_focus();
+        }
+        if history_button_activated(ui, &entry) {
             j.local.detail = true;
+            self.open_audio_history();
         }
     }
 
@@ -1175,15 +1347,16 @@ impl WordApp {
             return;
         }
         let ready = self.allow_history(false).is_ok();
-        let j = &self.history_jobs;
         let mut action = None;
+        let mut browse_action = None;
         let mut hide = false;
         let response = egui::Modal::new(egui::Id::new("audio-history-local")).show(ctx, |ui| {
             ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
-            ui.set_width((ctx.screen_rect().width() - 48.).clamp(120., 660.));
+            ui.set_width((ctx.screen_rect().width() - 48.).clamp(120., 1120.));
             ui.set_max_height((ctx.screen_rect().height() - 48.).max(0.));
             egui::ScrollArea::vertical().animated(false).show(ui, |ui| {
-                ui.heading("音声履歴");
+                let j = &self.history_jobs;
+                ui.heading("音読履歴");
                 hide = button(ui, "history-hide", "詳細を閉じる（処理は継続）", true);
                 if !j.status.is_empty() {
                     ui.label(j.status);
@@ -1192,12 +1365,19 @@ impl WordApp {
                     ui.label(msg);
                 }
                 j.detail_ui(ui, ready, false, &mut action);
+                if !j.confirming_advice() {
+                    browse_action = self.draw_audio_history_browser(ui, ready);
+                }
             });
         });
         if hide || response.should_close() {
             self.close_history_detail();
+            self.history_jobs.local.restore_history_entry_focus = true;
+            ctx.request_repaint();
         } else if let Some(a) = action {
             self.apply_history_action(a);
+        } else if let Some(a) = browse_action {
+            self.apply_audio_history_action(a);
         }
     }
 }
@@ -1354,6 +1534,11 @@ pub(in crate::app) mod ui_test_support {
         if app.qwen_dialog.is_some() {
             close_reading(app).expect("fixture: close local reading dialog");
         }
+        assert!(
+            app.history_jobs.browser.drain(),
+            "fixture: join history reader"
+        );
+        app.stop_history_playback_on_exit();
         // Includes dialogs closed earlier. The process-wide audio registry
         // retains join handles, so wait for this host's own termination proofs.
         let evidence = &app.restore_runtime_evidence;

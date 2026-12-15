@@ -101,10 +101,16 @@ pub enum HistoryMutation {
     },
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum ConfirmationKind {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConfirmationKind {
     Practice,
     Match,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExpiredConfirmation {
+    pub trial: TrialId,
+    pub kind: ConfirmationKind,
 }
 
 #[derive(Clone, Copy)]
@@ -754,7 +760,7 @@ impl<'a> HistoryWriter<'a> {
         after: Option<&OperationId>,
         superseded: Option<&mut SupersededIntents>,
     ) -> RecoveryView {
-        self.scan_page(after, superseded, None)
+        self.scan_page(after, superseded, None, None)
     }
 
     pub(super) fn scan_page(
@@ -762,6 +768,7 @@ impl<'a> HistoryWriter<'a> {
         after: Option<&OperationId>,
         mut superseded: Option<&mut SupersededIntents>,
         mut digests: Option<&mut BTreeMap<OperationId, Sha256>>,
+        mut expired: Option<&mut BTreeMap<OperationId, ExpiredConfirmation>>,
     ) -> RecoveryView {
         let mut view = RecoveryView {
             candidates: Vec::new(),
@@ -802,8 +809,19 @@ impl<'a> HistoryWriter<'a> {
                     &current,
                     superseded.is_some(),
                 ) {
-                    Ok(IntentDisposition::ExpiredConfirmation { .. }) if superseded.is_none() => {
+                    Ok(IntentDisposition::ExpiredConfirmation { head, kind })
+                        if superseded.is_none() =>
+                    {
                         candidate.state = RecoveryState::Conflict;
+                        if let Some(expired) = expired.as_deref_mut() {
+                            expired.insert(
+                                intent.operation,
+                                ExpiredConfirmation {
+                                    trial: head.id,
+                                    kind,
+                                },
+                            );
+                        }
                     }
                     Ok(
                         IntentDisposition::Superseded(head)
@@ -841,6 +859,9 @@ impl<'a> HistoryWriter<'a> {
             Ok(())
         })();
         if let Err(err) = result {
+            if let Some(expired) = expired {
+                expired.clear();
+            }
             for candidate in &mut view.candidates {
                 candidate.state = if err.kind == HistoryErrorKind::Conflict {
                     RecoveryState::Conflict

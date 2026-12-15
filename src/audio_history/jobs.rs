@@ -24,6 +24,7 @@ mod advice;
 mod history;
 mod interrupted;
 mod local;
+pub use super::store::{ConfirmationKind, ExpiredConfirmation};
 #[cfg(test)]
 use advice::AdviceJobPoint;
 pub(crate) use advice::FreshSending;

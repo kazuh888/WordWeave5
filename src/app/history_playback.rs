@@ -346,22 +346,36 @@ impl WordApp {
         &self,
         key: &DetailKey,
     ) -> Option<&HeardOriginalTarget> {
+        let heard = self.history_heard_original_for_display(key)?;
+        self.current_playback_root(key).then_some(heard)
+    }
+
+    pub(super) fn history_heard_original_for_display(
+        &self,
+        key: &DetailKey,
+    ) -> Option<&HeardOriginalTarget> {
         let owner = &self.history_playback;
         let heard = owner.heard.as_ref()?;
         (owner.loss.is_none()
             && owner.display == heard.display
             && owner.generation == heard.generation
             && &heard.detail == key
-            && self.current_playback_root(key))
+            && self.progress.audio_history.as_ref() == Some(&key.root))
         .then_some(&heard.input)
     }
 
-    pub(super) fn history_playback_issue_for(&self, key: &DetailKey) -> Option<&str> {
+    pub(super) fn history_playback_issue_for_display(&self, key: &DetailKey) -> Option<&str> {
         let issue = self.history_playback.issue.as_ref()?;
         (issue.display == self.history_playback.display
             && &issue.detail == key
-            && self.current_playback_root(key))
+            && self.progress.audio_history.as_ref() == Some(&key.root))
         .then_some(issue.message.as_str())
+    }
+
+    #[cfg(test)]
+    pub(super) fn history_playback_issue_for(&self, key: &DetailKey) -> Option<&str> {
+        let issue = self.history_playback_issue_for_display(key)?;
+        self.current_playback_root(key).then_some(issue)
     }
 
     pub(super) fn poll_history_playback(&mut self) {
@@ -392,7 +406,7 @@ impl WordApp {
         if run.attempt.is_some() {
             if run.cancelled {
                 run.abandon(Ok(()));
-            } else if !prior_pending {
+            } else if !prior_pending && !self.history_browse_blocks_playback() {
                 if let Err(error) = self.spawn_history_playback_worker(&mut run) {
                     run.abandon(Err(error));
                 }

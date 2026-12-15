@@ -129,6 +129,8 @@ pub struct RecoveryOverview {
     pub page: RecoveryView,
     pub terminals: BTreeMap<OperationId, OpenRun>,
     approvals: BTreeMap<OperationId, RecoveryApproval>,
+    root: Option<RootRef>,
+    expired: BTreeMap<OperationId, ExpiredConfirmation>,
 }
 
 // Only a candidate from the scanned page can be selected. The original
@@ -150,6 +152,14 @@ impl RecoveryApproval {
 impl RecoveryOverview {
     pub fn approval(&self, operation: &OperationId) -> Option<&RecoveryApproval> {
         self.approvals.get(operation)
+    }
+
+    pub fn expired_confirmation(&self, operation: &OperationId) -> Option<&ExpiredConfirmation> {
+        self.expired.get(operation)
+    }
+
+    pub fn root(&self) -> Option<&RootRef> {
+        self.root.as_ref()
     }
 }
 
@@ -244,7 +254,10 @@ impl HistoryWorker {
     ) -> Result<RecoveryOverview, HistoryError> {
         let root = self.current()?;
         let mut digests = BTreeMap::new();
-        let page = self.writer()?.scan_page(after, None, Some(&mut digests));
+        let mut expired = BTreeMap::new();
+        let page = self
+            .writer()?
+            .scan_page(after, None, Some(&mut digests), Some(&mut expired));
         let mut terminals = BTreeMap::new();
         let mut approvals = BTreeMap::new();
         for c in &page.candidates {
@@ -307,6 +320,8 @@ impl HistoryWorker {
             page,
             terminals,
             approvals,
+            root,
+            expired,
         })
     }
 

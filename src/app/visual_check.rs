@@ -268,6 +268,343 @@ fn visible_notice_row(ctx: &egui::Context, marker: &str) -> bool {
         .all(|seen| seen)
 }
 
+fn capture_error(message: impl Into<String>) -> eframe::Error {
+    eframe::Error::AppCreation(Box::new(std::io::Error::other(message.into())))
+}
+
+#[cfg(not(feature = "early-trial"))]
+#[derive(Clone, Copy)]
+enum HistoryCaptureMode {
+    List,
+    Detail,
+}
+
+#[cfg(not(feature = "early-trial"))]
+fn run_history_capture(args: &[String], output: PathBuf) -> eframe::Result<()> {
+    let usage = || capture_error("--ui-check PNG_PATH --audio-history list|detail [--small]");
+    let [_, check, _, option, mode, tail @ ..] = args else {
+        return Err(usage());
+    };
+    let small = matches!(tail, [flag] if flag == "--small");
+    if check != "--ui-check" || option != "--audio-history" || !(tail.is_empty() || small) {
+        return Err(usage());
+    }
+    let mode = match mode.as_str() {
+        "list" => HistoryCaptureMode::List,
+        "detail" => HistoryCaptureMode::Detail,
+        _ => return Err(usage()),
+    };
+    let root = std::env::temp_dir().join(format!(
+        "ww-visual-{}-{}",
+        std::process::id(),
+        chrono::Utc::now()
+            .timestamp_nanos_opt()
+            .expect("system time"),
+    ));
+    std::fs::create_dir(&root)
+        .map_err(|error| capture_error(format!("合成データ用の保存先を作成できません。{error}")))?;
+    let store = Storage::at(root.join("data")).map_err(capture_error)?;
+    let fixture = seed_history_capture(&store).map_err(capture_error)?;
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_title("WordWeave 5 — UI確認（実データ不使用）")
+            .with_inner_size(if small {
+                [820.0, 650.0]
+            } else {
+                [1150.0, 950.0]
+            }),
+        persist_window: false,
+        ..Default::default()
+    };
+    let outcome = std::rc::Rc::new(std::cell::RefCell::new(None));
+    let reporting = outcome.clone();
+    eframe::run_native(
+        "WordWeave UI check",
+        options,
+        Box::new(move |cc| {
+            let mut app = WordApp::new_with_storage(&cc.egui_ctx, Ok(store));
+            app.qwen_store = super::qwen_reading_ui::preview_data::Store::new(None);
+            app.qwen_probe_transport = Some(super::qwen_settings::synthetic_transport());
+            if let Some(error) = &app.fatal {
+                return Err(Box::new(std::io::Error::other(error.clone())));
+            }
+            let zoom = if small { 1.6 } else { 0.8 };
+            cc.egui_ctx.set_zoom_factor(zoom);
+            app.open_audio_history_preview();
+            let detail = match mode {
+                HistoryCaptureMode::List => None,
+                HistoryCaptureMode::Detail => Some(fixture.detail),
+            };
+            Ok(Box::new(HistoryCapture {
+                app,
+                output,
+                detail,
+                outcome: reporting,
+                zoom,
+                frames: 0,
+                detail_requested: false,
+                visible_since: None,
+                deadline: Instant::now() + Duration::from_secs(15),
+                ticket: egui::UserData::new("WordWeave audio history preview"),
+                requested: false,
+                scroll: false,
+            }))
+        }),
+    )?;
+    let result = outcome.borrow_mut().take();
+    result
+        .unwrap_or_else(|| Err("音読履歴の撮影を完了する前に画面が閉じられました。".into()))
+        .map_err(capture_error)
+}
+
+#[cfg(not(feature = "early-trial"))]
+struct HistoryCaptureFixture {
+    detail: wordweave5::audio_history::TrialId,
+}
+
+#[cfg(not(feature = "early-trial"))]
+fn seed_history_capture(store: &Storage) -> Result<HistoryCaptureFixture, String> {
+    use std::sync::atomic::AtomicBool;
+    use wordweave5::audio_history::{jobs::*, *};
+
+    fn static_wav(sample: i16) -> Vec<u8> {
+        let mut bytes = b"RIFF".to_vec();
+        bytes.extend(1636u32.to_le_bytes());
+        bytes.extend(b"WAVEfmt ");
+        bytes.extend(16u32.to_le_bytes());
+        bytes.extend(1u16.to_le_bytes());
+        bytes.extend(1u16.to_le_bytes());
+        bytes.extend(8000u32.to_le_bytes());
+        bytes.extend(16000u32.to_le_bytes());
+        bytes.extend(2u16.to_le_bytes());
+        bytes.extend(16u16.to_le_bytes());
+        bytes.extend(b"data");
+        bytes.extend(1600u32.to_le_bytes());
+        for _ in 0..800 {
+            bytes.extend(sample.to_le_bytes());
+        }
+        bytes
+    }
+
+    let report_error = |error: HistoryError| format!("合成履歴を作成できません。{:?}", error.kind);
+    let mut worker = HistoryWorker::for_store(store).map_err(report_error)?;
+    let mut reference_trial = None;
+    for (index, sample) in [120, 180, 250].into_iter().enumerate() {
+        let reference = index == 2;
+        let at = RecordedAt {
+            utc_millis: 1_797_346_800_000 + index as i64 * 3_600_000,
+            offset_minutes: 540,
+        };
+        let mut capture = CaptureProfile {
+            device: Some("合成機器".into()),
+            distance: Some("固定距離".into()),
+            gain: Some("固定ゲイン".into()),
+            environment: Some("合成室".into()),
+            confirmed_at: Some(at),
+            version: hash_reference("initial").map_err(report_error)?,
+        };
+        capture.version = hash_capture(&capture).map_err(report_error)?;
+        let audio = qwen_audio::AudioInput::parse(static_wav(sample))
+            .map_err(|error| error.message().to_owned())?;
+        let draft = SaveDraft::new(
+            audio,
+            DraftMetadata {
+                source: SourceTag {
+                    host: "WordWeave5".into(),
+                    id: "visual-history-fixture".into(),
+                    version: "1".into(),
+                },
+                reference: format!(
+                    "{}\nFIXED-END-5AU",
+                    "This is the original synthetic pronunciation example. ".repeat(12)
+                ),
+                origin: Origin::CapturedWav,
+                warnings: if reference {
+                    vec![CaptureWarning::PartialRecording]
+                } else {
+                    Vec::new()
+                },
+                capture,
+                claim: if reference {
+                    PracticeClaim::Reference
+                } else {
+                    PracticeClaim::Practice {
+                        performed_at: at,
+                        self_speaker_confirmed_at: at,
+                        time_confirmed_at: at,
+                        duplicate_confirmed: false,
+                    }
+                },
+            },
+        )
+        .map_err(report_error)?;
+        let attempt = worker.freeze(draft).map_err(report_error)?;
+        let saved = match worker.persist(&attempt, &AtomicBool::new(false)).outcome {
+            PersistOutcome::Committed(saved) => saved,
+            PersistOutcome::Failed(error) | PersistOutcome::Unconfirmed(error) => {
+                return Err(report_error(error))
+            }
+            _ => return Err("合成音声を保存できませんでした。".into()),
+        };
+        if reference {
+            reference_trial = Some(saved.trial_id().clone());
+        }
+    }
+    reference_trial
+        .map(|detail| HistoryCaptureFixture { detail })
+        .ok_or_else(|| "撮影する合成試行を確認できません。".into())
+}
+
+#[cfg(not(feature = "early-trial"))]
+struct HistoryCapture {
+    app: WordApp,
+    output: PathBuf,
+    detail: Option<wordweave5::audio_history::TrialId>,
+    outcome: std::rc::Rc<std::cell::RefCell<Option<Result<(), String>>>>,
+    zoom: f32,
+    frames: usize,
+    detail_requested: bool,
+    visible_since: Option<usize>,
+    deadline: Instant,
+    ticket: egui::UserData,
+    requested: bool,
+    scroll: bool,
+}
+
+#[cfg(not(feature = "early-trial"))]
+impl HistoryCapture {
+    fn complete(&mut self, ctx: &egui::Context, result: Result<(), String>) {
+        self.outcome.replace(Some(result));
+        self.app.close_history_detail();
+        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+    }
+
+    fn visible(&self, ctx: &egui::Context) -> bool {
+        let marker = if self.detail.is_some() {
+            "保存した英文"
+        } else {
+            "本人・日時確認済み"
+        };
+        visible_notice_glyphs_in_layer(
+            ctx,
+            marker,
+            ctx.screen_rect(),
+            Some(egui::LayerId::new(
+                egui::Order::Foreground,
+                egui::Id::new("audio-history-local"),
+            )),
+        )
+        .into_iter()
+        .all(|visible| visible)
+    }
+}
+
+#[cfg(not(feature = "early-trial"))]
+impl eframe::App for HistoryCapture {
+    fn raw_input_hook(&mut self, ctx: &egui::Context, input: &mut egui::RawInput) {
+        input
+            .events
+            .retain(|event| matches!(event, egui::Event::Screenshot { .. }));
+        input.dropped_files.clear();
+        input.hovered_files.clear();
+        if self.scroll && self.frames % 4 == 0 {
+            if let Some(area) = ctx.memory(|m| m.area_rect(egui::Id::new("audio-history-local"))) {
+                let visible_area = area.intersect(ctx.screen_rect());
+                if visible_area.is_positive() {
+                    input
+                        .events
+                        .push(egui::Event::PointerMoved(visible_area.center()));
+                    input.events.push(egui::Event::MouseWheel {
+                        unit: egui::MouseWheelUnit::Point,
+                        delta: egui::vec2(0.0, -75.0),
+                        modifiers: egui::Modifiers::NONE,
+                    });
+                }
+            }
+        }
+    }
+
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if self.outcome.borrow().is_some() {
+            return;
+        }
+        if ctx.zoom_factor() != self.zoom {
+            ctx.set_zoom_factor(self.zoom);
+        }
+        self.app.update_ui(ctx);
+        self.frames += 1;
+
+        if self.detail.is_some() && !self.detail_requested && self.app.history_preview_ready(None) {
+            let detail = self.detail.clone().expect("detail capture fixture");
+            self.detail_requested = true;
+            if let Err(error) = self.app.open_audio_history_trial(detail) {
+                self.complete(ctx, Err(error));
+                return;
+            }
+        }
+
+        let ready = self.app.history_preview_ready(self.detail.as_ref());
+        let visible = ready && self.visible(ctx);
+        self.scroll = ready && !visible && !self.requested;
+        if visible {
+            let since = *self.visible_since.get_or_insert(self.frames);
+            if !self.requested && self.frames >= since + 2 {
+                self.requested = true;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(self.ticket.clone()));
+            }
+        } else {
+            self.visible_since = None;
+        }
+
+        if self.requested {
+            let image = ctx.input(|input| {
+                input.events.iter().find_map(|event| match event {
+                    egui::Event::Screenshot {
+                        image, user_data, ..
+                    } if user_data == &self.ticket => Some(image.clone()),
+                    _ => None,
+                })
+            });
+            if let Some(image) = image {
+                if visible && image.width() > 0 && image.height() > 0 {
+                    let pixels: Vec<u8> = image
+                        .pixels
+                        .iter()
+                        .flat_map(|pixel| pixel.to_array())
+                        .collect();
+                    let saved = image::save_buffer(
+                        &self.output,
+                        &pixels,
+                        image.width() as u32,
+                        image.height() as u32,
+                        image::ColorType::Rgba8,
+                    )
+                    .map_err(|error| error.to_string());
+                    self.complete(ctx, saved);
+                    return;
+                }
+                self.requested = false;
+            }
+        }
+
+        if Instant::now() >= self.deadline {
+            let message = format!("音読履歴の撮影に必要な表示を確認できません。対象={:?} 読取り完了={ready} 表示確認={visible} {}",
+                self.detail, self.app.history_preview_diagnostic());
+            self.complete(ctx, Err(message));
+            return;
+        }
+        ctx.request_repaint_after(Duration::from_millis(25));
+    }
+
+    fn persist_egui_memory(&self) -> bool {
+        false
+    }
+
+    fn on_exit(&mut self, gl: Option<&eframe::glow::Context>) {
+        eframe::App::on_exit(&mut self.app, gl);
+    }
+}
+
 pub(crate) fn run() -> eframe::Result<()> {
     let args: Vec<String> = std::env::args().collect();
     let output = args
@@ -276,6 +613,14 @@ pub(crate) fn run() -> eframe::Result<()> {
         .and_then(|i| args.get(i + 1))
         .map(PathBuf::from)
         .expect("--ui-check PNG_PATH");
+    if args.iter().any(|arg| arg == "--audio-history") {
+        #[cfg(feature = "early-trial")]
+        return Err(capture_error(
+            "音読履歴の画面確認は通常版のデバッグビルドで使用できます。",
+        ));
+        #[cfg(not(feature = "early-trial"))]
+        return run_history_capture(&args, output);
+    }
     let small = args.iter().any(|s| s == "--small");
     let qwen_state = args
         .iter()

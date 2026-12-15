@@ -415,6 +415,8 @@ mod activity;
 mod chat_ui;
 use activity::Activity;
 mod audio_controls;
+#[cfg(all(windows, not(feature = "early-trial")))]
+mod audio_history_ui;
 mod backup_ui;
 mod chat_media;
 mod chrome;
@@ -3174,10 +3176,14 @@ impl WordApp {
     }
     fn update_ui(&mut self, ctx: &egui::Context) {
         #[cfg(all(test, not(feature = "early-trial")))]
-        history_jobs::ui_test_support::begin_frame(ctx);
+        {
+            history_jobs::ui_test_support::begin_frame(ctx);
+            audio_history_ui::test_support::clear_frame(ctx);
+        }
         #[cfg(not(feature = "early-trial"))]
         {
             self.poll_history_jobs();
+            self.poll_history_browse();
             if self.history_playback.take_deferred_close_if_ready() {
                 self.reissue_close(ctx);
                 return;

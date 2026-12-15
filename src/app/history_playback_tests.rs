@@ -322,6 +322,20 @@ fn p3_saved_key(app: &mut WordApp) -> DetailKey {
     p3_saved_audio(app, qwen_audio::AudioInput::parse(WAV.to_vec()).unwrap())
 }
 fn p3_saved_audio(app: &mut WordApp, audio: qwen_audio::AudioInput) -> DetailKey {
+    let key = p3_persist_audio(app, audio);
+    p3_adopt_committed_root(app, &key);
+    key
+}
+fn p3_adopt_committed_root(app: &mut WordApp, key: &DetailKey) {
+    // Normal app save completion adopts the committed root before displaying
+    // playback results. Read the actual Storage instead of inventing a head.
+    let committed = app.storage.as_ref().unwrap().read_progress().unwrap();
+    assert_eq!(committed.audio_history.as_ref(), Some(&key.root));
+    app.progress.audio_history = committed.audio_history;
+}
+fn p3_persist_audio(app: &WordApp, audio: qwen_audio::AudioInput) -> DetailKey {
+    // Independent-writer scenarios intentionally do not adopt this root into
+    // app.progress: decision-time disk validation must catch the difference.
     let draft = SaveDraft::new(
         audio,
         DraftMetadata {
@@ -524,6 +538,27 @@ fn p3_03_normal_short_ended_waits_for_both_handlers_then_yields_fixed_target() {
         app.observe_restore_runtime().decision(),
         super::backup_ui::RestoreRuntimeDecision::Ready
     ));
+
+    // Painting may use the last adopted root, but accepting heard evidence
+    // must recheck the committed head even before the UI adopts a new root.
+    assert!(app.history_heard_original_for_display(&key).is_some());
+    let mut other_wav = WAV.to_vec();
+    other_wav[44..46].copy_from_slice(&1i16.to_le_bytes());
+    let newer = p3_persist_audio(app, qwen_audio::AudioInput::parse(other_wav).unwrap());
+    assert_ne!(newer.root, key.root);
+    assert_eq!(app.progress.audio_history.as_ref(), Some(&key.root));
+    assert_eq!(
+        wordweave5::store::ProgressHistoryHead
+            .read_current(app.storage.as_ref().unwrap())
+            .unwrap(),
+        Some(newer.root.clone())
+    );
+    assert!(app.history_heard_original_for_display(&key).is_some());
+    assert!(app.history_heard_original_for(&key).is_none());
+    p3_adopt_committed_root(app, &newer);
+    assert!(app.history_heard_original_for_display(&key).is_none());
+    assert!(app.history_heard_original_for(&key).is_none());
+    assert!(app.history_heard_original_for_display(&newer).is_none());
 }
 
 #[test]
@@ -1036,8 +1071,13 @@ fn p3_15_root_advance_while_start_is_held_never_plays_the_old_request() {
     let mut other_wav = WAV.to_vec();
     other_wav[44..46].copy_from_slice(&1i16.to_le_bytes());
     assert_ne!(p3_hash(&other_wav), p3_hash(WAV));
-    let newer = p3_saved_audio(app, qwen_audio::AudioInput::parse(other_wav).unwrap());
+    let newer = p3_persist_audio(app, qwen_audio::AudioInput::parse(other_wav).unwrap());
     assert_ne!(newer.root, key.root);
+    assert_eq!(
+        app.progress.audio_history.as_ref(),
+        Some(&key.root),
+        "independent writer must leave the displayed root stale"
+    );
     release.send(()).unwrap();
     p3_poll_until(app, |a| {
         a.restore_runtime_evidence

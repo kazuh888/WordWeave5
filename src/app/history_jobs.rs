@@ -1,6 +1,9 @@
 //! One owner per WordApp. Only joining a finished worker transfers its output
 //! back to the host. Hiding a view revokes unclaimed advice confirmation
 //! while keeping accepted sends and pending writes alive.
+use super::audio_history_ui::{
+    self, Browser, ConfirmationCommand, ConfirmationDraft, SavedTrialAction, ViewStamp,
+};
 use super::{backup_ui::RestoreRuntimeEvidence, controls::Button, *};
 use std::{
     cell::{Cell, RefCell},
@@ -14,6 +17,207 @@ use wordweave5::qwen_reading::{
     PreparedId,
 };
 pub(super) mod ui;
+
+impl WordApp {
+    pub(super) fn register_history_browse_transition(&mut self) -> bool {
+        self.history_jobs.advance()
+    }
+
+    pub(super) fn finish_history_browse_transition(&mut self, result: Result<(), &'static str>) {
+        match result {
+            Ok(()) => {
+                self.history_jobs.advance();
+            }
+            Err(reason) => self.history_jobs.lose(reason),
+        }
+    }
+
+    pub(super) fn history_browse_admission(&self) -> Result<bool, &'static str> {
+        let j = &self.history_jobs;
+        if let Some(reason) = j
+            .first_loss
+            .or_else(|| j.registration_issue(&self.restore_runtime_evidence, self.history_owner))
+        {
+            return Err(reason);
+        }
+        if self.backup_confirmation_open() || j.exit != Exit::Open {
+            return Ok(false);
+        }
+        // Sending has already finished decoding. Measure/Prepare may still
+        // charge their whole audio budget and the browser verifies originals.
+        Ok(j.active
+            .as_ref()
+            .is_none_or(|active| active.phase == Phase::AdviceDispatch))
+    }
+
+    #[cfg(test)]
+    pub(super) fn history_browse_writer_counter(&self) -> Arc<std::sync::atomic::AtomicUsize> {
+        self.history_jobs.hooks.worker.writer_acquisitions.clone()
+    }
+
+    pub(super) fn close_unclaimed_history_advice_for_browse(&mut self) {
+        self.hide_unclaimed_advice();
+    }
+
+    #[cfg(test)]
+    pub(super) fn history_recovery_overview(&self) -> Option<&RecoveryOverview> {
+        self.history_jobs.page.as_ref()
+    }
+
+    fn open_expired_confirmation(&mut self, operation: &OperationId) -> Result<(), String> {
+        if self.qwen_dialog.is_some() {
+            return Err("録音画面を閉じた後、音読履歴から対象の試行を開いてください。".into());
+        }
+        let overview = self
+            .history_jobs
+            .page
+            .as_ref()
+            .ok_or("回復候補を確認し直してください。")?;
+        let storage = self.storage.as_ref().ok_or("保存先を確認してください。")?;
+        let root = wordweave5::store::ProgressHistoryHead
+            .read_current(storage)
+            .map_err(|err| ui::explain(err.kind))?;
+        if overview.root() != root.as_ref() || self.progress.audio_history != root {
+            return Err("保存済みの版が変わりました。回復候補を確認し直してください。".into());
+        }
+        let expired = overview
+            .expired_confirmation(operation)
+            .ok_or("回復候補を確認し直してください。")?
+            .clone();
+        self.history_jobs.page = None;
+        self.open_audio_history();
+        self.open_audio_history_trial(expired.trial)?;
+        self.history_jobs
+            .browser
+            .guide_reconfirmation(expired.kind == ConfirmationKind::Practice);
+        Ok(())
+    }
+
+    pub(super) fn start_history_browse_action(
+        &mut self,
+        stamp: ViewStamp,
+        key: DetailKey,
+        action: SavedTrialAction,
+    ) -> Result<(), String> {
+        self.begin_history(Work::HistoryTarget(stamp, key, action), false)
+    }
+
+    pub(super) fn start_history_confirmation(
+        &mut self,
+        key: DetailKey,
+        command: ConfirmationCommand,
+    ) -> Result<(), String> {
+        if self.progress.audio_history.as_ref() != Some(&key.root) {
+            return Err("保存済みの版が変わりました。確認をやり直してください。".into());
+        }
+        let draft = if matches!(command, ConfirmationCommand::Practice { .. }) {
+            self.history_jobs.browser.draft.clone().map(Box::new)
+        } else {
+            None
+        };
+        self.begin_history(
+            Work::Save(Box::new(Write::ConfirmDraft(key, command, draft))),
+            false,
+        )
+    }
+
+    fn adopt_history_target(
+        &mut self,
+        stamp: ViewStamp,
+        key: DetailKey,
+        action: SavedTrialAction,
+        loaded: Result<SavedTrial, HistoryError>,
+        cancelled: bool,
+    ) {
+        if cancelled
+            || self.progress.audio_history.as_ref() != Some(&key.root)
+            || !self.history_jobs.browser.accepts(&stamp, &key)
+        {
+            return;
+        }
+        let result = loaded
+            .map_err(|err| ui::explain(err.kind).to_owned())
+            .and_then(|saved| match action {
+                SavedTrialAction::Reanalyze => self.start_analysis(saved),
+                SavedTrialAction::PrepareAdvice => {
+                    self.select_saved_advice(saved.clone());
+                    self.prepare_saved_advice(saved)
+                }
+            });
+        if let Err(reason) = result {
+            self.history_jobs.browser.notice = Some(reason);
+        }
+    }
+}
+
+pub(super) fn history_confirmation_time() -> RecordedAt {
+    ui::now()
+}
+pub(super) use ui::advice::show_result as show_saved_advice_result;
+pub(super) fn history_analysis_summary(report: &acoustic_analysis::AnalysisReport) -> String {
+    ui::summary(report)
+}
+
+pub(super) fn history_analysis_state(state: AnalysisRunState) -> &'static str {
+    match state {
+        AnalysisRunState::Running => "解析の結果が確定していません。",
+        AnalysisRunState::Complete => "解析済み",
+        AnalysisRunState::Partial => "一部の指標は利用できません。",
+        AnalysisRunState::Failed => "解析に失敗しました。",
+        AnalysisRunState::Cancelled => "解析を取り消しました。",
+        AnalysisRunState::TimedOut => "解析が時間切れになりました。",
+        AnalysisRunState::Interrupted => "解析は中断しました。",
+    }
+}
+
+pub(super) fn history_exclusion_reason(reason: compare::ExclusionReason) -> String {
+    use compare::{Condition, ExclusionReason::*};
+    let condition = |name| match name {
+        Condition::ReferenceText => "例文",
+        Condition::ReferenceVersion => "例文の版",
+        Condition::ReferenceSource => "教材の識別子",
+        Condition::Goal => "目標の版",
+        Condition::Library => "解析ライブラリ",
+        Condition::Metrics => "指標の版",
+        Condition::Profile => "解析設定",
+        Condition::Preprocessing => "前処理の版",
+        Condition::Engine => "解析エンジン",
+        Condition::EngineBinary => "解析エンジンの実行ファイル",
+        Condition::EngineScript => "解析スクリプトの版",
+        Condition::Decoder => "復号器",
+        Condition::DecoderBinary => "復号器の実行ファイル",
+        Condition::Format => "音声形式",
+        Condition::Rate => "サンプルレート",
+        Condition::Channels => "チャンネル数",
+        Condition::CaptureConfirmation => "収録条件の確認",
+        Condition::Device => "機器",
+        Condition::Distance => "距離",
+        Condition::Gain => "ゲイン",
+        Condition::Environment => "環境",
+    };
+    match reason {
+        ReferenceAudio => "参考音声",
+        Trashed => "ごみ箱",
+        RunNotSelected => "解析版を選択していません。",
+        AnalysisUnavailable => "解析結果を読み取れません。",
+        AnalysisRunning => "解析の結果が確定していません。",
+        AnalysisFailed => "解析に失敗しました。",
+        AnalysisCancelled => "解析を取り消しました。",
+        AnalysisTimedOut => "解析が時間切れになりました。",
+        AnalysisInterrupted => "解析は中断しました。",
+        MatchUnconfirmed => "例文との一致は未確認です。",
+        MatchMismatch => "例文と一致しません。",
+        MatchConflict => "例文一致の確認が競合しています。",
+        EvidenceUnavailable => "確認根拠を読み取れません。",
+        ReferenceSourceUnresolved => "例文の出所を照合できません。",
+        AmbiguousDuplicate => "同じ原音のため比較から除外しています。",
+        DuplicateScopeIncomplete => "同じ原音の試行を全件確認できません。",
+        NoCohortSelected => "比較の基準を選んでください。",
+        Unknown(name) => return format!("{}が不明です。", condition(name)),
+        Different(name) => return format!("{}が基準と異なります。", condition(name)),
+    }
+    .into()
+}
 #[cfg(test)]
 pub(super) use ui::ui_test_support;
 
@@ -156,10 +360,13 @@ enum Phase {
     AdviceDispatch,
     AdviceTerminal,
     Recovery,
+    HistoryTarget,
+    Confirmation,
 }
 
 struct Active {
     target: Target,
+    practice_trial: Option<TrialId>,
     write: WriteObservation,
     generation: u64,
     phase: Phase,
@@ -242,6 +449,18 @@ enum Write {
     AdviceTerminal(Box<AdviceTerminal>),
     Resolve(TrialId, RunId, InterruptedResolution),
     Recovered(SaveAttempt),
+    ConfirmDraft(
+        DetailKey,
+        ConfirmationCommand,
+        Option<Box<ConfirmationDraft>>,
+    ),
+    Confirmation(SaveAttempt, Option<Box<ConfirmationDraft>>),
+    ConfirmationDuplicate(
+        SaveAttempt,
+        DuplicatePrompt,
+        RecordedAt,
+        Option<Box<ConfirmationDraft>>,
+    ),
 }
 
 enum Work {
@@ -263,6 +482,7 @@ enum Work {
     Confirm(Review, InterruptedChoice, RecordedAt),
     Recover(RecoveryApproval, Vec<Arc<[u8]>>),
     Page(Option<OperationId>),
+    HistoryTarget(ViewStamp, DetailKey, SavedTrialAction),
 }
 
 enum Returned {
@@ -278,6 +498,12 @@ enum Returned {
     Page(Result<RecoveryOverview, HistoryError>),
     Interrupted(Result<InterruptedPage, HistoryError>),
     Rejected(HistoryError),
+    HistoryTarget(
+        ViewStamp,
+        DetailKey,
+        SavedTrialAction,
+        Result<SavedTrial, HistoryError>,
+    ),
 }
 
 impl Work {
@@ -301,6 +527,7 @@ impl Work {
                 ..Target::run(&review.trial, &review.run)
             },
             Self::Recover(review, _) => Target::operation(&review.candidate().operation),
+            Self::HistoryTarget(_, key, _) => Target::trial(&key.target.id),
             Self::Withdrawn | Self::Page(_) | Self::Estimate(_) | Self::Interrupted(_) => {
                 Target::default()
             }
@@ -317,6 +544,9 @@ impl Work {
                 Write::Terminal(_) => Phase::Terminal,
                 Write::Sending(_) => Phase::AdviceBegin,
                 Write::AdviceTerminal(_) => Phase::AdviceTerminal,
+                Write::ConfirmDraft(..)
+                | Write::Confirmation(..)
+                | Write::ConfirmationDuplicate(..) => Phase::Confirmation,
                 _ => Phase::Recovery,
             },
             Self::Prepare(_) => Phase::Prepare,
@@ -324,6 +554,7 @@ impl Work {
             Self::PrepareAdvice(..) => Phase::AdvicePrepare,
             Self::BeginAdvice(_) => Phase::AdviceBegin,
             Self::DispatchAdvice(_) => Phase::AdviceDispatch,
+            Self::HistoryTarget(..) => Phase::HistoryTarget,
             _ => Phase::Recovery,
         }
     }
@@ -382,6 +613,10 @@ impl Work {
                 Err(error) => return Returned::Rejected(error),
             },
             Self::Page(after) => return Returned::Page(worker.recovery_overview(after.as_ref())),
+            Self::HistoryTarget(stamp, key, action) => {
+                let loaded = audio_history_ui::verified_saved(worker, &key);
+                return Returned::HistoryTarget(stamp, key, action, loaded);
+            }
             Self::Interrupted(cursor) => {
                 return Returned::Interrupted(
                     worker.interrupted_page(cursor.as_ref(), control.save_flag()),
@@ -396,15 +631,26 @@ impl Work {
 }
 
 impl Write {
+    fn practice_draft(&self) -> Option<&ConfirmationDraft> {
+        match self {
+            Self::ConfirmDraft(_, ConfirmationCommand::Practice { .. }, Some(draft))
+            | Self::Confirmation(_, Some(draft))
+            | Self::ConfirmationDuplicate(_, _, _, Some(draft)) => Some(draft),
+            _ => None,
+        }
+    }
+
     fn target(&self) -> Target {
         match self {
             Self::Draft(_) => Target::default(),
-            Self::Original(attempt) | Self::Running(attempt) | Self::Recovered(attempt) => {
-                attempt.identity().into()
-            }
+            Self::Original(attempt)
+            | Self::Running(attempt)
+            | Self::Recovered(attempt)
+            | Self::Confirmation(attempt, _) => attempt.identity().into(),
+            Self::ConfirmDraft(key, ..) => Target::trial(&key.target.id),
             // Confirmation issues a new attempt. Never disclose the previous
             // operation ID as the new authorization.
-            Self::Duplicate(..) => Target::default(),
+            Self::Duplicate(..) | Self::ConfirmationDuplicate(..) => Target::default(),
             Self::Terminal(t) => Target {
                 operation: t.attempt.as_ref().map(|a| a.operation().clone()),
                 ..Target::run(t.completion.saved().trial_id(), &t.completion.run().id)
@@ -432,6 +678,32 @@ impl Write {
             Self::Duplicate(attempt, prompt, at) => {
                 *self = Self::Original(worker.confirm_duplicate(attempt, prompt, *at)?);
             }
+            Self::ConfirmDraft(key, command, draft) => {
+                let saved = audio_history_ui::verified_saved(worker, key)?;
+                let attempt = match command {
+                    ConfirmationCommand::Practice {
+                        performed_at,
+                        speaker_checked,
+                        time_checked,
+                    } => worker.practice_attempt(
+                        &saved,
+                        *performed_at,
+                        Some(*speaker_checked),
+                        Some(*time_checked),
+                    )?,
+                    ConfirmationCommand::Match {
+                        heard,
+                        confirmed_at,
+                    } => worker.match_attempt(&saved, heard, *confirmed_at)?,
+                };
+                *self = Self::Confirmation(attempt, draft.take());
+            }
+            Self::ConfirmationDuplicate(attempt, prompt, at, draft) => {
+                *self = Self::Confirmation(
+                    worker.confirm_duplicate(attempt, prompt, *at)?,
+                    draft.take(),
+                );
+            }
             Self::Terminal(terminal) => {
                 if terminal.attempt.is_none() {
                     terminal.attempt = Some(worker.terminal_attempt(&terminal.completion)?);
@@ -451,9 +723,10 @@ impl Write {
             _ => {}
         }
         match self {
-            Self::Original(attempt) | Self::Running(attempt) | Self::Recovered(attempt) => {
-                Ok(worker.persist(attempt, flag))
-            }
+            Self::Original(attempt)
+            | Self::Running(attempt)
+            | Self::Recovered(attempt)
+            | Self::Confirmation(attempt, _) => Ok(worker.persist(attempt, flag)),
             _ => unreachable!("write must have an immutable request"),
         }
     }
@@ -489,6 +762,7 @@ enum Exit {
 #[derive(Default)]
 pub(super) struct HistoryJobs {
     local: ui::LocalView,
+    pub(super) browser: Browser,
     advice_playback: Option<AdvicePlayback>,
     advice_playback_loss: Option<&'static str>,
     #[cfg(test)]
@@ -637,6 +911,8 @@ impl HistoryJobs {
 
     pub(super) fn needs_repaint(&self) -> bool {
         self.active.is_some()
+            || self.browser.outstanding()
+            || self.browser.wants_read()
             || self.advice_playback.as_ref().is_some_and(|p| {
                 let evidence = p.witness.observation();
                 !evidence.failed() && !evidence.released()
@@ -644,6 +920,9 @@ impl HistoryJobs {
     }
 
     pub(super) fn restored(&mut self) {
+        if let Err(reason) = self.browser.restored() {
+            self.lose(reason);
+        }
         self.advice.stop();
         self.advice_expected = None;
         self.last_advice = None;
@@ -664,6 +943,19 @@ impl HistoryJobs {
 }
 
 impl WordApp {
+    pub(super) fn pending_practice_trial(&self) -> Option<&TrialId> {
+        let j = &self.history_jobs;
+        j.active
+            .as_ref()
+            .and_then(|active| active.practice_trial.as_ref())
+            .or_else(|| {
+                j.pending
+                    .as_deref()
+                    .and_then(Write::practice_draft)
+                    .map(ConfirmationDraft::trial_id)
+            })
+    }
+
     pub(super) fn observe_history_jobs(&self) -> HistoryObservation {
         let j = &self.history_jobs;
         let preview = j.advice_playback.as_ref().map(|p| p.witness.observation());
@@ -671,6 +963,7 @@ impl WordApp {
             owner: j.id,
             epoch: j.epoch,
             busy: self.history_playback.busy()
+                || j.browser.outstanding()
                 || j.active.is_some()
                 || j.advice.confirming()
                 || j.advice.gate.borrow().is_some()
@@ -679,7 +972,10 @@ impl WordApp {
                 || j.unconfirmed
                 || j.review.is_some()
                 || j.exit != Exit::Open,
-            unsaved: j.pending.is_some() || j.deferred_persist || j.progress_failed,
+            unsaved: j.pending.is_some()
+                || j.deferred_persist
+                || j.progress_failed
+                || j.browser.unsaved(),
             loss: self
                 .history_playback
                 .loss
@@ -776,6 +1072,14 @@ impl WordApp {
 
     fn begin_history(&mut self, work: Work, analyze: bool) -> Result<(), String> {
         self.allow_history(false)?;
+        if self.history_jobs.browser.read_pending()
+            && matches!(
+                work,
+                Work::Prepare(_) | Work::PrepareAdvice(..) | Work::HistoryTarget(..)
+            )
+        {
+            return Err("履歴の読取りが終わってから、もう一度実行してください。".into());
+        }
         let j = &mut self.history_jobs;
         if !j.invalidate() {
             return Err(LOST.into());
@@ -902,18 +1206,23 @@ impl WordApp {
         let j = &mut self.history_jobs;
         if j.exit != Exit::Open
             || j.duplicate.is_none()
-            || !matches!(j.pending.as_deref(), Some(Write::Original(_)))
+            || !matches!(
+                j.pending.as_deref(),
+                Some(Write::Original(_) | Write::Confirmation(..))
+            )
         {
             return Err(BUSY.into());
         }
-        let Write::Original(attempt) = *j.pending.take().unwrap() else {
-            unreachable!()
-        };
         let prompt = j.duplicate.take().unwrap();
-        self.spawn_history(
-            Work::Save(Box::new(Write::Duplicate(attempt, prompt, at))),
-            None,
-        )
+        let write = match *j.pending.take().unwrap() {
+            Write::Original(attempt) => Write::Duplicate(attempt, prompt, at),
+            Write::Confirmation(attempt, draft) => {
+                j.continue_analysis = false;
+                Write::ConfirmationDuplicate(attempt, prompt, at, draft)
+            }
+            _ => unreachable!(),
+        };
+        self.spawn_history(Work::Save(Box::new(write)), None)
     }
 
     pub(super) fn retry_save(&mut self) -> Result<(), String> {
@@ -956,7 +1265,7 @@ impl WordApp {
         let phase = work.phase();
         j.writer_pending |= !matches!(
             phase,
-            Phase::Measure | Phase::AdvicePrepare | Phase::AdviceDispatch
+            Phase::Measure | Phase::AdvicePrepare | Phase::AdviceDispatch | Phase::HistoryTarget
         );
         if !j.advance() {
             return self.history_not_started(work);
@@ -969,6 +1278,10 @@ impl WordApp {
             return self.history_not_started(work);
         };
         let target = work.target();
+        let practice_trial = match &work {
+            Work::Save(write) => write.practice_draft().map(|draft| draft.trial_id().clone()),
+            _ => None,
+        };
         let write = worker.observe_next_write();
         let control = shared.unwrap_or_else(|| JobControl::new(j.generation, RETAINED_AUDIO_LIMIT));
         // An already-cancelled prepare may have committed Running just before
@@ -1005,6 +1318,7 @@ impl WordApp {
                     | Phase::Prepare
                     | Phase::Terminal
                     | Phase::Recovery
+                    | Phase::Confirmation
                     | Phase::AdviceBegin
                     | Phase::AdviceTerminal
             )
@@ -1018,6 +1332,7 @@ impl WordApp {
         };
         j.active = Some(Active {
             target,
+            practice_trial,
             write,
             generation,
             phase,
@@ -1038,6 +1353,8 @@ impl WordApp {
             }
             Phase::AdviceTerminal => "Qwen評価の結果または実行記録を保存中です。",
             Phase::Recovery => "回復対象を確認中です。",
+            Phase::HistoryTarget => "保存済みの試行を確認中です。",
+            Phase::Confirmation => "確認の内容を保存中です。",
         };
         if !j.advance() {
             j.active.as_ref().unwrap().control.cancel();
@@ -1200,6 +1517,14 @@ impl WordApp {
         if let Some(quota) = quota {
             j.local.latest_quota = Some(quota);
         }
+        let result = match result {
+            Returned::HistoryTarget(stamp, key, action, loaded) => {
+                self.release_history_writer();
+                self.adopt_history_target(stamp, key, action, loaded, cancelled);
+                return;
+            }
+            result => result,
+        };
         let next = j.adopt(result, generation, control, cancelled, &mut self.progress);
         j.advance();
         self.release_history_writer();
@@ -1488,6 +1813,9 @@ impl HistoryJobs {
         };
         match report.outcome {
             PersistOutcome::Committed(saved) | PersistOutcome::AlreadyTerminal(saved) => {
+                if let Write::Confirmation(_, Some(draft)) = write.as_ref() {
+                    self.browser.discard_saved_confirmation_draft(draft);
+                }
                 let advice = matches!(write.as_ref(), Write::Sending(_) | Write::AdviceTerminal(_));
                 if !advice {
                     self.local.committed(&saved, &write);
@@ -1508,6 +1836,7 @@ impl HistoryJobs {
                         _ => "原音と解析結果を保存しました。",
                     },
                     Write::Original(_) => "原音と英文を保存しました。",
+                    Write::Confirmation(..) => "確認を保存しました。",
                     Write::Sending(_) => "Qwen評価の実行記録を確認しました。自動送信は行いません。中断記録を確認してください。",
                     Write::AdviceTerminal(t) => {
                         let run = t.completion.run();
@@ -1543,10 +1872,16 @@ impl HistoryJobs {
                 self.status = "保存の確定を確認できません。保存だけ再試行してください。";
             }
             PersistOutcome::NeedsDuplicateConfirmation(prompt) if !cancelled => {
+                self.local
+                    .reveal_confirmation_duplicate
+                    .set(matches!(write.as_ref(), Write::Confirmation(..)));
                 self.duplicate = Some(prompt);
+                self.status = if write.practice_draft().is_some() {
+                    "同じ原音があります。この試行の練習日時と対象を確認してください。"
+                } else {
+                    "同じ音声が保存されています。別の試行として保存するか確認してください。"
+                };
                 self.pending = Some(write);
-                self.status =
-                    "同じ音声が保存されています。別の試行として保存するか確認してください。";
             }
             PersistOutcome::Failed(error)
                 if error.kind == HistoryErrorKind::Conflict
@@ -1622,6 +1957,8 @@ impl HistoryJobs {
 
     fn exit_risk(&self) -> bool {
         self.active.is_some()
+            || self.browser.outstanding()
+            || self.browser.unsaved()
             || self.advice.confirming()
             || self.pending.is_some()
             || self.writer_pending
@@ -1691,6 +2028,10 @@ impl HistoryJobs {
 
     pub(super) fn stop_on_exit(&mut self) {
         self.advice.stop();
+        self.browser.cancel_inflight();
+        if !self.browser.drain() {
+            self.lose("History reader was not collected on exit");
+        }
         if let Some(active) = &self.active {
             active.control.cancel();
         }
@@ -1752,6 +2093,8 @@ impl WordApp {
                 // Discard only the volatile write already named in this prompt.
                 // A failure during shutdown creates a new pending write and prompt.
                 j.pending = None;
+                j.browser.discard_draft();
+                j.browser.cancel_inflight();
                 j.duplicate = None;
                 j.advice.prepared.take();
                 j.continue_analysis = false;
@@ -1779,6 +2122,7 @@ impl WordApp {
         if requested {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             self.hide_unclaimed_advice();
+            self.history_jobs.browser.cancel_inflight();
         }
         // The modal replaces render_app and QwenDialog::render. Continue their
         // recorder deadlines and real error handling, without driving send or
@@ -1789,13 +2133,17 @@ impl WordApp {
         }
         let disclosure = self.exit_disclosure();
         let j = &mut self.history_jobs;
-        if matches!(j.exit, Exit::Retrying | Exit::Stopping(_)) && j.active.is_none() {
+        if matches!(j.exit, Exit::Retrying | Exit::Stopping(_))
+            && j.active.is_none()
+            && !j.browser.outstanding()
+        {
             let acknowledged = match j.exit {
                 Exit::Stopping(loss) => loss == disclosure.loss,
                 Exit::Retrying => disclosure.loss == ExitLoss::default(),
                 _ => false,
             };
             if !acknowledged
+                || j.browser.unsaved()
                 || !j.can_discard()
                 || j.writer_pending
                 || j.pending.is_some()
@@ -1844,6 +2192,9 @@ impl WordApp {
             egui::ScrollArea::vertical().show(ui, |ui| {
                 ui.heading("終了前に音声履歴を確認");
                 ui.label(j.status);
+                if j.browser.unsaved() {
+                    ui.label("未保存の本人・練習日時の確認入力があります。破棄して終了すると失われます。");
+                }
                 if let Some(fatal) = &self.fatal {
                     ui.colored_label(Color32::DARK_RED, fatal);
                 }
@@ -1905,28 +2256,18 @@ impl WordApp {
                 // pressing a button. Bind the decision to the displayed state.
                 ui.push_id(&disclosure, |ui| {
                     if j.exit == Exit::Confirm {
-                        if ui.add(Button::new("終了を取り消す").wrap()).clicked() {
+                        if ui::browser_exit_button(ui, "history-exit-cancel", "終了を取り消す", true) {
                             action = Some(ExitAction::Cancel);
                         }
-                        if ui
-                            .add_enabled(
+                        if ui::browser_exit_button(ui, "history-exit-retry", "保存だけ再試行",
                                 j.pending.is_some()
                                     && j.duplicate.is_none()
                                     && j.first_loss.is_none()
                                     && self.fatal.is_none(),
-                                Button::new("保存だけ再試行").wrap(),
-                            )
-                            .clicked()
-                        {
+                        ) {
                             action = Some(ExitAction::Retry);
                         }
-                        if ui
-                            .add_enabled(
-                                j.can_discard(),
-                                Button::new("破棄して終了").wrap(),
-                            )
-                            .clicked()
-                        {
+                        if ui::browser_exit_button(ui, "history-exit-discard", "破棄して終了", j.can_discard()) {
                             action = Some(ExitAction::Discard);
                         }
                     } else {
@@ -1966,6 +2307,7 @@ pub(super) mod test_support {
     #[derive(Default)]
     pub(super) struct WorkerHooks {
         gate: Mutex<Option<Gate>>,
+        pub(super) writer_acquisitions: Arc<AtomicUsize>,
         pub(super) fail_running: AtomicBool,
         fail_terminal: AtomicBool,
         analyses: AtomicUsize,
@@ -1990,7 +2332,10 @@ pub(super) mod test_support {
         let hooks = hooks.clone();
         debug_worker::observe(move |event| {
             match event {
-                Event::WriterHeld => hooks.reach(TestPhase::WriterHeld),
+                Event::WriterHeld => {
+                    hooks.writer_acquisitions.fetch_add(1, Ordering::Relaxed);
+                    hooks.reach(TestPhase::WriterHeld);
+                }
                 Event::Decode => {
                     hooks.decodes.fetch_add(1, Ordering::Relaxed);
                 }

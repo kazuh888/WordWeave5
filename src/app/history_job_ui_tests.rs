@@ -170,6 +170,7 @@ impl Fixture {
     }
     fn release_owner(&mut self) {
         assert!(self.app.0.is_some(), "fixture owner already released");
+        self.app.join_history_playback_fixture();
         h::shutdown_and_join(&mut self.app);
         u::stop_and_join(&mut self.app);
         drop(self.app.0.take());
@@ -257,6 +258,9 @@ impl Fixture {
     }
     fn wait(&mut self, predicate: impl Fn(&Self) -> bool) {
         let end = Instant::now() + Duration::from_secs(10);
+        self.wait_until(end, predicate);
+    }
+    fn wait_until(&mut self, end: Instant, predicate: impl Fn(&Self) -> bool) {
         loop {
             self.frame(vec![]);
             if predicate(self) {
@@ -1209,6 +1213,7 @@ mod recovery_approval;
 
 #[cfg(debug_assertions)]
 mod saved_advice_ui {
+    use super::super::audio_history_ui::test_support as browse;
     use super::*;
     use wordweave5::audio_history::jobs::{HistoryWorker, SavedTrial};
     use wordweave5::audio_history::{AdviceRunState, AdviceView, SendCertainty, TrialId};
@@ -1254,6 +1259,44 @@ mod saved_advice_ui {
     fn posts(f: &Fixture, n: usize) {
         assert_eq!(f.wire.count(), n);
         assert_eq!(h::probe(&f.app).posts, Some(n));
+    }
+    fn browse_settled(f: &Fixture) -> bool {
+        let state = browse::browse(&f.app);
+        !state.outstanding
+            && state.applied_serial == Some(state.requested_serial)
+            && state.joined_count == state.starts
+    }
+    fn prepare_in_current_view(f: &mut Fixture) {
+        // Qwen's local detail toggle does not open the history browser. Only
+        // that never-started path may prepare without a reader adoption.
+        // The reopened browser must still adopt and join its current read.
+        // Both paths retain one original 10-second preparation budget.
+        let end = Instant::now() + Duration::from_secs(10);
+        let state = browse::browse(&f.app);
+        let dialog_without_reader = f.app.qwen_dialog.is_some()
+            && state.starts == 0
+            && state.joined_count == 0
+            && state.adoptions == 0
+            && state.requested_serial == 0
+            && state.applied_serial.is_none()
+            && !state.outstanding;
+        if dialog_without_reader {
+            assert!(
+                f.control(PREPARE).enabled,
+                "local-dialog preparation is disabled"
+            );
+        } else {
+            f.wait_until(end, |f| {
+                browse_settled(f)
+                    && u::controls(&f.ctx)
+                        .iter()
+                        .any(|c| c.key == PREPARE && c.enabled)
+            });
+        }
+        click(f, PREPARE);
+        f.wait_until(end, |f| {
+            h::preview(&f.app).is_some() && !h::probe(&f.app).worker
+        });
     }
     // Actual pointer wheel and two input frames. No request_focus, synthetic Response, or direct action.
     fn visible(f: &mut Fixture, key: &str) -> Control {
@@ -1317,8 +1360,7 @@ mod saved_advice_ui {
     }
     fn prepare(f: &mut Fixture) -> wordweave5::qwen_reading::PreparedId {
         click(f, "history-show");
-        click(f, PREPARE);
-        f.wait(|f| h::preview(&f.app).is_some() && !h::probe(&f.app).worker);
+        prepare_in_current_view(f);
         let id = h::preview(&f.app).unwrap().id;
         f.frame(vec![]); // First presentation is not itself permission; inspect the following frame.
         assert!(f.control(SEND).enabled);
@@ -1378,8 +1420,7 @@ mod saved_advice_ui {
         f.settle();
         posts(&f, 1);
         let first = advice(&f, &target)[0].run.id.clone();
-        click(&mut f, PREPARE);
-        f.wait(|f| h::preview(&f.app).is_some());
+        prepare_in_current_view(&mut f);
         assert_ne!(h::preview(&f.app).unwrap().id, first_id);
         for _ in 0..3 {
             f.frame(vec![key_event(egui::Key::Enter, true, true)]);
@@ -1452,7 +1493,10 @@ mod saved_advice_ui {
         f.tab_to("history-retry-save");
         f.frame(vec![key_event(egui::Key::Enter, true, false)]);
         f.frame(vec![key_event(egui::Key::Enter, false, false)]);
-        f.settle();
+        // Retry changes the root and starts a real history read after the save
+        // worker joins. Ready is checked only after that read also joins and
+        // its current serial is adopted, within the original settle timeout.
+        f.wait(|f| !h::probe(&f.app).worker && browse_settled(f));
         posts(&f, 1);
         let after = h::probe(&f.app);
         assert_eq!(after.analyses, before.analyses);
@@ -2645,10 +2689,20 @@ mod saved_advice_ui {
             // A new explicit operation must work after the old handler retires.
             // history-show is a toggle: only hide needs to reopen the detail.
             if exit == "hide" {
+                assert!(f.app.qwen_dialog.is_none());
                 click(&mut f, "history-show");
+            } else {
+                assert!(f.app.qwen_dialog.is_some());
             }
-            click(&mut f, PREPARE);
-            f.wait(|f| h::preview(&f.app).is_some() && !h::probe(&f.app).worker);
+            prepare_in_current_view(&mut f);
+            if exit == "hide" {
+                let state = browse::browse(&f.app);
+                assert!(
+                    state.starts > 0,
+                    "reopened history did not start its reader"
+                );
+                assert!(browse_settled(&f));
+            }
             let next_id = h::preview(&f.app).unwrap().id;
             assert_ne!(next_id, id);
             let next = bup_play(&mut f, false);
@@ -2726,3 +2780,6 @@ mod saved_advice_ui {
         assert_eq!(advice(&f, &target).len(), 1);
     }
 }
+
+#[path = "audio_history_ui_tests.rs"]
+mod audio_history_ui_tests;
