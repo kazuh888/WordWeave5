@@ -285,7 +285,7 @@ pub struct ReadingController {
     serial: u64,
     phase: ReadingPhase,
     store: Arc<dyn CredentialStore>,
-    transport: Arc<dyn Transport>,
+    transport: Option<Arc<dyn Transport>>,
     connection: Option<Connection>,
     audio: Option<AudioInput>,
     audio_label: String,
@@ -302,6 +302,15 @@ impl ReadingController {
         target: ReadingTarget,
         store: Arc<dyn CredentialStore>,
         transport: Arc<dyn Transport>,
+    ) -> Result<Self, SafeError> {
+        Self::with_transport(target, store, Some(transport))
+    }
+
+    /// A missing HTTP client still permits local validation and playback.
+    pub fn with_transport(
+        target: ReadingTarget,
+        store: Arc<dyn CredentialStore>,
+        transport: Option<Arc<dyn Transport>>,
     ) -> Result<Self, SafeError> {
         let owner = NEXT_OWNER
             .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
@@ -339,6 +348,11 @@ impl ReadingController {
             disposition: SendDisposition::NotSent,
         })
     }
+    pub fn selected_audio(&self) -> Option<AudioInput> {
+        self.editable().ok()?;
+        self.audio.clone()
+    }
+
     pub fn view(&self) -> ReadingView {
         ReadingView {
             phase: self.phase,
@@ -474,6 +488,9 @@ impl ReadingController {
     }
     pub fn prepare(&mut self) -> Result<PreparedPreview, SafeError> {
         self.editable()?;
+        if self.transport.is_none() {
+            return Err(local(ErrorCode::Network));
+        }
         if self.draft.is_some() {
             return Err(local(ErrorCode::InvalidState));
         }
@@ -539,7 +556,10 @@ impl ReadingController {
         let token = CancellationToken::new();
         let gate = Arc::new(Mutex::new(SendGate::default()));
         let transport: Arc<dyn Transport> = Arc::new(GatedTransport {
-            inner: self.transport.clone(),
+            inner: self
+                .transport
+                .clone()
+                .ok_or_else(|| local(ErrorCode::Network))?,
             gate: gate.clone(),
         });
         let (sender, receiver) = mpsc::channel();

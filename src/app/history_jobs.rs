@@ -7,6 +7,9 @@ use std::{
     thread::{Builder, JoinHandle},
 };
 use wordweave5::audio_history::{jobs::*, *};
+pub(super) mod ui;
+#[cfg(test)]
+pub(super) use ui::ui_test_support;
 
 const LOST: &str = "音声履歴の処理の終了を確認できません。";
 const BUSY: &str = "音声履歴の処理または確認が残っています。";
@@ -55,6 +58,7 @@ impl Expected {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Phase {
+    Estimate,
     Original,
     Prepare,
     Measure,
@@ -69,7 +73,12 @@ struct Active {
     phase: Phase,
     control: JobControl,
     cancelled: bool,
-    handle: JoinHandle<Returned>,
+    handle: JoinHandle<WorkerOutput>,
+}
+
+struct WorkerOutput {
+    result: Returned,
+    quota: Option<Result<QuotaLedger, HistoryError>>,
 }
 
 #[derive(Clone, Default, PartialEq, Eq, Hash)]
@@ -138,21 +147,25 @@ enum Write {
 
 enum Work {
     Withdrawn,
+    Estimate(ui::InputDraft),
     Save(Box<Write>),
     Prepare(SavedTrial),
     Measure(StartedLocal, Option<PathBuf>),
     Inspect(TrialId, RunId),
+    Interrupted(Option<InterruptedCursor>),
     Confirm(Review, InterruptedChoice, RecordedAt),
-    Recover(OperationId, Vec<Arc<[u8]>>),
+    Recover(RecoveryApproval, Vec<Arc<[u8]>>),
     Page(Option<OperationId>),
 }
 
 enum Returned {
+    Estimate(Result<ui::Quote, HistoryError>),
     Saved(Box<Write>, PersistReport),
     Prepared(Result<StartedLocal, LocalStop>),
     Measured(LocalCompletion),
     Inspected(Result<Review, HistoryError>),
-    Page(Result<RecoveryView, HistoryError>),
+    Page(Result<RecoveryOverview, HistoryError>),
+    Interrupted(Result<InterruptedPage, HistoryError>),
     Rejected(HistoryError),
 }
 
@@ -171,14 +184,17 @@ impl Work {
                 },
                 ..Target::run(&review.trial, &review.run)
             },
-            Self::Recover(op, _) => Target::operation(op),
-            Self::Withdrawn | Self::Page(_) => Target::default(),
+            Self::Recover(review, _) => Target::operation(&review.candidate().operation),
+            Self::Withdrawn | Self::Page(_) | Self::Estimate(_) | Self::Interrupted(_) => {
+                Target::default()
+            }
         }
     }
 
     fn phase(&self) -> Phase {
         match self {
             Self::Withdrawn => unreachable!("withdrawal has no work to register"),
+            Self::Estimate(_) => Phase::Estimate,
             Self::Save(write) => match write.as_ref() {
                 Write::Draft(_) | Write::Original(_) | Write::Duplicate(..) => Phase::Original,
                 Write::Running(_) => Phase::Prepare,
@@ -191,8 +207,9 @@ impl Work {
         }
     }
 
-    fn run(self, mut worker: HistoryWorker, control: &JobControl) -> Returned {
+    fn run(self, worker: &mut HistoryWorker, control: &JobControl) -> Returned {
         let mut write = match self {
+            Self::Estimate(draft) => return Returned::Estimate(ui::estimate(worker, draft)),
             Self::Withdrawn => {
                 return Returned::Rejected(HistoryError {
                     kind: HistoryErrorKind::Busy,
@@ -217,14 +234,19 @@ impl Work {
                     Err(error) => return Returned::Rejected(error),
                 }
             }
-            Self::Recover(op, payloads) => match worker.recovery_attempt(&op, payloads) {
+            Self::Recover(review, payloads) => match worker.reviewed_recovery(&review, payloads) {
                 Ok(attempt) => Box::new(Write::Recovered(attempt)),
                 Err(error) => return Returned::Rejected(error),
             },
-            Self::Page(after) => return Returned::Page(worker.recover_page(after.as_ref())),
+            Self::Page(after) => return Returned::Page(worker.recovery_overview(after.as_ref())),
+            Self::Interrupted(cursor) => {
+                return Returned::Interrupted(
+                    worker.interrupted_page(cursor.as_ref(), control.save_flag()),
+                )
+            }
         };
         let report = write
-            .persist(&mut worker, control)
+            .persist(worker, control)
             .unwrap_or_else(|err| PersistOutcome::Failed(err).into());
         Returned::Saved(write, report)
     }
@@ -311,6 +333,10 @@ enum Exit {
 
 #[derive(Default)]
 pub(super) struct HistoryJobs {
+    local: ui::LocalView,
+    #[cfg(test)]
+    pub(super) test_transport:
+        Option<Result<Arc<dyn qwen_audio::Transport>, qwen_audio::SafeError>>,
     scope: Option<Rc<RestoreRuntimeEvidence>>,
     id: u64,
     epoch: u64,
@@ -324,7 +350,8 @@ pub(super) struct HistoryJobs {
     pending: Option<Box<Write>>,
     duplicate: Option<DuplicatePrompt>,
     review: Option<Review>,
-    page: Option<RecoveryView>,
+    page: Option<RecoveryOverview>,
+    interrupted: Option<InterruptedPage>,
     saved: Option<SavedTrial>,
     continue_analysis: bool,
     praat: Option<PathBuf>,
@@ -414,13 +441,16 @@ impl HistoryJobs {
         progress.audio_history = Some(saved.root().clone());
         self.saved = Some(saved);
         self.page = None;
+        self.interrupted = None;
         self.review = None;
     }
 
     pub(super) fn restored(&mut self) {
+        self.local = ui::LocalView::default();
         self.saved = None;
         self.review = None;
         self.page = None;
+        self.interrupted = None;
         self.visible = false;
         self.status = "";
         self.warning = false;
@@ -436,7 +466,11 @@ impl WordApp {
         HistoryObservation {
             owner: j.id,
             epoch: j.epoch,
-            busy: j.active.is_some() || j.writer_pending || j.unconfirmed || j.exit != Exit::Open,
+            busy: j.active.is_some()
+                || j.writer_pending
+                || j.unconfirmed
+                || j.review.is_some()
+                || j.exit != Exit::Open,
             unsaved: j.pending.is_some() || j.deferred_persist || j.progress_failed,
             loss: j.first_loss.or_else(|| {
                 j.registration_issue(&self.restore_runtime_evidence, self.history_owner)
@@ -479,6 +513,9 @@ impl WordApp {
         j.continue_analysis = analyze;
         j.job_praat = j.praat.clone();
         j.review = None;
+        j.page = None;
+        j.interrupted = None;
+        j.local.issue = None;
         j.expected = None;
         self.spawn_history(work, None)
     }
@@ -517,12 +554,16 @@ impl WordApp {
         self.begin_history(Work::Page(after), false)
     }
 
-    pub(super) fn recover_history(
+    fn interrupted_page(&mut self, after: Option<InterruptedCursor>) -> Result<(), String> {
+        self.begin_history(Work::Interrupted(after), false)
+    }
+
+    fn recover_history(
         &mut self,
-        operation: OperationId,
+        review: RecoveryApproval,
         payloads: Vec<Arc<[u8]>>,
     ) -> Result<(), String> {
-        self.begin_history(Work::Recover(operation, payloads), false)
+        self.begin_history(Work::Recover(review, payloads), false)
     }
 
     pub(super) fn confirm_history_duplicate(&mut self, at: RecordedAt) -> Result<(), String> {
@@ -610,10 +651,17 @@ impl WordApp {
             #[cfg(all(test, debug_assertions))]
             let _scope = test_support::enter(&hooks);
             let work = rx.recv().expect("registered history work");
-            let result = work.run(worker, &token);
+            let result = work.run(&mut worker, &token);
+            // Include residual objects and intents even after a failed write.
+            // An inventory failure cannot undo an independently verified commit.
+            let quota = matches!(
+                phase,
+                Phase::Original | Phase::Prepare | Phase::Terminal | Phase::Recovery
+            )
+            .then(|| worker.quota());
             #[cfg(test)]
             test_support::completed(&hooks, &result);
-            result
+            WorkerOutput { result, quota }
         });
         let Ok(handle) = handle else {
             return self.history_not_started(work);
@@ -628,6 +676,7 @@ impl WordApp {
             handle,
         });
         j.status = match phase {
+            Phase::Estimate => j.status,
             Phase::Original => "原音と英文を保存中です。",
             Phase::Prepare => "原音を確認し、解析の実行記録を保存中です。",
             Phase::Measure => "解析中です。",
@@ -722,7 +771,7 @@ impl WordApp {
             cancelled,
             ..
         } = j.active.take().unwrap();
-        let Ok(result) = handle.join() else {
+        let Ok(WorkerOutput { result, quota }) = handle.join() else {
             j.lose("History worker panicked");
             return;
         };
@@ -737,6 +786,9 @@ impl WordApp {
         if current != Some(j.generation) {
             j.lose("History generation mismatch");
             return;
+        }
+        if let Some(quota) = quota {
+            j.local.latest_quota = Some(quota);
         }
         let next = j.adopt(result, generation, control, cancelled, &mut self.progress);
         j.advance();
@@ -765,6 +817,10 @@ impl HistoryJobs {
         progress: &mut Progress,
     ) -> Next {
         match result {
+            Returned::Estimate(quote) => {
+                self.local.quoted(quote, cancelled);
+                None
+            }
             Returned::Saved(write, report) => self.adopt_write(write, report, cancelled, progress),
             Returned::Prepared(Ok(started)) => {
                 self.set_saved(started.saved().clone(), progress);
@@ -781,6 +837,10 @@ impl HistoryJobs {
                 ))
             }
             Returned::Prepared(Err(stop)) => {
+                self.local.issue = match &stop.cause {
+                    LocalFailure::History(e) | LocalFailure::Unconfirmed(e) => Some(e.kind),
+                    _ => None,
+                };
                 self.warning |= stop.cleanup_warning();
                 if !stop.stopped() {
                     self.lose("History decoder or analysis process stop unknown");
@@ -834,9 +894,16 @@ impl HistoryJobs {
                 self.status = "回復候補を確認しました。";
                 None
             }
+            Returned::Interrupted(Ok(page)) if !cancelled => {
+                self.interrupted = Some(page);
+                self.status = "未確定の実行記録を確認しました。";
+                None
+            }
             Returned::Rejected(error)
+            | Returned::Interrupted(Err(error))
             | Returned::Inspected(Err(error))
             | Returned::Page(Err(error)) => {
+                self.local.issue = Some(error.kind);
                 self.status = match error.kind {
                     HistoryErrorKind::Conflict => {
                         "回復対象が変わりました。もう一度確認してください。"
@@ -873,6 +940,7 @@ impl HistoryJobs {
             return None;
         }
         let blocked = terminal.completion.storage_error().is_some();
+        self.local.issue = terminal.completion.storage_error().map(|e| e.kind);
         let write = Box::new(Write::Terminal(terminal));
         if blocked {
             self.pending = Some(write);
@@ -907,8 +975,13 @@ impl HistoryJobs {
         progress: &mut Progress,
     ) -> Next {
         self.warning |= report.cleanup_warning;
+        self.local.issue = match &report.outcome {
+            PersistOutcome::Failed(e) | PersistOutcome::Unconfirmed(e) => Some(e.kind),
+            _ => None,
+        };
         match report.outcome {
             PersistOutcome::Committed(saved) | PersistOutcome::AlreadyTerminal(saved) => {
+                self.local.committed(&saved, &write);
                 self.unconfirmed = false;
                 self.status = match write.as_ref() {
                     Write::Terminal(t) => match t.completion.run().state {
@@ -949,6 +1022,22 @@ impl HistoryJobs {
                 self.pending = Some(write);
                 self.status =
                     "同じ音声が保存されています。別の試行として保存するか確認してください。";
+            }
+            PersistOutcome::Failed(error)
+                if error.kind == HistoryErrorKind::Conflict
+                    && !self.unconfirmed
+                    && matches!(write.as_ref(), Write::Recovered(attempt) if attempt.review_unissued()) =>
+            {
+                self.continue_analysis = false;
+                self.status = "回復対象が変わりました。保存の回復候補を確認し直してください。";
+            }
+            PersistOutcome::Failed(error)
+                if error.kind == HistoryErrorKind::Conflict
+                    && !self.unconfirmed
+                    && matches!(write.as_ref(), Write::Resolve(_, _, resolution) if resolution.requires_review()) =>
+            {
+                self.continue_analysis = false;
+                self.status = "回復対象が変わりました。中断の確認をやり直してください。";
             }
             PersistOutcome::Failed(_)
             | PersistOutcome::CancelledBeforeCommit
@@ -1206,6 +1295,7 @@ impl WordApp {
                 if let Some(fatal) = &self.fatal {
                     ui.colored_label(Color32::DARK_RED, fatal);
                 }
+                j.local.show_storage(ui);
                 let loss = disclosure.loss;
                 if loss.progress_failed {
                     ui.label("通常の保存に失敗しました。未保存の学習記録は破棄して終了すると失われます。終了を取り消し、設定画面で学習記録を書き出してください。");
@@ -1242,6 +1332,8 @@ impl WordApp {
                     ui.label(
                         "未保存の原音と英文は終了すると失われます。保存が確定した履歴は残ります。",
                     );
+                } else if phase == Some(Phase::Estimate) {
+                    ui.label("容量の確認を中止します。履歴の保存は開始していません。");
                 } else if phase == Some(Phase::Recovery)
                     || matches!(j.pending.as_deref(), Some(Write::Recovered(_) | Write::Resolve(..))) {
                     ui.label("回復処理の未保存の内容は失われます。確定済みの履歴は残ります。");
@@ -1313,6 +1405,7 @@ pub(super) mod test_support {
     #[derive(Default)]
     pub(super) struct WorkerHooks {
         gate: Mutex<Option<Gate>>,
+        pub(super) fail_running: AtomicBool,
         fail_terminal: AtomicBool,
         analyses: AtomicUsize,
         decodes: AtomicUsize,
@@ -1343,7 +1436,10 @@ pub(super) mod test_support {
                 Event::Analyze => {
                     hooks.analyses.fetch_add(1, Ordering::Relaxed);
                 }
-                Event::RunningBeforeCommit => hooks.reach(TestPhase::RunningBeforeCommit),
+                Event::RunningBeforeCommit => {
+                    hooks.reach(TestPhase::RunningBeforeCommit);
+                    return hooks.fail_running.swap(false, Ordering::Relaxed);
+                }
                 Event::RunningAfterCommit => hooks.reach(TestPhase::RunningAfterCommit),
                 Event::TerminalBeforeCommit => {
                     hooks.reach(TestPhase::TerminalBeforeCommit);
@@ -1471,7 +1567,9 @@ pub(super) mod test_support {
         let j = &mut app.history_jobs;
         j.stop_on_exit();
         if let Some(active) = j.active.take() {
-            let _ = active.handle.join();
+            if let Err(payload) = active.handle.join() {
+                std::panic::resume_unwind(payload);
+            }
         }
     }
 }

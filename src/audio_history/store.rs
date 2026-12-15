@@ -180,6 +180,7 @@ pub struct QuotaPlan {
 }
 
 pub struct PreparedHistory {
+    reviewed_missing: Option<Vec<BlobRef>>,
     quota: QuotaPlan,
     session: Arc<()>,
     intent: RecoveryIntent,
@@ -218,6 +219,29 @@ pub struct CommittedHistory {
     pub current: RootRef,
     pub operation: OperationId,
     pub receipt: OperationReceipt,
+}
+
+// The host supplies these observations only for a manually selected recovery.
+// The ordinary writer and same-operation retries keep their existing contracts.
+pub(super) struct ReviewedIntent {
+    pub(super) root: Option<RootRef>,
+    pub(super) candidate: RecoveryCandidate,
+    pub(super) digest: Sha256,
+    // After a successful resume only this exact (possibly rebased) intent can
+    // be retried. Missing objects may then decrease due to our own writes.
+    pub(super) resumed: std::sync::OnceLock<Sha256>,
+    pub(super) issued: std::sync::atomic::AtomicBool,
+}
+
+impl ReviewedIntent {
+    pub(super) fn unissued(&self) -> bool {
+        !self.issued.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    fn issue(&self) {
+        self.issued
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
 }
 
 #[derive(Debug)]
@@ -552,6 +576,7 @@ impl<'a> HistoryWriter<'a> {
         recovery::save_intent(self.storage, &intent, &intent_bytes)?;
         self.faults.check(HistoryCheckpoint::AfterIntent)?;
         Ok(PrepareOutcome::Ready(PreparedHistory {
+            reviewed_missing: None,
             quota,
             session: Arc::clone(&self.session),
             intent,
@@ -561,7 +586,16 @@ impl<'a> HistoryWriter<'a> {
     }
 
     pub fn publish(&mut self, prepared: &PreparedHistory) -> Result<PublishOutcome, HistoryError> {
+        self.publish_checked(prepared, None)
+    }
+
+    pub(super) fn publish_checked(
+        &mut self,
+        prepared: &PreparedHistory,
+        review: Option<&ReviewedIntent>,
+    ) -> Result<PublishOutcome, HistoryError> {
         let _guard = acquire_progress_write().map_err(gate_error)?;
+        conflict(prepared.reviewed_missing.is_some() == review.is_some())?;
         conflict(Arc::ptr_eq(&self.session, &prepared.session))?;
         recovery::guard(self.storage)?;
         let inventory = recovery::inventory(self.storage, self.quota)?;
@@ -574,6 +608,7 @@ impl<'a> HistoryWriter<'a> {
             &prepared.intent.request,
             mutation.affected(),
         )? {
+            conflict(!review.is_some_and(ReviewedIntent::unissued))?;
             return Ok(PublishOutcome::AlreadyCommitted(committed));
         }
         conflict(current.reference == prepared.intent.base)?;
@@ -592,6 +627,16 @@ impl<'a> HistoryWriter<'a> {
         for (index, object) in prepared.plan.objects.iter().enumerate() {
             self.faults
                 .check(HistoryCheckpoint::BeforeObject { index })?;
+            if let (0, Some(review), Some(expected)) = (index, review, &prepared.reviewed_missing) {
+                // Resume and publication hold separate writer guards. Recheck
+                // missing objects at the first publication boundary as well.
+                let current = recovery::inventory(self.storage, self.quota)?;
+                conflict(Self::missing_objects(&current, &prepared.plan) == *expected)?;
+                conflict(
+                    review.root == prepared.intent.base
+                        && review.resumed.get() == Some(&hash_bytes(&prepared.intent_bytes)?),
+                )?;
+            }
             self.unchanged(&prepared.intent.base)?;
             // Recheck the intent before each object. A removed or replaced intent
             // must never grant publication authority to a surviving memory token.
@@ -599,6 +644,9 @@ impl<'a> HistoryWriter<'a> {
             conflict(stored.as_ref().is_some_and(|(intent, bytes)| {
                 intent == &prepared.intent && bytes == &prepared.intent_bytes
             }))?;
+            if let Some(review) = review {
+                review.issue();
+            }
             crate::assets::AssetStore::new(self.storage.dir.join("audio-history"))
                 .put(crate::assets::AssetKind::FileBlob, &object.bytes)
                 .map_err(|_| error(HistoryErrorKind::Io))?;
@@ -634,7 +682,16 @@ impl<'a> HistoryWriter<'a> {
     pub(super) fn recover_page(
         &self,
         after: Option<&OperationId>,
+        superseded: Option<&mut SupersededIntents>,
+    ) -> RecoveryView {
+        self.scan_page(after, superseded, None)
+    }
+
+    pub(super) fn scan_page(
+        &self,
+        after: Option<&OperationId>,
         mut superseded: Option<&mut SupersededIntents>,
+        mut digests: Option<&mut BTreeMap<OperationId, Sha256>>,
     ) -> RecoveryView {
         let mut view = RecoveryView {
             candidates: Vec::new(),
@@ -684,6 +741,9 @@ impl<'a> HistoryWriter<'a> {
                         continue;
                     }
                     Ok(IntentDisposition::Candidate(state, missing)) => {
+                        if let Some(digests) = digests.as_deref_mut() {
+                            digests.insert(intent.operation.clone(), hash_bytes(&bytes)?);
+                        }
                         candidate.state = state;
                         candidate.missing = missing;
                     }
@@ -733,16 +793,59 @@ impl<'a> HistoryWriter<'a> {
         operation: &OperationId,
         request: &FrozenHistoryRequest,
     ) -> Result<PrepareOutcome, HistoryError> {
+        self.resume_checked(operation, request, None)
+    }
+
+    pub(super) fn check_review(&self, review: &ReviewedIntent) -> Result<(), HistoryError> {
+        let current = self.current(u64::MAX)?;
+        conflict(current.reference == review.root)?;
+        let c = &review.candidate;
+        let (intent, bytes) = self.required_intent(&c.operation)?;
+        let resumed = review.resumed.get();
+        conflict(
+            intent.request == c.request
+                && &hash_bytes(&bytes)? == resumed.unwrap_or(&review.digest),
+        )?;
+        if review.unissued() {
+            let state = classify_with_reader(&self.reader(u64::MAX)?, &intent, &current, false)?;
+            conflict(matches!(state, IntentDisposition::Candidate(state, missing)
+                if state == c.state && missing == c.missing))?;
+        }
+        self.unchanged(&review.root)
+    }
+
+    pub(super) fn resume_checked(
+        &mut self,
+        operation: &OperationId,
+        request: &FrozenHistoryRequest,
+        review: Option<&ReviewedIntent>,
+    ) -> Result<PrepareOutcome, HistoryError> {
         let _guard = acquire_progress_write().map_err(gate_error)?;
         operation.validate().map_err(contract_error)?;
         recovery::guard(self.storage)?;
-        let (old, old_bytes) = self.required_intent(operation)?;
+        let (old, old_bytes) = self.required_intent(operation).map_err(|e| {
+            if review.is_some() {
+                error(HistoryErrorKind::Conflict)
+            } else {
+                e
+            }
+        })?;
+        if let Some(review) = review {
+            conflict(
+                &review.candidate.operation == operation
+                    && review.candidate.state != RecoveryState::AlreadyCommitted
+                    && &hash_bytes(&old_bytes)? == review.resumed.get().unwrap_or(&review.digest),
+            )?;
+        }
         conflict(
             old.request == *request.request_hash() && old.mutation_json == request.mutation_json(),
         )?;
         let inventory = recovery::inventory(self.storage, self.quota)?;
         let current = self.current(inventory.ledger.retained_bytes)?;
         // Even a rebased or already-committed operation must have a real old plan.
+        if let Some(review) = review {
+            conflict(current.reference == review.root)?;
+        }
         self.checked_old_plan(&old, request)?;
         if let Some(committed) = Self::receipt(
             &current,
@@ -793,6 +896,7 @@ impl<'a> HistoryWriter<'a> {
         if projected_bytes > self.quota.limit_bytes {
             return Err(error(HistoryErrorKind::QuotaExceeded));
         }
+        let reviewed_missing = review.map(|_| Self::missing_objects(&inventory, &plan));
         let quota = QuotaPlan {
             before: inventory.ledger,
             added_object_bytes,
@@ -801,9 +905,24 @@ impl<'a> HistoryWriter<'a> {
         };
         self.faults.check(HistoryCheckpoint::BeforeIntent)?;
         self.unchanged(&intent.base)?;
+        let reviewed_digest = if let Some(review) = review {
+            self.check_review(review)
+                .map_err(|_| error(HistoryErrorKind::Conflict))?;
+            let digest = hash_bytes(&intent_bytes)?;
+            if intent != old {
+                review.issue();
+            }
+            Some(digest)
+        } else {
+            None
+        };
         recovery::replace_intent(self.storage, &old, &old_bytes, &intent, &intent_bytes)?;
+        if let (Some(review), Some(digest)) = (review, reviewed_digest) {
+            conflict(review.resumed.get_or_init(|| digest.clone()) == &digest)?;
+        }
         self.faults.check(HistoryCheckpoint::AfterIntent)?;
         Ok(PrepareOutcome::Ready(PreparedHistory {
+            reviewed_missing,
             quota,
             session: Arc::clone(&self.session),
             intent,
@@ -938,6 +1057,14 @@ impl<'a> HistoryWriter<'a> {
     fn unchanged(&self, base: &Option<RootRef>) -> Result<(), HistoryError> {
         recovery::guard(self.storage)?;
         conflict(self.head.read_current(self.storage)? == *base)
+    }
+
+    fn missing_objects(inventory: &recovery::Inventory, plan: &ObjectPlan) -> Vec<BlobRef> {
+        plan.objects
+            .iter()
+            .filter(|o| !inventory.objects.contains_key(&o.reference.sha256))
+            .map(|o| o.reference.clone())
+            .collect()
     }
 
     fn missing_bytes(

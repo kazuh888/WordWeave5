@@ -169,6 +169,9 @@ pub(super) enum QwenAction {
     Play,
     StopPlayback,
 }
+
+#[cfg(not(feature = "early-trial"))]
+use super::history_jobs::ui::Selection;
 #[derive(Clone)]
 pub(super) struct QwenRuntimeSnapshot {
     pub(super) controller: wordweave5::qwen_reading::ReadingRuntimeSnapshot,
@@ -212,7 +215,7 @@ impl QwenDialog {
     pub(super) fn restore_runtime_snapshot(&self) -> QwenRuntimeSnapshot {
         QwenRuntimeSnapshot {
             controller: self.controller.runtime_snapshot(),
-            has_raw_audio: self.raw_audio.is_some(),
+            has_raw_audio: self.playback().is_some(),
             has_sent_preview: self.sent_preview.is_some(),
             runtime_present: self.runtime.is_some(),
             runtime_identity: self
@@ -375,6 +378,10 @@ pub(super) struct QwenDialog {
     runtime_retirement_observation: Option<QwenRetirementObservation>,
     pub(super) controller: ReadingController,
     pub(super) raw_audio: Option<Vec<u8>>,
+    #[cfg(not(feature = "early-trial"))]
+    selection: Option<Selection>,
+    transport_error: Option<SafeError>,
+    local_busy: bool,
     pub(super) notice: Option<String>,
     target_id: String,
     target_version: Vec<u8>,
@@ -430,13 +437,29 @@ impl QwenDialog {
         store: Arc<dyn CredentialStore>,
         transport: Arc<dyn Transport>,
     ) -> Result<Self, SafeError> {
+        Self::with_transport(entry, store, Ok(transport))
+    }
+    fn with_transport(
+        entry: &Entry,
+        store: Arc<dyn CredentialStore>,
+        transport: Result<Arc<dyn Transport>, SafeError>,
+    ) -> Result<Self, SafeError> {
+        let (transport, transport_error) = match transport {
+            Ok(client) => (Some(client), None),
+            #[cfg(feature = "early-trial")]
+            Err(error) => return Err(error),
+            #[cfg(not(feature = "early-trial"))]
+            Err(error) => (None, Some(error)),
+        };
         #[cfg(test)]
-        let transport: Arc<dyn Transport> = match crate::ai::trial_egress::capture()
+        let transport: Option<Arc<dyn Transport>> = match crate::ai::trial_egress::capture()
             .map_err(|_| SafeError::new(ErrorCode::InvalidState, SendDisposition::NotSent))?
         {
-            Some(lease) => Arc::new(WatchedTransport {
-                lease,
-                _inner: transport,
+            Some(lease) => transport.map(|transport| {
+                Arc::new(WatchedTransport {
+                    lease,
+                    _inner: transport,
+                }) as Arc<dyn Transport>
             }),
             None => transport,
         };
@@ -444,7 +467,7 @@ impl QwenDialog {
         let version = serde_json::to_vec(entry)
             .map_err(|_| SafeError::new(ErrorCode::InvalidState, SendDisposition::NotSent))?;
         let target = ReadingTarget::new(entry.id.clone(), version.clone(), reference.clone())?;
-        let mut controller = ReadingController::new(target, store, transport)?;
+        let mut controller = ReadingController::with_transport(target, store, transport)?;
         let settings = controller.begin_settings()?;
         controller.cancel_settings();
         Ok(Self {
@@ -454,6 +477,10 @@ impl QwenDialog {
             runtime_retirement_observation: None,
             controller,
             raw_audio: None,
+            #[cfg(not(feature = "early-trial"))]
+            selection: None,
+            transport_error,
+            local_busy: false,
             notice: None,
             target_id: entry.id.clone(),
             target_version: version,
@@ -476,6 +503,50 @@ impl QwenDialog {
             preview_tail: false,
         })
     }
+    pub(super) fn playback(&self) -> Option<&[u8]> {
+        #[cfg(not(feature = "early-trial"))]
+        if let Some(selected) = &self.selection {
+            return Some(selected.audio.playback_wav());
+        }
+        self.raw_audio.as_deref()
+    }
+    fn clear_playback(&mut self) {
+        #[cfg(not(feature = "early-trial"))]
+        {
+            self.selection = None;
+        }
+        self.raw_audio = None;
+    }
+    #[cfg(not(feature = "early-trial"))]
+    pub(super) fn local_selection(&self) -> Option<&Selection> {
+        let selected = self.selection.as_ref()?;
+        let current = self.controller.runtime_snapshot();
+        (selected.key == (current.owner(), current.generation())
+            && self.controller.selected_audio().is_some()
+            && !self.audio_loading()
+            && self.recorder.is_none())
+        .then_some(selected)
+    }
+    #[cfg(not(feature = "early-trial"))]
+    pub(super) fn local_ready(&self) -> bool {
+        self.speaker.is_none() && self.recorder.is_none() && !self.audio_loading()
+    }
+    #[cfg(not(feature = "early-trial"))]
+    pub(super) fn target_version(&self) -> &[u8] {
+        &self.target_version
+    }
+    #[cfg(not(feature = "early-trial"))]
+    fn remember_selection(&mut self, recorded: bool, partial: bool) {
+        let current = self.controller.runtime_snapshot();
+        self.selection = self.controller.selected_audio().map(|audio| Selection {
+            key: (current.owner(), current.generation()),
+            audio,
+            recorded,
+            partial,
+            reference: self.reference.clone(),
+            entry: self.target_id.clone(),
+        });
+    }
     pub(super) fn check_target(&mut self, entry: Option<&Entry>) {
         let same = entry.is_some_and(|e| {
             e.id == self.target_id
@@ -491,22 +562,28 @@ impl QwenDialog {
             self.record_runtime_retirement(false);
             self.controller.invalidate_target();
             self.stop_media();
-            self.raw_audio = None;
+            self.clear_playback();
             self.sent_preview = None;
             self.notice = Some("対象の教材が変更されました。閉じて教材から開き直してください。以前の対象では送信しません。".into());
         }
     }
     pub(super) fn accept_recording(&mut self, captured: CapturedRecording) {
+        self.clear_playback();
         self.audio_label = "練習の録音.wav".into();
         let warning = captured.warning.is_some();
         match self
             .controller
             .set_audio("練習の録音.wav".into(), captured.wav.clone())
         {
-            Ok(()) => self.notice = warning.then(|| {
-                "録音機器の問題で途中までの音声を保存しました。この画面で原音を確認してください。"
-                    .into()
-            }),
+            Ok(()) => {
+                #[cfg(not(feature = "early-trial"))]
+                self.remember_selection(true, warning);
+                #[cfg(not(feature = "early-trial"))]
+                let message = super::history_jobs::ui::PARTIAL;
+                #[cfg(feature = "early-trial")]
+                let message = "録音機器の問題で途中までの音声を保存しました。この画面で原音を確認してください。";
+                self.notice = warning.then(|| message.to_owned());
+            }
             Err(e) => self.notice = Some(user_error(&e).into()),
         }
         self.raw_audio = Some(captured.wav);
@@ -519,7 +596,7 @@ impl QwenDialog {
         let Some(path) = path else {
             return;
         };
-        if self.recorder.is_some() {
+        if self.recorder.is_some() || self.local_busy {
             return;
         }
         let before = self.controller.runtime_snapshot();
@@ -529,7 +606,7 @@ impl QwenDialog {
             self.notice = Some(user_error(&e).into());
             return;
         }
-        self.raw_audio = None;
+        self.clear_playback();
         self.discard_audio_job();
         if !self.stop_playback() {
             return;
@@ -583,13 +660,16 @@ impl QwenDialog {
         let mut disposition = AudioLoadDisposition::Discarded;
         match result {
             Ok(audio) => {
-                let playback = audio.playback_wav().to_vec();
+                let playback = (cfg!(feature = "early-trial") || audio.wire_format() == "wav")
+                    .then(|| audio.playback_wav().to_vec());
                 match self
                     .controller
                     .set_validated_audio(self.audio_label.clone(), audio)
                 {
                     Ok(()) => {
-                        self.raw_audio = Some(playback);
+                        self.raw_audio = playback;
+                        #[cfg(not(feature = "early-trial"))]
+                        self.remember_selection(false, false);
                         self.notice = None;
                         disposition = AudioLoadDisposition::Adopted;
                     }
@@ -679,7 +759,7 @@ impl QwenDialog {
         self.record_runtime_retirement(explicit_discard);
         self.controller.close();
         self.stop_media();
-        self.raw_audio = None;
+        self.clear_playback();
         self.sent_preview = None;
         if let Some(runtime) = self.runtime.take() {
             self.release_runtime(runtime);
@@ -758,7 +838,7 @@ impl QwenDialog {
         &mut self,
         start: impl FnOnce(RecorderAttempt) -> Result<Recorder, String>,
     ) {
-        if self.audio_loading() || !self.stop_playback() {
+        if self.local_busy || self.audio_loading() || !self.stop_playback() {
             return;
         }
         let before = self.controller.runtime_snapshot();
@@ -768,7 +848,7 @@ impl QwenDialog {
             self.notice = Some(user_error(&e).into());
             return;
         }
-        self.raw_audio = None;
+        self.clear_playback();
         let attempt = RecorderAttempt::new();
         let witness = attempt.witness();
         let id = witness.identity();
@@ -815,7 +895,7 @@ impl QwenDialog {
                     self.note_recording(&id, RecorderDisposition::Adopted);
                 }
                 Err(_) => {
-                    self.raw_audio = None;
+                    self.clear_playback();
                     let before = self.controller.runtime_snapshot();
                     let _ = self.controller.clear_audio();
                     self.note_controller_change(&before);
@@ -851,7 +931,12 @@ impl QwenDialog {
         for action in actions {
             let result = match action {
                 QwenAction::Send(id) => {
-                    if self.recorder.is_some() || self.audio_loading() || !self.stop_playback() {
+                    if self.local_busy
+                        || self.transport_error.is_some()
+                        || self.recorder.is_some()
+                        || self.audio_loading()
+                        || !self.stop_playback()
+                    {
                         continue;
                     }
                     if self.runtime.is_none() {
@@ -884,6 +969,14 @@ impl QwenDialog {
                 QwenAction::Restart => {
                     let before = self.controller.runtime_snapshot();
                     let result = self.controller.restart().map(|()| {
+                        #[cfg(not(feature = "early-trial"))]
+                        if let Some(selected) = &mut self.selection {
+                            if self.controller.selected_audio().is_some_and(|audio| {
+                                std::ptr::eq(audio.bytes(), selected.audio.bytes())
+                            }) {
+                                selected.key.1 = self.controller.runtime_snapshot().generation();
+                            }
+                        }
                         self.sent_preview = None;
                         self.notice = None;
                     });
@@ -920,7 +1013,7 @@ impl QwenDialog {
                 }
                 QwenAction::CancelRecording => {
                     self.cancel_recording();
-                    self.raw_audio = None;
+                    self.clear_playback();
                     let before = self.controller.runtime_snapshot();
                     let result = self.controller.clear_audio();
                     self.note_controller_change(&before);
@@ -935,11 +1028,10 @@ impl QwenDialog {
                     Ok(())
                 }
                 QwenAction::Play => {
-                    if self.audio_loading() {
+                    if self.local_busy || self.audio_loading() {
                         continue;
                     }
-                    if self.raw_audio.is_some() && self.stop_playback() {
-                        let raw = self.raw_audio.as_ref().expect("audio checked above");
+                    if self.playback().is_some() && self.stop_playback() {
                         let attempt = SpeakerAttempt::new();
                         let id = attempt.identity();
                         self.runtime_unbound_activity = true;
@@ -948,7 +1040,10 @@ impl QwenDialog {
                             evidence.register_speaker(c.owner(), c.generation(), attempt.witness());
                         }
                         #[cfg(test)]
-                        let result = match self.speaker_factory.take() {
+                        let factory = self.speaker_factory.take();
+                        let raw = self.playback().expect("audio checked above");
+                        #[cfg(test)]
+                        let result = match factory {
                             Some(factory) => factory(attempt, raw, 1.0),
                             None => attempt.play_wav(raw, 1.0),
                         };
@@ -1025,7 +1120,7 @@ impl QwenDialog {
                         "録音を開始（最大30秒）"
                     },
                     "qwen-record",
-                    !loading,
+                    !loading && !self.local_busy,
                 )
             {
                 actions.push(if recording {
@@ -1039,14 +1134,21 @@ impl QwenDialog {
                     actions.push(QwenAction::CancelRecording);
                 }
             } else {
-                if editable && control(ui, "音声を選ぶ", "qwen-select-wav", !loading) {
+                if editable
+                    && control(
+                        ui,
+                        "音声を選ぶ",
+                        "qwen-select-wav",
+                        !loading && !self.local_busy,
+                    )
+                {
                     actions.push(QwenAction::ChooseAudio);
                 }
                 if control(
                     ui,
                     "原音を聞く",
                     "qwen-play",
-                    self.raw_audio.is_some() && !loading,
+                    self.playback().is_some() && !loading && !self.local_busy,
                 ) {
                     actions.push(QwenAction::Play);
                 }
@@ -1082,10 +1184,15 @@ impl QwenDialog {
                     ui,
                     error,
                     view.phase,
-                    self.raw_audio.is_some() && !recording && !loading,
+                    self.playback().is_some() && !recording && !loading,
                 );
             }
             if let Some(notice) = &self.notice {
+                #[cfg(not(feature = "early-trial"))]
+                if notice == super::history_jobs::ui::PARTIAL {
+                    ui.add(egui::Label::new(notice).wrap());
+                    return;
+                }
                 body_text(ui, notice);
             }
         }
@@ -1097,6 +1204,11 @@ impl QwenDialog {
         actions: &mut Vec<QwenAction>,
     ) {
         let editable = matches!(view.phase, ReadingPhase::Input | ReadingPhase::Confirming);
+        if let Some(error) = &self.transport_error {
+            ui.label("通信を初期化できないため、Qwenへの送信を停止しています。ローカル保存・解析は利用できます。");
+            body_text(ui, user_error(error));
+            return;
+        }
         if !self.credential_present || view.error.as_ref().is_some_and(connection_error) {
             ui.strong("接続が未設定、または接続設定の確認が必要です");
             body_text(ui, "「設定 → AI接続」のQwen欄で設定を確認してください。移動すると、この画面の音声と結果を破棄します。");
@@ -1152,7 +1264,7 @@ impl QwenDialog {
                     ui,
                     "確認した内容を送信して評価",
                     "qwen-send",
-                    self.recorder.is_none() && !self.audio_loading(),
+                    self.recorder.is_none() && !self.audio_loading() && !self.local_busy,
                 ) {
                     actions.push(QwenAction::Send(p.id));
                 }
@@ -1219,7 +1331,7 @@ impl QwenDialog {
         }
         if !matches!(view.phase, ReadingPhase::Input | ReadingPhase::Confirming) {
             if let Some(error) = &view.error {
-                render_error(ui, error, view.phase, self.raw_audio.is_some());
+                render_error(ui, error, view.phase, self.playback().is_some());
             }
             if let Some(notice) = &self.notice {
                 body_text(ui, notice);
@@ -1247,13 +1359,31 @@ impl QwenDialog {
     }
 
     pub(super) fn render(&mut self, ctx: &egui::Context) -> bool {
+        self.render_with_history(ctx, false, |_, _| {})
+    }
+    fn render_with_history(
+        &mut self,
+        ctx: &egui::Context,
+        local: bool,
+        mut history: impl FnMut(&mut egui::Ui, &QwenDialog),
+    ) -> bool {
         #[cfg(test)]
         ctx.data_mut(|data| data.remove::<String>(egui::Id::new("qwen-disposition-text")));
         self.poll_recording_limit();
         let mut playing = false;
         if let Some(speaker) = self.speaker.as_mut() {
             match speaker.snapshot() {
-                Ok(snapshot) => playing = original_audio_playing(Some(&snapshot)),
+                Ok(snapshot) => {
+                    playing = original_audio_playing(Some(&snapshot));
+                    if local
+                        && !playing
+                        && !snapshot.loading
+                        && snapshot.duration_seconds > 0.
+                        && snapshot.position_seconds >= snapshot.duration_seconds
+                    {
+                        self.stop_playback();
+                    }
+                }
                 Err(_) => {
                     self.stop_playback();
                     self.notice = Some(
@@ -1265,6 +1395,8 @@ impl QwenDialog {
         // Preparing a local confirmation is not consent to send. Keep its ID stable on redraw.
         let view = self.controller.view();
         if view.phase == ReadingPhase::Input
+            && !local
+            && self.transport_error.is_none()
             && view.audio_info.is_some()
             && view.error.is_none()
             && self.credential_present
@@ -1293,18 +1425,27 @@ impl QwenDialog {
                 ui.set_max_height((screen.height() - 48.0).max(0.0));
                 ui.spacing_mut().item_spacing.y = 8.0;
                 let content_top = ui.cursor().top();
-                ui.heading("例文を読んで発音を確認");
-                ui.label("① 音声の準備 → ② 送信内容の確認 → ③ 評価結果");
+                let compact = local && (screen.height() < 680.0 || screen.width() < 520.0);
+                if !compact {
+                    ui.heading("例文を読んで発音を確認");
+                    if !local { ui.label("① 音声の準備 → ② 送信内容の確認 → ③ 評価結果"); }
+                }
                 let view = self.controller.view();
                 let editable = matches!(view.phase, ReadingPhase::Input | ReadingPhase::Confirming);
-                ui.strong(if editable {
+                ui.strong(if local && editable {
+                    "音声の準備・保存・解析"
+                } else if editable {
                     if self.recorder.is_some() || self.audio_loading() || view.audio_info.is_none() {
                         "現在：① 音声を準備する"
                     } else { "現在：② 送信内容を確認する" }
                 } else { "現在：③ 評価結果を確認する" });
                 // Use the actual wrapped footer text metrics at this width and font size.
                 // The footer remains outside the scroll area even at enlarged/narrow sizes.
-                let footer_note = "この画面を閉じると録音と結果を破棄します。\n教材・学習記録・チャットには保存しません。";
+                let footer_note = if local {
+                    "閉じると画面の音声と評価を破棄します。音声履歴の処理と保存済みの記録は残ります。"
+                } else {
+                    "この画面を閉じると録音と結果を破棄します。\n教材・学習記録・チャットには保存しません。"
+                };
                 let footer_text_height = ui.fonts(|fonts| fonts.layout(
                     footer_note.into(), egui::TextStyle::Body.resolve(ui.style()),
                     ui.visuals().text_color(), ui.available_width(),
@@ -1312,6 +1453,8 @@ impl QwenDialog {
                 let footer_height = 40.0 + footer_text_height + 3.0 * ui.spacing().item_spacing.y + 6.0;
                 let header_height = ui.cursor().top() - content_top;
                 let scroll = egui::ScrollArea::vertical().id_salt("qwen-reading-body")
+                    // egui otherwise starts even a zero-duration focus animation on the next pass.
+                    .animated(!local)
                     .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible);
                 #[cfg(debug_assertions)]
                 let scroll = if self.preview_tail { scroll.stick_to_bottom(true) } else { scroll };
@@ -1319,10 +1462,30 @@ impl QwenDialog {
                     .max_height((screen.height() - 48.0 - header_height - footer_height).max(0.0)).min_scrolled_height(0.0)
                     .show(ui, |ui| {
                         ui.set_max_width(ui.available_width());
+                        if local && editable {
+                            if self.transport_error.is_some() {
+                                ui.strong("通信の初期化に失敗しました。ローカル保存・解析は使用できます。");
+                            }
+                            step(ui, "① 音声を準備する", |ui| self.preparation_ui(ui, &view, &mut actions, playing));
+                            if self.speaker.is_some() && !playing && control(ui, "原音の再生を終了", "history-stop", true) {
+                                actions.push(QwenAction::StopPlayback);
+                            }
+                            history(ui, self);
+                            ui.separator();
+                            ui.strong("Qwen評価（任意・外部送信）");
+                        }
                         body_text(ui, "音声と例文をAlibaba Cloudへ送り、発音・強弱・リズムの改善点を確認します。採点や成績変更はしません。");
                         body_text(ui, "※送信後の取り消しは、遠隔処理の停止・課金取り消しを保証しません。");
                         if editable {
-                            step(ui, "① 音声を準備する", |ui| self.preparation_ui(ui, &view, &mut actions, playing));
+                            if !local {
+                                step(ui, "① 音声を準備する", |ui| self.preparation_ui(ui, &view, &mut actions, playing));
+                            } else if view.phase == ReadingPhase::Input && self.credential_present && self.transport_error.is_none()
+                                && control(ui, "Qwenの送信内容を確認", "qwen-prepare",
+                                    !self.local_busy && !self.audio_loading() && self.recorder.is_none() && view.audio_info.is_some()) {
+                                let before = self.controller.runtime_snapshot();
+                                if let Err(error) = self.controller.prepare() { self.notice = Some(user_error(&error).into()); }
+                                self.note_controller_change(&before);
+                            }
                             step(ui, "② 送信内容を確認する", |ui| self.confirmation_ui(ui, &view, &mut actions));
                         } else {
                             let audio = self.sent_preview.as_ref().map(|p| p.audio_label.clone()).unwrap_or_else(|| self.audio_label.clone());
@@ -1619,6 +1782,8 @@ fn control(ui: &mut egui::Ui, text: &str, id: &'static str, enabled: bool) -> bo
         data.insert_temp(egui::Id::new(id), response.rect);
         data.insert_temp(egui::Id::new(format!("{id}-widget-id")), response.id);
     });
+    #[cfg(all(test, not(feature = "early-trial")))]
+    super::history_jobs::ui_test_support::record(ui, id, &response);
     #[cfg(not(test))]
     let _ = id;
     response.clicked()
@@ -1663,9 +1828,16 @@ impl WordApp {
         }
         self.speech_visible = false;
         self.settings_editor.preview_speech = false;
-        let result = ReqwestTransport::new().and_then(|transport| {
-            QwenDialog::new(entry, self.qwen_store.clone(), Arc::new(transport))
-        });
+        let client = || ReqwestTransport::new().map(|t| Arc::new(t) as Arc<dyn Transport>);
+        #[cfg(all(test, not(feature = "early-trial")))]
+        let transport = self
+            .history_jobs
+            .test_transport
+            .take()
+            .unwrap_or_else(client);
+        #[cfg(any(not(test), feature = "early-trial"))]
+        let transport = client();
+        let result = QwenDialog::with_transport(entry, self.qwen_store.clone(), transport);
         match result {
             Ok(mut dialog) => {
                 dialog.bind_runtime_evidence(self.restore_runtime_evidence.clone());
@@ -1686,14 +1858,33 @@ impl WordApp {
             );
         }
         let mut navigate = false;
+        #[cfg(not(feature = "early-trial"))]
+        let mut local_action = None;
+        #[cfg(not(feature = "early-trial"))]
+        let permitted = self.local_input_permission();
         if let Some(dialog) = self.qwen_dialog.as_mut() {
             let entry = self.deck.iter().find(|e| e.id == dialog.target_id);
             dialog.check_target(entry);
-            if dialog.render(ctx) {
+            #[cfg(not(feature = "early-trial"))]
+            let close = {
+                dialog.local_busy = self.history_jobs.media_busy();
+                dialog.render_with_history(ctx, true, |ui, dialog| {
+                    local_action = self.history_jobs.local_input_ui(ui, dialog, &permitted);
+                })
+            };
+            #[cfg(feature = "early-trial")]
+            let close = dialog.render(ctx);
+            if close {
                 navigate = dialog.settings_requested;
                 self.qwen_dialog = None;
+                #[cfg(not(feature = "early-trial"))]
+                {
+                    local_action = None;
+                }
             }
         }
+        #[cfg(not(feature = "early-trial"))]
+        self.update_local_input(local_action);
         if navigate {
             self.go_to_qwen_settings();
         }

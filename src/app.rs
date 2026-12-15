@@ -427,6 +427,8 @@ mod dashboard;
 mod gfm_tests;
 #[cfg(test)]
 mod harness_tests;
+#[cfg(all(test, windows, not(feature = "early-trial")))]
+mod history_job_ui_tests;
 #[cfg(all(windows, not(feature = "early-trial")))]
 mod history_jobs;
 #[cfg(all(test, windows, not(feature = "early-trial")))]
@@ -3139,6 +3141,8 @@ impl WordApp {
         }
     }
     fn update_ui(&mut self, ctx: &egui::Context) {
+        #[cfg(all(test, not(feature = "early-trial")))]
+        history_jobs::ui_test_support::begin_frame(ctx);
         #[cfg(not(feature = "early-trial"))]
         self.poll_history_jobs();
         if self.backup_confirmation_open() {
@@ -3252,6 +3256,11 @@ impl WordApp {
                 .color_editor
                 .as_ref()
                 .is_some_and(|editor| editor.leave_close);
+        #[cfg(not(feature = "early-trial"))]
+        let history_modal =
+            !modal_open && self.qwen_settings.is_none() && self.history_jobs.showing_details();
+        #[cfg(not(feature = "early-trial"))]
+        let modal_open = modal_open || history_modal;
         let confirming = modal_open || self.qwen_settings.is_some();
         if !confirming {
             self.handle_zoom_input(ctx);
@@ -3260,12 +3269,26 @@ impl WordApp {
         self.guard_settings_navigation(ctx);
         self.operation_notice(ctx);
         egui::TopBottomPanel::bottom("status").show(ctx, |ui| {
-            ui.add_enabled_ui(self.qwen_settings.is_none(), |ui| self.status_summary(ui));
+            ui.add_enabled_ui(self.qwen_settings.is_none(), |ui| {
+                #[cfg(feature = "early-trial")]
+                self.status_summary(ui);
+                #[cfg(not(feature = "early-trial"))]
+                if confirming || self.chat_material_open {
+                    self.status_summary(ui);
+                } else {
+                    ui.horizontal(|ui| {
+                        self.history_entry(ui);
+                        self.status_summary(ui);
+                    });
+                }
+            });
         });
         self.speech_controls(ctx);
         egui::CentralPanel::default().show(ctx,|ui|{
             ui.add_enabled_ui(!modal_open,|ui|{
             // Raw chat shortcuts and native drops are handled inside chat_page, outside widget enabled state.
+            #[cfg(not(feature = "early-trial"))]
+            if history_modal && self.page == Page::Chat { return; }
             if self.qwen_dialog.is_some() && self.page == Page::Chat { ui.label("音声評価の画面を閉じてから会話を操作してください。"); return; }
             if self.page == Page::Chat && self.fatal.is_none() {
                 self.chat_page(ui);
@@ -3323,6 +3346,10 @@ impl WordApp {
             return;
         }
         self.qwen_reading_window(ctx);
+        #[cfg(not(feature = "early-trial"))]
+        if history_modal || !confirming {
+            self.history_details(ctx);
+        }
         if !confirming && self.color_editor.is_none() {
             self.settings_zoom_panel(ctx);
         }

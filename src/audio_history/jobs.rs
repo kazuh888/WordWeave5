@@ -14,13 +14,17 @@ use super::{
     closure::{contract_error, related, verify_snapshot, ROOT_CAP},
     mutation::conflict,
     recovery::{self, add, io_error, metadata, RecoveryIntent},
-    store::SupersededIntents,
+    store::{ReviewedIntent, SupersededIntents},
     *,
 };
 use crate::store::{HistoryCommitOutcome, ProgressHistoryHead};
 use qwen_audio::AudioInput;
 
+mod interrupted;
 mod local;
+pub use interrupted::{
+    InterruptedCursor, InterruptedPage, OpenRun, OpenRunKind, RecoveryApproval, RecoveryOverview,
+};
 pub use local::{
     measure_local, JobControl, LocalCompletion, LocalFailure, LocalStop, StartedLocal,
 };
@@ -156,7 +160,7 @@ pub struct WriteIdentity {
     pub operation: OperationId,
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct DraftMetadata {
     pub source: SourceTag,
     pub reference: String,
@@ -207,11 +211,21 @@ pub struct SaveAttempt {
     base: Option<RootRef>,
     request: FrozenHistoryRequest,
     recovered: bool,
+    review: Option<Box<ReviewedIntent>>,
     // Once the pointer might have committed, retries are readback-only.
     confirm_only: AtomicBool,
 }
 
 impl SaveAttempt {
+    pub fn review_unissued(&self) -> bool {
+        self.review.as_ref().is_some_and(|review| review.unissued())
+    }
+
+    fn receipt_lookup(&self) -> bool {
+        self.review
+            .as_ref()
+            .is_some_and(|review| review.candidate.state == RecoveryState::AlreadyCommitted)
+    }
     pub fn identity(&self) -> WriteIdentity {
         let mutation = self.request.mutation();
         WriteIdentity {
@@ -399,6 +413,7 @@ impl HistoryWorker {
             base: self.current()?,
             request,
             recovered: false,
+            review: None,
             confirm_only: AtomicBool::new(false),
         })
     }
@@ -701,6 +716,7 @@ impl HistoryWorker {
             base: intent.base,
             request,
             recovered: true,
+            review: None,
             confirm_only: AtomicBool::new(false),
         })
     }
@@ -734,9 +750,26 @@ impl HistoryWorker {
     ) -> Result<Publication, HistoryError> {
         let operation = attempt.operation();
         let request = &attempt.request;
+        if let Some(review) = attempt
+            .review
+            .as_deref()
+            .filter(|_| attempt.review_unissued())
+        {
+            self.writer()?
+                .check_review(review)
+                .map_err(|_| error(HistoryErrorKind::Conflict))?;
+            if attempt.receipt_lookup() {
+                let receipt = self
+                    .receipt(attempt)?
+                    .ok_or_else(|| error(HistoryErrorKind::Conflict))?;
+                conflict(Some(&receipt.current) == review.root.as_ref())?;
+                return Ok(Publication::Confirmed(receipt));
+            }
+        }
         // Check before cancellation even if finish already removed the intent.
         // readback still has to verify the full closure at this exact root.
         if let Some(committed) = self.receipt(attempt)? {
+            conflict(!attempt.review_unissued())?;
             return Ok(Publication::Confirmed(committed));
         }
         conflict(!attempt.confirm_only.load(Ordering::Acquire))?;
@@ -761,7 +794,7 @@ impl HistoryWorker {
         }
         let mut writer = self.writer()?;
         let prepared = if resume {
-            writer.resume(operation, request)?
+            writer.resume_checked(operation, request, attempt.review.as_deref())?
         } else {
             writer.prepare(operation.clone(), attempt.base(), request)?
         };
@@ -783,7 +816,7 @@ impl HistoryWorker {
                 if cancel.load(Ordering::Acquire) {
                     return Ok(Publication::Cancelled);
                 }
-                match writer.publish(&prepared)? {
+                match writer.publish_checked(&prepared, attempt.review.as_deref())? {
                     PublishOutcome::Published(published) => Ok(Publication::Ready(published)),
                     PublishOutcome::AlreadyCommitted(committed) => {
                         Ok(Publication::Confirmed(committed))
@@ -821,7 +854,9 @@ impl HistoryWorker {
             let _ = observation.0.set(attempt.identity());
         }
         let committed = match self.publish(attempt, cancel) {
-            Err(err) if attempt.confirm_only.load(Ordering::Acquire) => {
+            Err(err)
+                if !attempt.receipt_lookup() && attempt.confirm_only.load(Ordering::Acquire) =>
+            {
                 return Unconfirmed(err).into()
             }
             Err(err) => return Failed(err).into(),
@@ -841,7 +876,9 @@ impl HistoryWorker {
                         HistoryMutation::AddAnalysisRun { run, .. }
                             if run.state == AnalysisRunState::Running =>
                         {
-                            event(RunningBeforeCommit);
+                            if event(RunningBeforeCommit) {
+                                return Failed(error(HistoryErrorKind::Io)).into();
+                            }
                             Some(RunningAfterCommit)
                         }
                         HistoryMutation::AddAnalysisRun { .. } => {
@@ -876,6 +913,14 @@ impl HistoryWorker {
                 }
             }
         };
+        if attempt.receipt_lookup() {
+            // Confirmation of an already committed row is strictly read-only,
+            // including the retained intent used to display that row.
+            return match self.readback(attempt, &committed) {
+                Ok(outcome) => outcome.into(),
+                Err(err) => Failed(err).into(),
+            };
+        }
         attempt.confirm_only.store(true, Ordering::Release);
         let outcome = match self.readback(attempt, &committed) {
             Ok(outcome) => outcome,
@@ -1020,11 +1065,18 @@ pub struct InterruptedResolution {
     plan: InterruptedPlan,
     attempt: Option<SaveAttempt>,
     started: AtomicBool,
+    stale_review: AtomicBool,
 }
 
 impl InterruptedResolution {
     pub fn operation(&self) -> Option<&OperationId> {
         self.attempt.as_ref().map(SaveAttempt::operation)
+    }
+
+    /// A stale confirmation is disposable only if this resolution never
+    /// reached publication. A retry after any attempted write stays bound.
+    pub fn requires_review(&self) -> bool {
+        self.stale_review.load(Ordering::Acquire) && !self.started.load(Ordering::Acquire)
     }
 }
 
@@ -1167,6 +1219,7 @@ impl HistoryWorker {
             plan,
             attempt,
             started: AtomicBool::new(false),
+            stale_review: AtomicBool::new(false),
         })
     }
 
@@ -1229,6 +1282,7 @@ impl HistoryWorker {
         resolution: &InterruptedResolution,
         cancel: &AtomicBool,
     ) -> PersistReport {
+        resolution.stale_review.store(false, Ordering::Release);
         let plan = &resolution.plan;
         if plan.saved.trial_id() != trial
             || &plan.running.id != run
@@ -1243,7 +1297,14 @@ impl HistoryWorker {
             #[cfg(test)]
             jobs_tests::worker_checkpoint(jobs_tests::WorkerPoint::BeforeResolutionRecheck)?;
             if !attempt.confirm_only.load(Ordering::Acquire) && self.receipt(attempt)?.is_none() {
-                self.recheck(resolution, attempt, false)?;
+                if let Err(e) = self.recheck(resolution, attempt, false) {
+                    if e.kind == HistoryErrorKind::Conflict
+                        && !resolution.started.load(Ordering::Acquire)
+                    {
+                        resolution.stale_review.store(true, Ordering::Release);
+                    }
+                    return Err(e);
+                }
                 resolution.started.store(true, Ordering::Release);
             }
             Ok(())

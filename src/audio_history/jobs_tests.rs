@@ -2066,3 +2066,6 @@ fn wr3_missing_result_accepts_only_identical_payload_through_explicit_resolution
         "same resolution retries no new operation or payload"
     );
 }
+
+#[path = "jobs/interrupted_tests.rs"]
+mod interrupted_acceptance;
