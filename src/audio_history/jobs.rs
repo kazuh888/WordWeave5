@@ -12,7 +12,7 @@ use std::{
 
 use super::{
     closure::{contract_error, related, verify_snapshot, ROOT_CAP},
-    mutation::conflict,
+    mutation::{advice_evidence, conflict},
     recovery::{self, add, io_error, metadata, RecoveryIntent},
     store::{ReviewedIntent, SupersededIntents},
     *,
@@ -232,7 +232,8 @@ impl SaveAttempt {
             trial: mutation.affected().clone(),
             run: match mutation {
                 HistoryMutation::AddAnalysisRun { run, .. } => Some(run.id.clone()),
-                HistoryMutation::AddAdviceRun { run, .. } => Some(run.id.clone()),
+                HistoryMutation::AddAdviceRun { run, .. }
+                | HistoryMutation::CompleteAdviceRun { run, .. } => Some(run.id.clone()),
                 _ => None,
             },
             operation: self.operation.clone(),
@@ -685,7 +686,10 @@ impl HistoryWorker {
         let attempt = self.recovered_request(operation, payloads)?;
         let terminal = match attempt.request.mutation() {
             HistoryMutation::AddAnalysisRun { run, .. } => run.state != AnalysisRunState::Running,
-            HistoryMutation::AddAdviceRun { run, .. } => run.state != AdviceRunState::Sending,
+            HistoryMutation::AddAdviceRun { run, .. }
+            | HistoryMutation::CompleteAdviceRun { run, .. } => {
+                run.state != AdviceRunState::Sending
+            }
             _ => false,
         };
         if terminal {
@@ -992,6 +996,21 @@ impl HistoryWorker {
                     false
                 }
             }
+            HistoryMutation::CompleteAdviceRun { run, .. } => {
+                let view = reader.read_advice(saved.trial(), &run.id)?;
+                related(&view.run == run && view.result.is_some())?;
+                let expected = advice_evidence(run)?;
+                related(
+                    saved
+                        .trial()
+                        .match_evidence
+                        .iter()
+                        .filter(|e| **e == expected)
+                        .count()
+                        == 1,
+                )?;
+                false
+            }
             HistoryMutation::AddAdviceRun { run, .. } => {
                 let actual = reader.read_advice(saved.trial(), &run.id)?.run;
                 if run.state == AdviceRunState::Sending && actual.state != AdviceRunState::Sending {
@@ -1129,7 +1148,8 @@ impl HistoryWorker {
                 }
                 let (target, candidate_run) = match mutation {
                     HistoryMutation::AddAnalysisRun { target, run } => (target, Some(run.id)),
-                    HistoryMutation::AddAdviceRun { target, run } => (target, Some(run.id)),
+                    HistoryMutation::AddAdviceRun { target, run }
+                    | HistoryMutation::CompleteAdviceRun { target, run } => (target, Some(run.id)),
                     HistoryMutation::ConfirmPractice { target, .. }
                     | HistoryMutation::AddReflection { target, .. }
                     | HistoryMutation::AddMatchEvidence { target, .. }

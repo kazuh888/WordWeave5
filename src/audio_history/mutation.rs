@@ -26,6 +26,7 @@ impl HistoryMutation {
             Self::ConfirmPractice { target, .. }
             | Self::AddAnalysisRun { target, .. }
             | Self::AddAdviceRun { target, .. }
+            | Self::CompleteAdviceRun { target, .. }
             | Self::AddReflection { target, .. }
             | Self::AddMatchEvidence { target, .. }
             | Self::SetTrash { target, .. } => &target.id,
@@ -38,6 +39,7 @@ impl HistoryMutation {
             Self::ConfirmPractice { target, .. }
             | Self::AddAnalysisRun { target, .. }
             | Self::AddAdviceRun { target, .. }
+            | Self::CompleteAdviceRun { target, .. }
             | Self::AddReflection { target, .. }
             | Self::AddMatchEvidence { target, .. }
             | Self::SetTrash { target, .. } => Some(target),
@@ -48,7 +50,9 @@ impl HistoryMutation {
         match self {
             Self::CreateTrial { input, .. } => vec![&input.audio.original],
             Self::AddAnalysisRun { run, .. } => run.result.iter().collect(),
-            Self::AddAdviceRun { run, .. } => run.result.iter().collect(),
+            Self::AddAdviceRun { run, .. } | Self::CompleteAdviceRun { run, .. } => {
+                run.result.iter().collect()
+            }
             _ => vec![],
         }
     }
@@ -85,6 +89,12 @@ impl HistoryMutation {
             }
             Self::AddAdviceRun { run, .. } => {
                 run.check()?;
+            }
+            Self::CompleteAdviceRun { run, .. } => {
+                // A successful state requires a result reference even when
+                // its bytes are not yet present during intent recovery.
+                run.check()?;
+                advice_evidence(run)?;
             }
             Self::AddReflection { reflection, .. } => {
                 reflection.check()?;
@@ -388,6 +398,20 @@ fn analysis_change(
     Ok(())
 }
 
+/// Rebuild the same trial revision from the intent alone, without fabricating
+/// or requiring the missing external payload. Present bytes are checked below.
+pub(super) fn advice_evidence(run: &AdviceRun) -> Result<MatchEvidence, HistoryError> {
+    let id = run.id.clone();
+    match run.state {
+        AdviceRunState::Assessed => Ok(MatchEvidence::AiAssessed { run: id }),
+        AdviceRunState::ReferenceMismatch => Ok(MatchEvidence::AiMismatch { run: id }),
+        AdviceRunState::Unassessable => Ok(MatchEvidence::AiUnassessable { run: id }),
+        AdviceRunState::Sending | AdviceRunState::Failed | AdviceRunState::Interrupted => {
+            Err(error(HistoryErrorKind::InvalidDocument))
+        }
+    }
+}
+
 fn advice_change(
     reader: &HistoryReader<'_>,
     root: &HistoryRoot,
@@ -526,7 +550,8 @@ pub(super) fn recovery_plan(
                 let reference = append_document(&mut objects, run, DOCUMENT_CAP)?;
                 trial.analysis.insert(run.id.clone(), reference);
             }
-            HistoryMutation::AddAdviceRun { run, .. } => {
+            HistoryMutation::AddAdviceRun { run, .. }
+            | HistoryMutation::CompleteAdviceRun { run, .. } => {
                 advice_change(reader, &root, &trial, run)?;
                 if let Some(reference) = &run.result {
                     let bytes =
@@ -538,6 +563,9 @@ pub(super) fn recovery_plan(
                 }
                 let reference = append_document(&mut objects, run, DOCUMENT_CAP)?;
                 trial.advice.insert(run.id.clone(), reference);
+                if matches!(mutation, HistoryMutation::CompleteAdviceRun { .. }) {
+                    trial.match_evidence.push(advice_evidence(run)?);
+                }
             }
             HistoryMutation::AddReflection { reflection, .. } => {
                 related(reflection.trial == trial.id)?;

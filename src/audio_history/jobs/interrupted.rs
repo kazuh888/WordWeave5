@@ -185,6 +185,7 @@ impl HistoryWorker {
                     }
                 }
                 HistoryMutation::AddAdviceRun { target, run }
+                | HistoryMutation::CompleteAdviceRun { target, run }
                     if c.state != RecoveryState::AlreadyCommitted
                         && run.state != AdviceRunState::Sending =>
                 {

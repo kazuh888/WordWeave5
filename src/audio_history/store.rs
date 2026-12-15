@@ -80,6 +80,12 @@ pub enum HistoryMutation {
         target: TrialTarget,
         run: AdviceRun,
     },
+    /// Finish a successful Sending run and append its matching evidence in
+    /// one revision. AddAdviceRun keeps the original intent and plan format.
+    CompleteAdviceRun {
+        target: TrialTarget,
+        run: AdviceRun,
+    },
     AddReflection {
         target: TrialTarget,
         reflection: Reflection,
@@ -1105,6 +1111,7 @@ fn superseded_head(
         HistoryMutation::ConfirmPractice { target, .. }
         | HistoryMutation::AddAnalysisRun { target, .. }
         | HistoryMutation::AddAdviceRun { target, .. }
+        | HistoryMutation::CompleteAdviceRun { target, .. }
         | HistoryMutation::AddReflection { target, .. }
         | HistoryMutation::AddMatchEvidence { target, .. }
         | HistoryMutation::SetTrash { target, .. } => target,
@@ -3194,5 +3201,11 @@ mod i2_publication_authority_tests {
                 assert!(ledger(&f) == before);
             }
         }
+    }
+    mod advice_mutation_tests {
+        include!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/src/audio_history/advice_mutation_tests.rs"
+        ));
     }
 }
