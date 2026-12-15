@@ -333,6 +333,22 @@ fn recheck_source(prepared: &Prepared) -> Result<Prepared, String> {
     Ok(fresh)
 }
 
+// This entry does not preview or change the generic v1 raw-input contract.
+#[cfg(feature = "early-trial")]
+pub(super) fn recheck_trial_v1(prepared: &Prepared) -> Result<PathBuf, String> {
+    if prepared.preview.is_some()
+        || !prepared.source.is_legacy()
+        || prepared.progress.audio_history.is_some()
+    {
+        return Err("試用版では音声履歴のない旧形式のバックアップだけを復元できます。".into());
+    }
+    let fresh = recheck_source(prepared)?;
+    if !fresh.source.is_legacy() || fresh.progress.audio_history.is_some() {
+        return Err(CHANGED.into());
+    }
+    Ok(fresh.source.absolute_path)
+}
+
 // TSV deliberately normalizes whitespace; it cannot seal public Entry fields.
 fn entries_equal(left: &[Entry], right: &[Entry]) -> bool {
     fn entry_fields(entry: &Entry) -> ([&str; 14], &[String], &[Replacement], &[Example]) {

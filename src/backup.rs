@@ -270,7 +270,15 @@ fn prepare_with_limits(path: PathBuf, limits: Limits) -> Result<Prepared, String
 pub fn preserve_current_progress(storage: &Storage, current: &Progress) -> Result<(), String> {
     let guard = acquire_progress_write().map_err(ProgressGateError::message)?;
     let snapshot_progress = current_snapshot_under_guard(storage, current, &guard)?;
-    let current_bytes = progress_bytes(&snapshot_progress, DEFAULT_LIMITS.progress)?;
+    preserve_snapshot_under_guard(storage, &snapshot_progress, &guard)
+}
+
+fn preserve_snapshot_under_guard(
+    storage: &Storage,
+    snapshot_progress: &Progress,
+    _guard: &ProgressWriteGuard,
+) -> Result<(), String> {
+    let current_bytes = progress_bytes(snapshot_progress, DEFAULT_LIMITS.progress)?;
     let backups = storage.dir.join("backups");
     fs::create_dir_all(&backups).map_err(|e| e.to_string())?;
     let snapshot = backups.join(format!(
@@ -306,6 +314,9 @@ fn current_snapshot_under_guard(
     Ok(snapshot)
 }
 impl Prepared {
+    pub fn is_legacy(&self) -> bool {
+        self.source.is_legacy()
+    }
     pub fn preview(self, storage: &Storage, current: &Progress) -> Result<Self, String> {
         restore_prepare::preview(self, storage, current)
     }
@@ -327,28 +338,76 @@ impl Prepared {
         if !self.source.is_legacy() {
             return Err("復元前に差分を確認してください。".into());
         }
-        // The UI may contain a newer draft than progress.json. Keep both recovery points.
-        let mut progress = self.progress;
-        // Restoring old data cannot replenish the locally counted generation allowance.
-        for (day, used) in &current.ai_calls {
-            let n = progress.ai_calls.entry(day.clone()).or_default();
-            *n = (*n).max(*used);
-        }
         let source = AssetStore::new(self.path);
-        let target = AssetStore::new(storage.dir.clone());
-        // Verify first, then publish immutable media, then commit both metadata files.
-        for r in &self.assets {
-            source.read(r)?;
-        }
+        let mut progress = self.progress;
+        prepare_legacy_restore(&source, &self.assets, &mut progress, current)?;
         preserve_current_progress(storage, current)?;
-        for r in &self.assets {
-            target.put(r.kind, &source.read(r)?)?;
-        }
-        verify_references(&storage.dir, &progress)?;
+        copy_legacy_media(&source, &self.assets, storage, &progress)?;
         let progress =
             crate::commit::save_progress(&storage.dir, &model::deck_text(&self.deck), &progress)?;
         Ok((self.deck, progress))
     }
+
+    /// The trial UI may neither import nor inherit a history root from disk.
+    #[cfg(feature = "early-trial")]
+    pub fn restore_trial_v1(
+        self,
+        storage: &Storage,
+        current: &Progress,
+    ) -> Result<(Vec<Entry>, Progress), String> {
+        if current.audio_history.is_some() {
+            return Err("音声履歴があるため、試用版では復元できません。".into());
+        }
+        // Hold the same writer exclusion from seal verification through final commit.
+        let guard = acquire_progress_write().map_err(ProgressGateError::message)?;
+        let source = AssetStore::new(restore_prepare::recheck_trial_v1(&self)?);
+        let snapshot = current_snapshot_under_guard(storage, current, &guard)?;
+        if snapshot.audio_history.is_some() {
+            return Err("保存先に音声履歴があるため、試用版では復元できません。".into());
+        }
+        let mut progress = self.progress;
+        prepare_legacy_restore(&source, &self.assets, &mut progress, current)?;
+        preserve_snapshot_under_guard(storage, &snapshot, &guard)?;
+        copy_legacy_media(&source, &self.assets, storage, &progress)?;
+        let saved = crate::commit::save_trial_restore_under_guard(
+            &storage.dir,
+            &model::deck_text(&self.deck),
+            &progress,
+            &guard,
+        )?;
+        Ok((self.deck, saved))
+    }
+}
+
+// Verify all immutable originals before writing the memory recovery copy.
+fn prepare_legacy_restore(
+    source: &AssetStore,
+    assets: &[AssetRef],
+    progress: &mut Progress,
+    current: &Progress,
+) -> Result<(), String> {
+    // Restoring old data cannot replenish the locally counted generation allowance.
+    for (day, used) in &current.ai_calls {
+        let n = progress.ai_calls.entry(day.clone()).or_default();
+        *n = (*n).max(*used);
+    }
+    for r in assets {
+        source.read(r)?;
+    }
+    Ok(())
+}
+
+fn copy_legacy_media(
+    source: &AssetStore,
+    assets: &[AssetRef],
+    storage: &Storage,
+    progress: &Progress,
+) -> Result<(), String> {
+    let target = AssetStore::new(storage.dir.clone());
+    for r in assets {
+        target.put(r.kind, &source.read(r)?)?;
+    }
+    verify_references(&storage.dir, progress)
 }
 #[cfg(all(test, windows))]
 mod tests {

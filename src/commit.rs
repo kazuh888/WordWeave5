@@ -310,8 +310,58 @@ fn save_progress_with_intent_publisher<P>(
 where
     P: FnOnce(&Path, &[u8]) -> Result<(), String>,
 {
-    use crate::store::ProgressCheckpoint as CP;
     let guard = acquire_progress_write().map_err(ProgressGateError::message)?;
+    save_progress_under_guard(
+        root,
+        deck,
+        candidate,
+        limits,
+        faults,
+        publish_intent,
+        &guard,
+        HistoryPolicy::KeepLatest,
+    )
+}
+
+enum HistoryPolicy {
+    KeepLatest,
+    #[cfg(feature = "early-trial")]
+    RequireNoHistory,
+}
+
+#[cfg(feature = "early-trial")]
+pub(crate) fn save_trial_restore_under_guard(
+    root: &Path,
+    deck: &str,
+    candidate: &Progress,
+    guard: &ProgressWriteGuard,
+) -> Result<Progress, String> {
+    save_progress_under_guard(
+        root,
+        deck,
+        candidate,
+        DEFAULT_LIMITS,
+        &crate::store::NoProgressFaults,
+        atomic_write,
+        guard,
+        HistoryPolicy::RequireNoHistory,
+    )
+}
+
+fn save_progress_under_guard<P>(
+    root: &Path,
+    deck: &str,
+    candidate: &Progress,
+    limits: Limits,
+    faults: &dyn crate::store::ProgressFaults,
+    publish_intent: P,
+    guard: &ProgressWriteGuard,
+    policy: HistoryPolicy,
+) -> Result<Progress, String>
+where
+    P: FnOnce(&Path, &[u8]) -> Result<(), String>,
+{
+    use crate::store::ProgressCheckpoint as CP;
     guard
         .ensure_writable()
         .map_err(ProgressGateError::message)?;
@@ -331,6 +381,15 @@ where
         .transpose()
         .map_err(recovery_error_message)?;
     let latest_root = old.and_then(|(_, progress)| progress.audio_history);
+    match policy {
+        HistoryPolicy::KeepLatest => {}
+        #[cfg(feature = "early-trial")]
+        HistoryPolicy::RequireNoHistory => {
+            if candidate.audio_history.is_some() || latest_root.is_some() {
+                return Err("音声履歴があるため、試用版では復元できません。".into());
+            }
+        }
+    }
     if let Some(history) = &latest_root {
         HistoryReader::for_root(root, HistoryLimits::v1())
             .and_then(|reader| reader.verify_closure(history))
@@ -368,7 +427,7 @@ where
         intent.old_progress.as_deref().map(str::as_bytes),
         2,
         limits.progress,
-        &guard,
+        guard,
         faults,
     )
     .map_err(crate::store::MigrationError::message)?;
@@ -408,10 +467,10 @@ where
     match published {
         Ok((Some(actual), true)) if actual == bytes => {}
         Ok((None, true)) => return Err(recovery_incomplete()),
-        _ => return Err(recovery_unknown(&guard)),
+        _ => return Err(recovery_unknown(guard)),
     }
     after.map_err(|_| recovery_incomplete())?;
-    recover_with_limits_and_faults_under_guard(root, limits, &guard, faults)?;
+    recover_with_limits_and_faults_under_guard(root, limits, guard, faults)?;
     // R's missing-pending no-op alone is not proof of this save's completion.
     let finished = (|| {
         let pending = read_recovery_bytes(&pending_path, limits.intent)?;
@@ -424,7 +483,7 @@ where
         Ok::<_, HistoryError>(pending.is_none() && new_matches)
     })();
     if !matches!(finished, Ok(true)) {
-        return Err(recovery_unknown(&guard));
+        return Err(recovery_unknown(guard));
     }
     Ok(saved)
 }
@@ -3645,6 +3704,211 @@ mod i2_material_save_tests {
             assert_eq!(read(&troot).settings.topic, "material result");
             assert_eq!(read(&nroot).settings.topic, "normal result");
             assert!(!hroot.join("progress.json").exists());
+            writable();
+        });
+    }
+
+    #[cfg(feature = "early-trial")]
+    #[test]
+    fn bu21_trial_commit_old_or_candidate_history_refuses_before_any_intent() {
+        const CASE: &str = "commit::i2_material_save_tests::bu21_trial_commit_old_or_candidate_history_refuses_before_any_intent";
+        isolated(CASE, 2, |mode| {
+            let mut f = Fixture::new(Some(V2));
+            let root = f.install_a();
+            if mode == 0 {
+                f.set_root(root);
+            } else {
+                f.candidate.audio_history = Some(root);
+            }
+            let before = f.ledger();
+            let memory = serde_json::to_value(&f.candidate).unwrap();
+            let guard = acquire_progress_write().unwrap();
+            assert!(
+                save_trial_restore_under_guard(&f.storage.dir, &f.deck, &f.candidate, &guard)
+                    .is_err()
+            );
+            assert_eq!(
+                f.ledger(),
+                before,
+                "real dedicated entry must not preserve/publish/change old bytes"
+            );
+            let published = Cell::new(0);
+            let result = save_progress_under_guard(
+                &f.storage.dir,
+                &f.deck,
+                &f.candidate,
+                SMALL,
+                &NoProgressFaults,
+                |path, bytes| {
+                    published.set(published.get() + 1);
+                    atomic_write(path, bytes)
+                },
+                &guard,
+                HistoryPolicy::RequireNoHistory,
+            );
+            assert!(result.is_err());
+            assert_eq!(
+                published.get(),
+                0,
+                "actual old/candidate rejection precedes intent publisher"
+            );
+            assert_eq!(f.ledger(), before);
+            assert_eq!(serde_json::to_value(&f.candidate).unwrap(), memory);
+            drop(guard);
+            writable();
+        });
+    }
+
+    #[cfg(feature = "early-trial")]
+    #[test]
+    fn bu22_trial_held_guard_rejects_public_reentry_but_dedicated_entry_completes() {
+        const CASE: &str = "commit::i2_material_save_tests::bu22_trial_held_guard_rejects_public_reentry_but_dedicated_entry_completes";
+        isolated(CASE, 1, |_| {
+            let f = Fixture::new(Some(V2));
+            let before = f.ledger();
+            let guard = acquire_progress_write().unwrap();
+            assert!(matches!(
+                acquire_progress_write(),
+                Err(ProgressGateError::Reentrant)
+            ));
+            assert!(save_progress(&f.storage.dir, &f.deck, &f.candidate).is_err());
+            assert!(f.storage.save(&f.candidate).is_err());
+            assert_eq!(f.ledger(), before, "public reentry must not write");
+            let saved =
+                save_trial_restore_under_guard(&f.storage.dir, &f.deck, &f.candidate, &guard)
+                    .unwrap();
+            assert_eq!(serde_json::to_vec_pretty(&saved).unwrap(), f.next());
+            f.complete(before, &f.intent());
+            assert!(
+                matches!(acquire_progress_write(), Err(ProgressGateError::Reentrant)),
+                "caller retains exclusion after save returns"
+            );
+            drop(guard);
+            writable();
+        });
+    }
+
+    #[cfg(feature = "early-trial")]
+    #[test]
+    fn bu23_trial_and_public_writers_observe_both_nonoverlapping_publish_intervals() {
+        const CASE: &str = "commit::i2_material_save_tests::bu23_trial_and_public_writers_observe_both_nonoverlapping_publish_intervals";
+        isolated(CASE, 2, |mode| {
+            let a = Fixture::new(Some(V2));
+            let b = Fixture::new(Some(V2));
+            let roots = [
+                a.storage.dir.clone(),
+                if mode == 0 {
+                    a.storage.dir.clone()
+                } else {
+                    b.storage.dir.clone()
+                },
+            ];
+            let barrier = Arc::new(Barrier::new(3));
+            let active = Arc::new(AtomicUsize::new(0));
+            let overlap = Arc::new(AtomicBool::new(false));
+            let held = Arc::new(AtomicUsize::new(0));
+            let (tx, rx) = mpsc::channel();
+            let mut releases = vec![];
+            let mut threads = vec![];
+            for (index, root) in roots.into_iter().enumerate() {
+                let (release_tx, release_rx) = mpsc::channel();
+                releases.push(release_tx);
+                let barrier = barrier.clone();
+                let active = active.clone();
+                let overlap = overlap.clone();
+                let held = held.clone();
+                let tx = tx.clone();
+                let mut candidate = a.candidate.clone();
+                candidate.settings.topic = format!("BU writer {index}");
+                let deck = a.deck.clone();
+                threads.push(std::thread::spawn(move || {
+                    barrier.wait();
+                    let publish = |path: &Path, bytes: &[u8]| {
+                        if active.fetch_add(1, Ordering::SeqCst) != 0 {
+                            overlap.store(true, Ordering::SeqCst);
+                        }
+                        if matches!(acquire_progress_write(), Err(ProgressGateError::Reentrant)) {
+                            held.fetch_add(1, Ordering::SeqCst);
+                        }
+                        let _ = tx.send(index);
+                        let result = if release_rx.recv_timeout(Duration::from_secs(3)).is_ok() {
+                            atomic_write(path, bytes)
+                        } else {
+                            Err("bounded release absent".into())
+                        };
+                        active.fetch_sub(1, Ordering::SeqCst);
+                        result
+                    };
+                    let result = if index == 0 {
+                        let guard = acquire_progress_write().unwrap();
+                        save_progress_under_guard(
+                            &root,
+                            &deck,
+                            &candidate,
+                            SMALL,
+                            &NoProgressFaults,
+                            publish,
+                            &guard,
+                            HistoryPolicy::RequireNoHistory,
+                        )
+                    } else {
+                        save_progress_with_intent_publisher(
+                            &root,
+                            &deck,
+                            &candidate,
+                            SMALL,
+                            &NoProgressFaults,
+                            publish,
+                        )
+                    };
+                    (index, result)
+                }));
+            }
+            drop(tx);
+            barrier.wait();
+            let mut order = vec![];
+            for _ in 0..2 {
+                match rx.recv_timeout(Duration::from_secs(4)) {
+                    Ok(index) => {
+                        order.push(index);
+                        let _ = releases[index].send(());
+                    }
+                    Err(_) => break,
+                }
+            }
+            drop(releases);
+            let results: Vec<_> = threads
+                .into_iter()
+                .map(|thread| thread.join().unwrap())
+                .collect();
+            assert_eq!(
+                order.len(),
+                2,
+                "observe both real intervals, not a scheduling silence"
+            );
+            assert!(!overlap.load(Ordering::SeqCst));
+            assert_eq!(active.load(Ordering::SeqCst), 0);
+            assert_eq!(held.load(Ordering::SeqCst), 2);
+            for (index, result) in results {
+                let saved = result.unwrap();
+                assert_eq!(saved.settings.topic, format!("BU writer {index}"));
+                assert!(saved.audio_history.is_none());
+            }
+            if mode == 0 {
+                assert_eq!(
+                    a.storage.read_progress().unwrap().settings.topic,
+                    format!("BU writer {}", order[1])
+                );
+            } else {
+                assert_eq!(
+                    a.storage.read_progress().unwrap().settings.topic,
+                    "BU writer 0"
+                );
+                assert_eq!(
+                    b.storage.read_progress().unwrap().settings.topic,
+                    "BU writer 1"
+                );
+            }
             writable();
         });
     }

@@ -47,6 +47,9 @@ impl RestoreRuntimeSnapshot {
             && matches!(other.decision, RestoreRuntimeDecision::Ready)
             && Rc::ptr_eq(&self.evidence.scope, &other.evidence.scope)
             && self.evidence.epoch == other.evidence.epoch
+            && self.evidence.speakers == other.evidence.speakers
+            && self.evidence.recorders == other.evidence.recorders
+            && self.evidence.audio_loads == other.evidence.audio_loads
             && self.shared_speaker == other.shared_speaker
             && self.i6_not_installed == other.i6_not_installed
             && self.evidence.owners.len() == other.evidence.owners.len()
@@ -141,7 +144,7 @@ pub(super) enum SpeakerDisposition {
     Active,
     Retired,
 }
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 struct SpeakerRecord {
     owner: u64,
     start_generation: u64,
@@ -238,7 +241,7 @@ enum RecorderOwner {
     Host,
     Qwen(u64),
 }
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 struct RecorderRecord {
     owner: RecorderOwner,
     start_generation: u64,
@@ -347,7 +350,7 @@ struct AudioLoadRecord {
     lost: bool,
 }
 // A frozen projection contains values only, never live read capabilities.
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 struct AudioLoadObservation {
     owner: u64,
     start_generation: u64,
@@ -1618,6 +1621,17 @@ impl RestoreRuntimeEvidence {
 }
 impl WordApp {
     pub(super) fn observe_restore_runtime(&self) -> RestoreRuntimeSnapshot {
+        let mut snapshot = self.observe_restore_owners();
+        if self.backup_restore.is_some() {
+            snapshot.busy_reasons.push("Pending backup restore");
+            if matches!(snapshot.decision, RestoreRuntimeDecision::Ready) {
+                snapshot.decision = RestoreRuntimeDecision::Blocked;
+            }
+        }
+        snapshot
+    }
+
+    fn observe_restore_owners(&self) -> RestoreRuntimeSnapshot {
         let evidence = self.restore_runtime_evidence.snapshot();
         let mut busy = Vec::new();
         let mut unsaved = Vec::new();
@@ -1677,7 +1691,6 @@ impl WordApp {
             (self.chat_context_open, "Chat context editor"),
             (self.pending_import.is_some(), "Pending import"),
             (self.pending_restore.is_some(), "Pending restore"),
-            (self.backup_restore.is_some(), "Pending backup restore"),
             (self.qwen_settings.is_some(), "Qwen connection editor"),
             (self.media_preview.is_some(), "Media preview"),
             (self.file_preview.is_some(), "File preview"),
@@ -1938,82 +1951,410 @@ impl WordApp {
     }
 }
 
+// This is the only path from a selected backup to the synchronous writer.
+// Retain the first failure until dismissal, even when an owner becomes idle again.
+pub(super) struct RestoreReservation {
+    prepared: backup::Prepared,
+    stamp: RestoreRuntimeSnapshot,
+    invalid: std::cell::OnceCell<String>,
+}
+
+const RESTORE_CHANGED: &str = "確認中に処理の状態が変わった。";
+const BACKUP_EXCLUSIONS: &str = "未保存の音声原本・評価結果、進行中の処理そのもの、実行記録、認証情報、処理待ちの語彙一覧は含まれない。";
+
+impl RestoreRuntimeSnapshot {
+    fn require_ready(&self) -> Result<(), String> {
+        if matches!(self.decision(), RestoreRuntimeDecision::Ready) {
+            return Ok(());
+        }
+        let mut reasons = Vec::new();
+        if !self.unknown_reasons.is_empty() {
+            reasons.push(
+                "処理の終了を確認できない。未保存の内容を保全し、アプリを再起動してください。",
+            );
+        }
+        for &reason in self.unsaved_reasons.iter().chain(&self.busy_reasons) {
+            let action = match reason {
+                "Unsaved settings" => "未保存の設定がある。変更を残すには設定の「保存」を、変更を取り消すには「キャンセル」を選んでください。",
+                "Color editor draft" => "配色の保存かキャンセルを終えてください。",
+                "Unsaved chat audio" | "Unsaved recording" => "未保存の録音を確認してください。",
+                "Unsaved annotation" => "会話の手書き注釈を確認してください。",
+                "Study answer" | "Study ink" | "Study session" | "Pending study end" => "回答と筆跡を確認し、学習を終了してください。",
+                "Material draft" | "Material source" | "Provided words" | "Replacement phrase" | "Replacement meaning" | "Replacement conditions" => "教材・語彙の編集中の入力を確認し、編集を終えてください。",
+                "Pending settings decision" => "設定の変更を保存するか取り消すか選んでください。",
+                "Shared playback or synthesis active" | "Shared playback or synthesis release pending" | "Speech preview" => "読み上げを閉じ、再生処理の終了を待ってください。",
+                "Recording" | "Chat recording target" | "Recording release or adoption pending" | "Pending recording cancellation" | "Pending audio discard" => "録音を終了し、録音内容を確認してください。",
+                "Chat media editor" | "Chat material editor" | "Chat context editor" | "Pending chat file send" | "Pending chat drop" | "Pending chat deletion" | "Pending chat rename" | "Pending media exit" | "Pending annotation discard" => "会話の添付・編集・確認を終えてください。",
+                "Media preview" | "File preview" => "プレビューを閉じてください。",
+                "Pending import" | "Pending restore" | "Pending backup restore" => "先に開いた取り込み・復元の確認を終えてください。",
+                "Qwen connection editor" => "音声評価の接続設定を閉じてください。",
+                "Volatile Qwen content" | "Volatile Qwen content existed at retirement" => "音声評価の未保存内容を確認してください。",
+                s if s.starts_with("Qwen") || s.starts_with("Audio load") => "音声評価を閉じ、処理の終了を待ってください。",
+                _ => "教材作成・通信などの処理が終わるまで待ってください。",
+            };
+            if !reasons.contains(&action) {
+                reasons.push(action);
+            }
+        }
+        Err(format!("復元できない。{}", reasons.join("\n")))
+    }
+}
+
+fn omissions_text(omissions: &backup::BackupOmissions) -> String {
+    let runtime = match &omissions.runtime {
+        backup::RuntimeObservation::NotObserved {} => "進行中・未保存の件数は未確認。".to_owned(),
+        backup::RuntimeObservation::Observed {
+            unsaved_originals, unsaved_results, active_analysis, active_advice,
+        } => format!(
+            "未保存の原音 {unsaved_originals} 件、未保存の結果 {unsaved_results} 件、解析中 {active_analysis} 件、助言処理中 {active_advice} 件。"
+        ),
+    };
+    let recovery = match &omissions.recovery {
+        backup::RecoveryObservation::NotObserved {} => "復旧候補は未確認。".to_owned(),
+        backup::RecoveryObservation::Observed {
+            coverage,
+            items,
+            diagnostics,
+        } => {
+            let range = match coverage {
+                backup::RecoveryCoverage::Complete => "全件確認",
+                backup::RecoveryCoverage::Partial => "一部のみ確認",
+            };
+            format!(
+                "復旧候補 {} 件、診断 {} 件（{range}）。復旧用データは含まれない。",
+                items.len(),
+                diagnostics.len()
+            )
+        }
+    };
+    format!("バックアップ作成時の未収録範囲\n{runtime}\n{recovery}")
+}
+
 impl WordApp {
+    pub(super) fn export_backup_to(&self, dest: &std::path::Path) -> Result<String, String> {
+        let storage = self.storage.as_ref().ok_or("保存先がありません。")?;
+        #[cfg(feature = "early-trial")]
+        let coverage = {
+            backup::export(&storage.dir, dest, &self.deck, &self.progress)?;
+            "試用版のバックアップに音声履歴は含まれない。".to_owned()
+        };
+        #[cfg(not(feature = "early-trial"))]
+        let coverage = {
+            let report = backup::export_v2(storage, dest, &self.deck, &self.progress)?;
+            format!(
+                "音声履歴は保存済みの分だけを収録した。\n{}",
+                omissions_text(&report.omissions)
+            )
+        };
+        Ok(format!(
+            "バックアップを作成した。\n{coverage}\n{BACKUP_EXCLUSIONS}\n{}",
+            dest.display()
+        ))
+    }
+
+    pub(super) fn prepare_restore_from(&mut self, path: PathBuf) -> Result<(), String> {
+        let prepared = backup::prepare(path)?;
+        #[cfg(not(feature = "early-trial"))]
+        let prepared = prepared.preview(
+            self.storage.as_ref().ok_or("保存先がありません。")?,
+            &self.progress,
+        )?;
+        self.reserve_restore(prepared)
+    }
+
+    fn validate_restore_candidate(&self, prepared: &backup::Prepared) -> Result<(), String> {
+        if self.storage.is_none() {
+            return Err("保存先がありません。".into());
+        }
+        #[cfg(feature = "early-trial")]
+        if !prepared.is_legacy()
+            || prepared.restore_summary().is_some()
+            || prepared.progress.audio_history.is_some()
+            || self.progress.audio_history.is_some()
+        {
+            return Err("試用版では音声履歴のない旧形式のバックアップだけを、音声履歴のない環境に復元できる。".into());
+        }
+        #[cfg(not(feature = "early-trial"))]
+        if prepared.restore_summary().is_none() {
+            return Err("復元前に差分と容量を確認してください。".into());
+        }
+        Ok(())
+    }
+
+    pub(super) fn reserve_restore(&mut self, prepared: backup::Prepared) -> Result<(), String> {
+        let mut stamp = self.observe_restore_runtime();
+        stamp.require_ready()?;
+        self.validate_restore_candidate(&prepared)?;
+        #[cfg(feature = "early-trial")]
+        if self
+            .storage
+            .as_ref()
+            .ok_or("保存先がありません。")?
+            .read_progress()?
+            .audio_history
+            .is_some()
+        {
+            return Err("保存先に音声履歴があるため、試用版では復元できない。".into());
+        }
+        // Exactly our own opening transition may intervene.
+        stamp.evidence.epoch = stamp.evidence.epoch.checked_add(1).ok_or(RESTORE_CHANGED)?;
+        self.restore_runtime_evidence.host_transition();
+        let actual = self.observe_restore_runtime();
+        if !stamp.same_ready_state(&actual) {
+            return Err(RESTORE_CHANGED.into());
+        }
+        self.backup_preview_error = None;
+        self.backup_restore = Some(RestoreReservation {
+            prepared,
+            stamp: actual,
+            invalid: std::cell::OnceCell::new(),
+        });
+        Ok(())
+    }
+
+    pub(super) fn recheck_reserved_restore(&self) -> Result<(), String> {
+        let reservation = self
+            .backup_restore
+            .as_ref()
+            .ok_or("復元対象がありません。")?;
+        if let Some(reason) = reservation.invalid.get() {
+            return Err(reason.clone());
+        }
+        // Only the reservation held by this app may ignore its own occupancy.
+        let actual = self.observe_restore_owners();
+        let result = actual
+            .require_ready()
+            .and_then(|()| self.validate_restore_candidate(&reservation.prepared))
+            .and_then(|()| {
+                reservation
+                    .stamp
+                    .same_ready_state(&actual)
+                    .then_some(())
+                    .ok_or_else(|| RESTORE_CHANGED.to_owned())
+            });
+        if let Err(reason) = result {
+            let reason =
+                format!("{reason}\n再確認にはキャンセルしてバックアップを選び直してください。");
+            return Err(reservation.invalid.get_or_init(|| reason).clone());
+        }
+        Ok(())
+    }
+
     pub(super) fn backup_controls(&mut self, ui: &mut egui::Ui, idle: bool) {
         ui.separator();
         ui.strong("教材・学習記録・録音・筆跡をまとめて退避");
-        ui.small("原本は添付から外したものも含む。実行記録・Codex認証情報・処理待ちの語彙一覧はこのバックアップに含めない。");
-        ui.add_enabled_ui(idle && self.color_editor.is_none(),|ui|ui.horizontal_wrapped(|ui|{
-            if ui.ww_button("媒体を含めてバックアップ").clicked() {
-                if let Some(parent)=rfd::FileDialog::new().pick_folder() {
-                    let dest=parent.join(format!("WordWeave5-backup-{}",chrono::Utc::now().timestamp_millis()));
-                    let result=self.storage.as_ref().ok_or_else(||"保存先がありません。".to_string())
-                        .and_then(|s|backup::export(&s.dir,&dest,&self.deck,&self.progress));
-                    self.notify_result(result
-                        .map(|()| format!("バックアップを作成した：{}", dest.display()))
-                        .map_err(|e| format!("バックアップ未完了。完了マーカーのないフォルダーは復元に使用しない：{e}")));
+        ui.small("原本は添付から外したものも含む。");
+        #[cfg(not(feature = "early-trial"))]
+        ui.small("音声履歴は保存済みの分だけを収録する。");
+        ui.small(BACKUP_EXCLUSIONS);
+        if ui
+            .add_enabled(
+                idle && self.color_editor.is_none(),
+                controls::Button::new("媒体を含めてバックアップ").wrap(),
+            )
+            .clicked()
+        {
+            if let Some(parent) = rfd::FileDialog::new().pick_folder() {
+                let dest = parent.join(format!(
+                    "WordWeave5-backup-{}",
+                    chrono::Utc::now().timestamp_millis()
+                ));
+                self.notify_result(self.export_backup_to(&dest).map_err(|e| {
+                    format!(
+                        "バックアップ未完了。完了マーカーのないフォルダーは復元に使用しない：{e}"
+                    )
+                }));
+                self.notification_open = true;
+            }
+        }
+        let status = self
+            .observe_restore_runtime()
+            .require_ready()
+            .and_then(|()| {
+                self.storage
+                    .as_ref()
+                    .map(|_| ())
+                    .ok_or_else(|| "保存先がありません。".to_owned())
+            });
+        if ui
+            .add_enabled(
+                idle && status.is_ok(),
+                controls::Button::new("媒体付きバックアップを復元").wrap(),
+            )
+            .clicked()
+        {
+            if let Some(path) = rfd::FileDialog::new().pick_folder() {
+                if let Err(error) = self.prepare_restore_from(path) {
+                    self.backup_preview_error = Some(error);
                 }
             }
-            if ui.ww_button("媒体付きバックアップを復元").clicked() {
-                if let Some(path)=rfd::FileDialog::new().pick_folder() {
-                    match backup::prepare(path) {Ok(prepared)=>self.backup_restore=Some(prepared),Err(e)=>self.notify_error(e)}
-                }
-            }
-        }));
+        }
+        if let Err(reason) = status {
+            ui.add(egui::Label::new(reason).wrap());
+        }
     }
+
+    pub(super) fn backup_confirmation_open(&self) -> bool {
+        self.backup_restore.is_some() || self.backup_preview_error.is_some()
+    }
+
+    pub(super) fn cancel_backup_confirmation(&mut self) {
+        self.backup_preview_error = None;
+        if self.backup_restore.take().is_some() {
+            self.restore_runtime_evidence.host_transition();
+        }
+    }
+
     pub(super) fn backup_confirmation(&mut self, ctx: &egui::Context) {
-        let Some(prepared) = &self.backup_restore else {
+        if !self.backup_confirmation_open() {
             return;
-        };
+        }
+        let error = self
+            .backup_preview_error
+            .clone()
+            .or_else(|| self.recheck_reserved_restore().err());
+        let mut cancel = ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
+        if ctx.input(|i| i.viewport().close_requested()) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            cancel = true;
+        }
         let mut commit = false;
-        let mut cancel = false;
-        egui::Window::new("媒体付きバックアップの復元を確認").collapsible(false).show(ctx,|ui|{
-            ux::dialog_body(ui);
-            if self.color_editor.is_some() {
-                ui.label("配色の保存かキャンセルを終えてから復元してください。");
-            }
-            if self.settings_changed() { ui.label("未保存の設定変更も破棄し、バックアップの設定へ戻す。"); }
-            ui.label(format!("教材{}件・会話{}件・原本{}ファイルで、現在の教材と学習記録を置き換える。",prepared.deck.len(),prepared.progress.chats.len(),prepared.media_count()));
-            ui.label("現在の教材・学習記録はbackupsへ退避する。現在の媒体原本は削除しない。Codexへの通信は発生しない。");
-            let restore = ui.add_enabled(self.color_editor.is_none(),
-                crate::app::controls::Button::new("内容を確認して復元する"));
-            let dismiss = ui.ww_button("キャンセル");
-            #[cfg(test)]
-            ctx.data_mut(|data| data.insert_temp(egui::Id::new("backup-confirm-actions"), (restore.rect, dismiss.rect)));
-            commit = restore.clicked();
-            cancel = dismiss.clicked();
+        egui::CentralPanel::default().show(ctx, |ui| {
+            ui.push_id("backup-confirmation", |ui| {
+                // Lay out both actions before the scrollable body, including wrapped text.
+                ui.with_layout(egui::Layout::bottom_up(egui::Align::Center), |ui| {
+                    let dismiss = ui.ww_button("キャンセル");
+                    let restore = ui.add_enabled(
+                        error.is_none(),
+                        controls::Button::new("内容を確認して復元する").wrap(),
+                    );
+                    #[cfg(test)]
+                    ctx.data_mut(|data| {
+                        data.insert_temp(
+                            egui::Id::new("backup-confirm-actions"),
+                            (restore.rect, dismiss.rect),
+                        );
+                        data.insert_temp(
+                            egui::Id::new("backup-confirm-action-ids"),
+                            (restore.id, dismiss.id),
+                        );
+                    });
+                    commit = restore.clicked();
+                    cancel |= dismiss.clicked();
+                    ui.separator();
+                    ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
+                        let epoch = self.backup_restore.as_ref().map(|r| r.stamp.evidence.epoch);
+                        egui::ScrollArea::vertical()
+                            .id_salt(("backup-restore-body", epoch, error.is_some()))
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| {
+                                ui.heading("媒体付きバックアップの復元を確認");
+                                if let Some(error) = &error {
+                                    ui.strong("この状態では復元できない。");
+                                    ui.add(egui::Label::new(error.as_str()).wrap());
+                                } else if let Some(reservation) = &self.backup_restore {
+                                    restore_details(ui, &reservation.prepared);
+                                }
+                            });
+                    });
+                });
+            });
         });
         if cancel {
-            self.backup_restore = None;
+            self.cancel_backup_confirmation();
+            ctx.request_repaint();
+        } else if commit && error.is_none() {
+            self.apply_reserved_restore();
+            ctx.request_repaint();
         }
-        if commit {
-            if self.color_editor.is_some() {
-                self.notify_blocked("配色の保存かキャンセルを終えてから復元してください。");
-                return;
+    }
+
+    fn apply_reserved_restore(&mut self) {
+        // No polling, saving, callbacks or other UI work between recheck and restore.
+        if self.recheck_reserved_restore().is_err() {
+            return;
+        }
+        let reservation = self.backup_restore.take().expect("rechecked reservation");
+        let storage = self.storage.as_ref().expect("rechecked storage");
+        #[cfg(test)]
+        bu_tests::observe_restore_call();
+        #[cfg(feature = "early-trial")]
+        let result = reservation
+            .prepared
+            .restore_trial_v1(storage, &self.progress);
+        #[cfg(not(feature = "early-trial"))]
+        let result = reservation.prepared.restore(storage, &self.progress);
+        self.restore_runtime_evidence.host_transition();
+        match result {
+            Ok((deck, progress)) => {
+                self.deck = deck;
+                self.progress = progress;
+                self.dirty = false;
+                self.fatal = None;
+                self.reset_chat_view_after_restore();
+                self.message = "媒体を含む教材・学習記録を復元した。".into();
             }
-            if let (Some(prepared), Some(storage)) =
-                (self.backup_restore.take(), self.storage.as_ref())
-            {
-                match prepared.restore(storage, &self.progress) {
-                    Ok((deck, progress)) => {
-                        self.deck = deck;
-                        self.progress = progress;
-                        self.dirty = false;
-                        self.fatal = None;
-                        self.reset_chat_view_after_restore();
-                        self.message = "媒体を含む教材・学習記録を復元した。".into();
-                    }
-                    Err(e) => {
-                        if wordweave5::commit::pending(&storage.dir) {
-                            self.fatal =
-                                Some("復元の保存が途中で停止した。再起動で復旧する。".into());
-                        }
-                        self.notify_error(e);
-                    }
+            Err(e) => {
+                if wordweave5::commit::pending(&storage.dir) {
+                    self.fatal = Some("復元の保存が途中で停止した。再起動で復旧する。".into());
                 }
+                self.notify_error(e);
             }
         }
     }
+}
+
+fn restore_details(ui: &mut egui::Ui, prepared: &backup::Prepared) {
+    ui.label(format!(
+        "教材 {} 件・会話 {} 件・原本 {} ファイルで、現在の教材と学習記録を置き換える。",
+        prepared.deck.len(),
+        prepared.progress.chats.len(),
+        prepared.media_count()
+    ));
+    if prepared.is_legacy() {
+        ui.label("音声履歴は含まれない。現在の音声履歴は保持する。");
+    }
+    if let Some(summary) = prepared.restore_summary() {
+        ui.separator();
+        ui.strong("保存先の教材との差分");
+        ui.label(format!("教材の追加 {} 件", summary.added_ids().len()));
+        ui.label(format!("教材の変更 {} 件", summary.changed_ids().len()));
+        ui.label(format!("教材の削除 {} 件", summary.removed_ids().len()));
+        ui.separator();
+        ui.strong("音声履歴と必要容量");
+        ui.label(format!(
+            "音声履歴の追加 {} 件",
+            summary.history_added().len()
+        ));
+        ui.label(format!(
+            "音声履歴の重複 {} 件",
+            summary.history_duplicates().len()
+        ));
+        ui.label(format!(
+            "復元後の音声履歴 {} 件",
+            summary.history_next_count()
+        ));
+        ui.label(format!("うちゴミ箱 {} 件", summary.history_trash_count()));
+        ui.label(format!(
+            "音声履歴の追加容量 {} bytes",
+            summary.history_quota().added_object_bytes
+        ));
+        ui.label(format!(
+            "必要な空き容量の上限 {} bytes",
+            summary.disk_upper_bytes()
+        ));
+        if let Some(omissions) = summary.omissions() {
+            ui.label(
+                "現在とバックアップの音声履歴は全版を保持し、同一の履歴は重複して登録しない。",
+            );
+            ui.separator();
+            ui.label(omissions_text(omissions));
+        }
+    }
+    ui.label(BACKUP_EXCLUSIONS);
+    ui.separator();
+    ui.strong("現在のデータの退避");
+    ui.label("復元前の教材・学習記録と学習記録内の未保存の会話・日本語・教材の下書きを backups に退避する。現在の媒体原本は削除しない。処理の再開や外部への送信は行わない。");
 }
 
 #[cfg(test)]
@@ -2023,7 +2364,7 @@ mod tests {
 
     #[test]
     fn feedback_ui_palette_blocks_media_restore_confirmation_and_pending_restore_blocks_editor() {
-        let (ctx, mut app, root) = fixture();
+        let (_ctx, mut app, root) = fixture();
         let source = app.storage.as_ref().unwrap().dir.clone();
         let destination = root.join("palette-media-restore");
         backup::export(&source, &destination, &app.deck, &app.progress).unwrap();
@@ -2036,11 +2377,10 @@ mod tests {
             rgb: [0, 0, 255],
             depth: 100,
         };
-        app.backup_restore = Some(backup::prepare(destination.clone()).unwrap());
-        confirm(&ctx, &mut app, true);
+        assert!(app.prepare_restore_from(destination.clone()).is_err());
         assert!(
-            app.backup_restore.is_some(),
-            "disabled restore must remain pending"
+            app.backup_restore.is_none(),
+            "color draft prevents reservation"
         );
         assert!(app.color_editor.is_some(), "preview must remain open");
         assert_eq!(serde_json::to_value(&app.progress).unwrap(), before);
@@ -2050,6 +2390,7 @@ mod tests {
             disk_before
         );
         app.cancel_color_editor();
+        app.prepare_restore_from(destination.clone()).unwrap();
         app.begin_color_editor();
         assert!(
             app.color_editor.is_none(),
@@ -2112,7 +2453,7 @@ mod tests {
         app.progress.chats[0].draft = "バックアップ時の会話".into();
         app.progress.study_seconds.insert("2026-09-26".into(), 321);
         app.storage.as_ref().unwrap().save(&app.progress).unwrap();
-        backup::export(&source, &destination, &app.deck, &app.progress).unwrap();
+        app.export_backup_to(&destination).unwrap();
         let saved = app.progress.clone();
         let deck = model::deck_text(&app.deck);
         app.progress.chats[0].draft = "復元直前の未保存会話".into();
@@ -2120,8 +2461,7 @@ mod tests {
         app.begin_settings_edit();
         app.settings_editor.draft.minutes = 23;
         let before = serde_json::to_value(&app.progress).unwrap();
-        app.backup_restore = Some(backup::prepare(destination.clone()).unwrap());
-        confirm(&ctx, &mut app, false);
+        assert!(app.prepare_restore_from(destination.clone()).is_err());
         assert!(app.backup_restore.is_none());
         assert_eq!(serde_json::to_value(&app.progress).unwrap(), before);
         assert_eq!(app.settings_editor.draft.minutes, 23);
@@ -2136,7 +2476,13 @@ mod tests {
             7
         );
 
-        app.backup_restore = Some(backup::prepare(destination.clone()).unwrap());
+        app.cancel_settings(&ctx);
+        assert_eq!(serde_json::to_value(&app.progress).unwrap(), before);
+        app.prepare_restore_from(destination.clone()).unwrap();
+        confirm(&ctx, &mut app, false);
+        assert!(app.backup_restore.is_none());
+        assert_eq!(serde_json::to_value(&app.progress).unwrap(), before);
+        app.prepare_restore_from(destination.clone()).unwrap();
         confirm(&ctx, &mut app, true);
         assert!(app.backup_restore.is_none());
         assert_eq!(
@@ -4047,3 +4393,6 @@ mod h_a_acceptance_tests {
         }
     }
 }
+
+#[cfg(test)]
+mod bu_tests;

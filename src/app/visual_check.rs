@@ -918,6 +918,20 @@ pub(crate) fn run() -> eframe::Result<()> {
             } else {
                 cc.egui_ctx.set_zoom_factor(if small { 1.6 } else { 0.8 });
             }
+            if args.iter().any(|s| s == "--backup-restore") {
+                let backup = root.join("backup");
+                app.progress
+                    .chats
+                    .push(wordweave5::chat::Conversation::new());
+                app.storage
+                    .as_ref()
+                    .expect("synthetic store")
+                    .save(&app.progress)
+                    .expect("seed synthetic progress");
+                app.export_backup_to(&backup).expect("synthetic export");
+                app.prepare_restore_from(backup)
+                    .expect("synthetic restore preview");
+            }
             Ok(Box::new(Capture {
                 app,
                 output,
@@ -1028,6 +1042,10 @@ struct MediaResizeCheck {
 
 impl eframe::App for Capture {
     fn raw_input_hook(&mut self, ctx: &egui::Context, input: &mut egui::RawInput) {
+        if self.app.backup_restore.is_some() {
+            eframe::App::raw_input_hook(&mut self.app, ctx, input);
+            return;
+        }
         self.app.settings_zoom_input(ctx, input);
         if self.material_scroll && (self.frames == 8 || self.frames == 12) {
             let rect = if self.app.page == Page::Deck {
@@ -1458,6 +1476,9 @@ impl eframe::App for Capture {
                 if self.media_check {
                     self.app.annotation = Default::default();
                     self.app.exit_media_requested = false;
+                }
+                if self.app.backup_confirmation_open() {
+                    self.app.cancel_backup_confirmation();
                 }
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             }

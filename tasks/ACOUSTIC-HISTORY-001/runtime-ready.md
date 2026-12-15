@@ -104,18 +104,20 @@ fn retire_speaker(&self, owner: u64, id: &SpeakerIdentity);
 
 ## 第2段階への接点　AH-AC16
 
-担当は `src/backup.rs` → `app/backup_ui.rs` → `app.rs` である。lib追加は `Prepared::is_legacy(&self) -> bool` がprivateな `source.is_legacy()` を返す読取口に限る。v2にも履歴なしの形式があり、Progressやsummaryの有無だけでv1と判断できない。下表はビルド時の `feature = "early-trial"` で分ける。同featureの通常constructorからも試用制約を迂回させない。
+画面には `Prepared::is_legacy(&self) -> bool` で選択元の検証済み形式を伝える。v2にも履歴なしの形式があり、Progressやsummaryの有無だけでv1と判断できない。下表はビルド時の `feature = "early-trial"` で分ける。同featureの通常constructorからも試用制約を迂回させない。
 
 | 構成 | export | 予約成立条件と適用 |
 | --- | --- | --- |
 | 通常版 | `backup::export_v2(storage, dest, &deck, &progress)` と `ExportV2Report.omissions` | v1/v2とも `Prepared::preview(storage, &progress)` に成功しsummaryがあるものだけを予約する。適用はPのsource/target再読、seal/CAS、退避、intent、metadata確認を通す。preview失敗を直接復元へ回さない |
-| early-trial | 従来のv1 `backup::export` と既存の履歴拒否 | `backup::prepare` 後に検証済みv1、入力・現在とも履歴なし、未previewを要求する。既存の教材・会話・原本件数と置換/退避の確認後だけ同じPreparedを従来のv1直接復元へ渡す。履歴の有無を問わずv2を拒否し、履歴付きv1も拒否する。previewは呼ばない。両形式を容量照会前に拒否する既存のpv16を維持する |
+| early-trial | 従来のv1 `backup::export` と既存の履歴拒否 | `backup::prepare` 後に検証済みv1、入力・現在とも履歴なし、未previewを要求する。既存の教材・会話・原本件数と置換/退避の確認後だけ同じPreparedを試用画面専用の `restore_trial_v1` へ渡す。履歴の有無を問わずv2を拒否し、履歴付きv1も拒否する。previewは呼ばない。両形式を容量照会前に拒否する既存のpv16を維持する |
+
+**試用画面の追補（BU06、BU17–23）**　選択後の入力差替えと、メモリに反映されていない保存先の履歴を検出する。予約時には復旧を伴わない `Storage::read_progress` でも履歴なしを確認する。適用時には書込み権を一度だけ取得し、`backup/restore_prepare.rs` で選択時の内容と公開フィールドを再照合する。`backup.rs` で現在の保存状態を再読し、履歴があれば退避前に拒否する。退避、原本の確認とコピー、`commit.rs` での保存完了まで同じ書込み権を保つ。更新記録の発行前にも旧値・候補のどちらかに履歴があれば拒否する。汎用のv1復元は既存の保存先の履歴を保持する。外部からの強制変更を退避後に検出した場合、作成済みの退避や原本は消さない。
 
 1. 履歴は保存確定済み、非履歴値は既存candidateの範囲である。進行中/未保存の音声履歴、処理そのもの、資格情報等の未収録範囲を示す。通常版の `RuntimeObservation::NotObserved` は件数未確認と明示し、0件や観測済みに変換しない。現hostの観測結果とbackup内情報は分ける。既存exportの制限を保ち、復元Readyを得るためにexportから自動保存・停止しない。
 2. `WordApp::reserve_restore(&mut self, prepared: backup::Prepared) -> Result<(), String>` がReadyを確認し、表の予約成立条件を検査して前後の観測を照合する。失敗/衝突時は理由だけを表示し適用不可とする。成功時のみ `backup_restore: Option<RestoreReservation>` に非Cloneの当該Preparedとprivate stampを一体で保持する。stampは予約開始で進めたepoch、scope、全ownerの識別子と世代・状態、共用媒体世代、I6接続状態を含む。予約作成直後に復元を実行しない。
 3. 通常観測は予約ありを必ずBlockedとする。`recheck_reserved_restore(&self) -> Result<(), String>` だけがselfに現存する同一予約自身の占有を除外して観測し、他の理由なし、同一stamp、表の当該構成の条件を要求する。呼出側が任意の予約を無視できるboolを渡さない。確認の有効化時とクリック/keyboard受理直後の両方で検査する。変化が一度でもあれば予約を失効させ、元の件数に戻っても再選択と当該構成の確認のやり直しが必要である。再びReadyになっただけでは自動実行しない。
 4. `update_ui` は予約中、通常の `tick`（20秒自動保存、pending採用、batch開始を含む）や背面window、ショートカット、native drop、zoom入力を動かさない。予約画面と取消し/閉鎖だけを処理してreturnする。`raw_input_hook` も対象である。予約作成frameも残りの画面処理へ進めず、確認は次の描画から行う。予期しない実ownerが現れれば適用を拒否し、予約を失効して通常の処理へ戻れるようにする。取消しは予約だけを消費する。未確認の処理を保留したまま適用しない。
-5. 最終再確認→予約take→同じPreparedの同期 `restore(storage, &progress)` を同じ排他的なUI呼出しで直結する。間にpoll、通知、保存、callback、非同期待機を挟まない。成功時だけ返却deck/Progressを採用し、既存のdirty/fatal処理と `reset_chat_view_after_restore` を行う。失敗時は記憶中の値を残し、pendingが残れば既存fatalと再起動復旧へ渡す。予約は使い切りである。確認前・取消し・再確認拒否はwriter 0、全復元経路はengine/POST 0である。
+5. 最終再確認、予約の取出し、同じPreparedの同期適用（通常版は `restore`、試用版は `restore_trial_v1`）を同じ排他的なUI呼出しで直結する。間にpoll、通知、保存、callback、非同期待機を挟まない。成功時だけ返却deck/Progressを採用し、既存のdirty/fatal処理と `reset_chat_view_after_restore` を行う。失敗時は記憶中の値を残し、pendingが残れば既存fatalと再起動復旧へ渡す。予約は使い切りである。確認前・取消し・再確認拒否はwriter 0、全復元経路はengine/POST 0である。
 6. 通常版は `restore_summary()` の教材追加/変更/削除、履歴追加・重複・trash・必要容量、未収録情報を日本語で示す。通常版の旧形式は「音声履歴は含まれない。現在の音声履歴は保持する」とする。両構成とも既存 `Button` / `UiControls` で可視字形を両軸中央に保つ。本文を縦スクロールし、狭幅では件数を縦積み、折返し後の高さを確保して確認/取消しを画面内に残す。disabledの理由を本文で読めるようにする。長い日本語、大きい件数、標準と拡大、focus/keyboard、raw button迂回を検査する。実画面/DPI、IME・支援技術は別受入である。
 
 ## 独立作者への移管

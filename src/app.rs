@@ -245,11 +245,11 @@ pub(crate) mod early_trial_startup_tests {
             app.progress.chats.push(wordweave5::chat::Conversation::new()); app.progress.chats[0].draft = "保存済みの合成会話".into(); app.persist(); assert_no_history(&app);
             let backup = base.join("explicit-backup"); wordweave5::backup::export(&trial, &backup, &app.deck, &app.progress).unwrap();
             app.progress.chats[0].draft = "現在の未保存会話".into(); let memory = serde_json::to_value(&app.progress).unwrap(); let before = ledger(base);
-            app.backup_restore = Some(wordweave5::backup::prepare(backup.clone()).unwrap());
+            app.prepare_restore_from(backup.clone()).unwrap();
             draw(&ctx, &mut app, TestUi::Backup, vec![], vec![]);
             assert_eq!(ledger(base), before); assert_eq!(serde_json::to_value(&app.progress).unwrap(), memory);
             click(&ctx, &mut app, TestUi::Backup, "キャンセル"); assert!(app.backup_restore.is_none()); assert_eq!(ledger(base), before); assert_eq!(serde_json::to_value(&app.progress).unwrap(), memory);
-            app.backup_restore = Some(wordweave5::backup::prepare(backup).unwrap());
+            app.prepare_restore_from(backup).unwrap();
             click(&ctx, &mut app, TestUi::Backup, "内容を確認して復元する");
             assert!(app.backup_restore.is_none()); assert_eq!(app.progress.chats[0].draft, "保存済みの合成会話"); assert_no_history(&app); assert_eq!(watch.calls(), 0); drop(app);
         });
@@ -748,7 +748,8 @@ pub struct WordApp {
     file_preview: Option<(String, String, bool)>,
     run_history_open: bool,
     run_records: Vec<wordweave5::run_journal::RunRecord>,
-    backup_restore: Option<wordweave5::backup::Prepared>,
+    backup_restore: Option<backup_ui::RestoreReservation>,
+    backup_preview_error: Option<String>,
     unsaved_chat_audio: Option<(String, Vec<u8>)>,
     discard_audio_confirm: bool,
     discard_annotation_confirm: bool,
@@ -1102,6 +1103,7 @@ impl WordApp {
             run_history_open: false,
             run_records: Vec::new(),
             backup_restore: None,
+            backup_preview_error: None,
             unsaved_chat_audio: None,
             discard_audio_confirm: false,
             discard_annotation_confirm: false,
@@ -3045,6 +3047,10 @@ impl WordApp {
         }
     }
     fn update_ui(&mut self, ctx: &egui::Context) {
+        if self.backup_confirmation_open() {
+            self.backup_confirmation(ctx);
+            return;
+        }
         self.speaker.collect_retired();
         self.note_qwen_host_coverage();
         self.restore_runtime_evidence.collect_finished();
@@ -3112,7 +3118,6 @@ impl WordApp {
         let modal_open = self.qwen_dialog.is_some()
             || self.pending_import.is_some()
             || self.pending_restore.is_some()
-            || self.backup_restore.is_some()
             || self.settings_editor.leave.is_some()
             || self
                 .color_editor
@@ -3153,12 +3158,16 @@ impl WordApp {
             });
             });
         });
+        if self.backup_confirmation_open() {
+            // Opening the picker cannot also accept the resulting preview.
+            ctx.request_repaint();
+            return;
+        }
         self.confirmations(ctx);
         self.guard_settings_navigation(ctx);
         self.notification_window(ctx);
         self.version_dialog(ctx);
         self.run_history(ctx);
-        self.backup_confirmation(ctx);
         self.conversation_trash_windows(ctx);
         self.recording_cancel_dialog(ctx);
         let media_idle = self.pending.is_none()
@@ -3181,7 +3190,21 @@ impl WordApp {
 }
 impl eframe::App for WordApp {
     fn raw_input_hook(&mut self, ctx: &egui::Context, input: &mut egui::RawInput) {
-        if self.qwen_dialog.is_none() && self.qwen_settings.is_none() {
+        if self.backup_confirmation_open() {
+            input.dropped_files.clear();
+            input.hovered_files.clear();
+            input.events.retain(|event| match event {
+                egui::Event::Zoom(_) => false,
+                egui::Event::MouseWheel { modifiers, .. } => !modifiers.ctrl && !modifiers.command,
+                egui::Event::Key { key, modifiers, .. } if modifiers.ctrl || modifiers.command => {
+                    !matches!(
+                        key,
+                        egui::Key::Plus | egui::Key::Equals | egui::Key::Minus | egui::Key::Num0
+                    )
+                }
+                _ => true,
+            });
+        } else if self.qwen_dialog.is_none() && self.qwen_settings.is_none() {
             self.settings_zoom_input(ctx, input);
         }
     }
