@@ -159,6 +159,97 @@ pub fn sha256(_bytes: &[u8]) -> Result<String, String> {
     Err("媒体保存はWindows専用です。".into())
 }
 
+/// Stream the running host image without holding a copy of the executable.
+#[cfg(all(windows, not(feature = "early-trial")))]
+pub(crate) fn sha256_stream(
+    input: &mut impl Read,
+    mut proceed: impl FnMut() -> bool,
+) -> Result<String, String> {
+    use std::{ffi::c_void, ptr};
+    type Handle = *mut c_void;
+    #[link(name = "bcrypt")]
+    extern "system" {
+        fn BCryptOpenAlgorithmProvider(
+            handle: *mut Handle,
+            algorithm: *const u16,
+            provider: *const u16,
+            flags: u32,
+        ) -> i32;
+        fn BCryptCreateHash(
+            provider: Handle,
+            hash: *mut Handle,
+            object: *mut u8,
+            size: u32,
+            secret: *const u8,
+            secret_size: u32,
+            flags: u32,
+        ) -> i32;
+        fn BCryptHashData(hash: Handle, input: *const u8, size: u32, flags: u32) -> i32;
+        fn BCryptFinishHash(hash: Handle, output: *mut u8, size: u32, flags: u32) -> i32;
+        fn BCryptDestroyHash(hash: Handle) -> i32;
+        fn BCryptCloseAlgorithmProvider(handle: Handle, flags: u32) -> i32;
+    }
+    struct Provider(Handle);
+    struct Hash(Handle);
+    impl Drop for Provider {
+        fn drop(&mut self) {
+            // SAFETY: Only constructed for an opened provider, after all hashes drop.
+            unsafe { BCryptCloseAlgorithmProvider(self.0, 0) };
+        }
+    }
+    impl Drop for Hash {
+        fn drop(&mut self) {
+            // SAFETY: Owns one CNG-allocated hash object.
+            unsafe { BCryptDestroyHash(self.0) };
+        }
+    }
+    fn check(status: i32) -> Result<(), String> {
+        if status < 0 {
+            return Err("SHA-256を計算できません。".into());
+        }
+        Ok(())
+    }
+    let name: Vec<u16> = "SHA256\0".encode_utf16().collect();
+    let mut algorithm = ptr::null_mut();
+    // SAFETY: NUL-terminated algorithm name. CNG allocates and owns the object
+    // buffer until BCryptDestroyHash, with no secret for an unkeyed digest.
+    check(unsafe { BCryptOpenAlgorithmProvider(&mut algorithm, name.as_ptr(), ptr::null(), 0) })?;
+    let provider = Provider(algorithm);
+    let mut handle = ptr::null_mut();
+    check(unsafe {
+        BCryptCreateHash(
+            provider.0,
+            &mut handle,
+            ptr::null_mut(),
+            0,
+            ptr::null(),
+            0,
+            0,
+        )
+    })?;
+    let hash = Hash(handle);
+    let mut chunk = [0_u8; 64 * 1024];
+    loop {
+        if !proceed() {
+            return Err("SHA-256の計算を中止しました。".into());
+        }
+        let n = match input.read(&mut chunk) {
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            result => result.map_err(|e| e.to_string())?,
+        };
+        if n == 0 {
+            break;
+        }
+        let data = &chunk[..n];
+        // SAFETY: A live hash and an initialized slice bounded by the chunk size.
+        check(unsafe { BCryptHashData(hash.0, data.as_ptr(), data.len() as u32, 0) })?;
+    }
+    let mut output = [0_u8; 32];
+    // SAFETY: SHA-256 has a fixed 32-byte output.
+    check(unsafe { BCryptFinishHash(hash.0, output.as_mut_ptr(), 32, 0) })?;
+    Ok(output.iter().map(|b| format!("{b:02x}")).collect())
+}
+
 pub struct AssetStore {
     root: PathBuf,
 }
@@ -258,16 +349,28 @@ impl AssetStore {
         no_link(&self.root)?;
         let path = self.root.join(reference.filename());
         no_link(&path)?;
-        let f = fs::File::open(path).map_err(|e| e.to_string())?;
+        let mut f = fs::File::open(path).map_err(|e| e.to_string())?;
         if f.metadata().map_err(|e| e.to_string())?.len() != reference.bytes {
             return Err("媒体のサイズが一致しません。".into());
         }
+        // validate() bounds this length to MAX_ASSET_BYTES. Avoid geometric
+        // growth (and overlapping old/new allocations) during history scans.
+        let len = reference.bytes as usize;
         let mut bytes = Vec::new();
-        f.take(MAX_ASSET_BYTES as u64 + 1)
-            .read_to_end(&mut bytes)
-            .map_err(|e| e.to_string())?;
+        bytes.try_reserve_exact(len).map_err(|e| e.to_string())?;
+        if bytes.capacity() > MAX_ASSET_BYTES {
+            return Err("媒体の形式が不正、または12MiBを超えています。".into());
+        }
+        bytes.resize(len, 0);
+        if let Err(err) = f.read_exact(&mut bytes) {
+            return Err(if err.kind() == std::io::ErrorKind::UnexpectedEof {
+                "媒体の破損を検出しました。原本を上書きしません。".into()
+            } else {
+                err.to_string()
+            });
+        }
         check_format(reference.kind, &bytes)?;
-        if bytes.len() as u64 != reference.bytes || sha256(&bytes)? != reference.id {
+        if f.read(&mut [0]).map_err(|e| e.to_string())? != 0 || sha256(&bytes)? != reference.id {
             return Err("媒体の破損を検出しました。原本を上書きしません。".into());
         }
         Ok(bytes)

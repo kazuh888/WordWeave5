@@ -1,5 +1,5 @@
-//! Save-only operations for a single host-owned job. No decoder, analysis or
-//! transport is started by retries, recovery or interruption resolution.
+//! Persistence and local analysis for a single host-owned job. Retries,
+//! recovery and interruption resolution never start a decoder or an engine.
 
 use std::{
     fs,
@@ -20,6 +20,14 @@ use super::{
 use crate::store::{HistoryCommitOutcome, ProgressHistoryHead};
 use qwen_audio::AudioInput;
 
+mod local;
+pub use local::{
+    measure_local, JobControl, LocalCompletion, LocalFailure, LocalStop, StartedLocal,
+};
+
+#[cfg(test)]
+mod local_tests;
+
 #[cfg(test)]
 #[path = "jobs_tests.rs"]
 mod jobs_tests;
@@ -30,7 +38,8 @@ struct TestFaults;
 #[cfg(test)]
 impl HistoryFaults for TestFaults {
     fn check(&self, point: HistoryCheckpoint) -> Result<(), HistoryError> {
-        jobs_tests::history_checkpoint(point)
+        jobs_tests::history_checkpoint(point)?;
+        local_tests::history_checkpoint(point)
     }
 }
 
@@ -40,7 +49,8 @@ impl crate::store::ProgressFaults for TestFaults {
         &self,
         point: crate::store::ProgressCheckpoint,
     ) -> Result<(), crate::store::ProgressFaultError> {
-        jobs_tests::progress_checkpoint(point)
+        jobs_tests::progress_checkpoint(point)?;
+        local_tests::progress_checkpoint(point)
     }
 }
 
@@ -64,6 +74,10 @@ fn ids() -> Result<(TrialId, OperationId), HistoryError> {
 }
 
 fn recorded_now() -> RecordedAt {
+    #[cfg(test)]
+    if let Some(now) = local_tests::test_now() {
+        return now;
+    }
     #[cfg(test)]
     if let Some(now) = jobs_tests::test_now() {
         return now;
@@ -772,6 +786,8 @@ impl HistoryWorker {
     ) -> Result<PersistOutcome, HistoryError> {
         #[cfg(test)]
         jobs_tests::worker_checkpoint(jobs_tests::WorkerPoint::BeforeReadback)?;
+        #[cfg(test)]
+        local_tests::worker_checkpoint(jobs_tests::WorkerPoint::BeforeReadback)?;
         let mutation = attempt.request.mutation();
         related(
             committed.operation == attempt.operation
@@ -841,6 +857,8 @@ impl HistoryWorker {
         conflict(self.current()?.as_ref() == Some(saved.root()))?;
         #[cfg(test)]
         jobs_tests::worker_checkpoint(jobs_tests::WorkerPoint::AfterReadback)?;
+        #[cfg(test)]
+        local_tests::worker_checkpoint(jobs_tests::WorkerPoint::AfterReadback)?;
         Ok(if already_terminal {
             PersistOutcome::AlreadyTerminal(saved)
         } else {
