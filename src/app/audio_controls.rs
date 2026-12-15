@@ -441,12 +441,17 @@ impl WordApp {
     }
 
     pub(super) fn stop_speech(&mut self) -> bool {
-        match self.speaker.stop() {
+        match self
+            .speaker
+            .stop()
+            .and_then(|()| self.speaker.release_current())
+        {
             Ok(()) => {
                 if let Some(operation) = self.speech_operation.take() {
                     operation.event(DiagnosticStage::Play, DiagnosticEvent::Stopped);
                 }
                 self.speech_visible = false;
+                self.settings_editor.preview_speech = false;
                 self.speech_selected = None;
                 true
             }
@@ -511,6 +516,7 @@ impl WordApp {
         };
         if !snapshot.loaded {
             self.speech_visible = false;
+            self.settings_editor.preview_speech = false;
             return;
         }
         if snapshot.loading || snapshot.playing {
@@ -658,8 +664,10 @@ impl WordApp {
     }
 
     pub(super) fn cancel_recording(&mut self) {
-        if let Some(recorder) = self.recorder.take() {
+        if let Some((key, recorder)) = self.take_host_recording() {
             recorder.cancel();
+            self.restore_runtime_evidence
+                .note_host_recorder(&key, backup_ui::RecorderDisposition::Discarded);
         }
         if let Some(operation) = self.recording_operation.take() {
             operation.event(DiagnosticStage::Record, DiagnosticEvent::Cancelled);

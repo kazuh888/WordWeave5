@@ -112,8 +112,8 @@ use std::{
 mod speech;
 pub use speech::{PlaybackSnapshot, Speaker};
 pub(crate) use speech::{
-    SpeakerAttempt, SpeakerHandler, SpeakerIdentity, SpeakerObservation, SpeakerPlayer,
-    SpeakerStart, SpeakerStop, SpeakerWitness,
+    SharedSpeakerObservation, SpeakerAttempt, SpeakerHandler, SpeakerIdentity, SpeakerObservation,
+    SpeakerPlayer, SpeakerStart, SpeakerStop, SpeakerWitness,
 };
 
 #[cfg(test)]

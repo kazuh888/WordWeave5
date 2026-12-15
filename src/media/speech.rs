@@ -114,9 +114,32 @@ fn wav_stream(wav: &[u8]) -> Result<IRandomAccessStream, String> {
     stream.cast().map_err(native_error)
 }
 
-struct PendingSpeech {
+trait SynthesisOperation {
+    fn status(&self) -> Result<AsyncStatus, String>;
+    fn cancel(&self) -> Result<(), String>;
+    fn player(&self) -> Result<PlayerBackend, String>;
+}
+
+struct NativeSynthesis {
     _synthesizer: SpeechSynthesizer,
     operation: IAsyncOperation<SpeechSynthesisStream>,
+}
+impl SynthesisOperation for NativeSynthesis {
+    fn status(&self) -> Result<AsyncStatus, String> {
+        self.operation.Status().map_err(native_error)
+    }
+    fn cancel(&self) -> Result<(), String> {
+        self.operation.Cancel().map_err(native_error)
+    }
+    fn player(&self) -> Result<PlayerBackend, String> {
+        let stream = self.operation.GetResults().map_err(native_error)?;
+        let content_type = stream.ContentType().map_err(native_error)?;
+        PlayerBackend::native(stream.cast().map_err(native_error)?, content_type)
+    }
+}
+
+struct PendingSpeech {
+    operation: Box<dyn SynthesisOperation>,
     rate: f64,
     play_when_ready: bool,
 }
@@ -246,6 +269,7 @@ impl SpeakerAttempt {
         let _operation = SpeakerOperation(Some(self.witness()));
         // Qwen only plays the original WAV. No voice enumeration is needed.
         let mut speaker = Speaker {
+            shared: None,
             volume: 0.5,
             repeat: false,
             engine: None,
@@ -253,21 +277,21 @@ impl SpeakerAttempt {
             voices: Vec::new(),
         };
         let result = speaker.load_wav(wav, rate, create, Some(self.witness()));
-        if result.is_err() {
-            drop(speaker.engine.take());
-        }
+        self.finish_start(result.is_ok());
+        result.map(|()| speaker)
+    }
+    fn finish_start(&self, started: bool) {
         self.0.note(|p| {
             if p.player == SpeakerPlayer::Pending {
                 p.player = SpeakerPlayer::NotCreated;
                 p.refs_released = true;
             }
-            p.start = if result.is_ok() {
+            p.start = if started {
                 SpeakerStart::Started
             } else {
                 SpeakerStart::Failed
             };
         });
-        result.map(|()| speaker)
     }
 }
 
@@ -557,7 +581,69 @@ impl Drop for SpeechPlayback {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct SharedSpeakerObservation {
+    pub(crate) epoch: u64,
+    pub(crate) active: bool,
+    pub(crate) retiring: bool,
+    pub(crate) lost: bool,
+}
+#[derive(Default)]
+struct SharedSpeech {
+    epoch: u64,
+    lost: bool,
+    // A started player stays here from before configuration until Close,
+    // release of all backend references and release of its own handler.
+    players: Vec<SpeakerWitness>,
+    retired: Vec<Box<dyn SynthesisOperation>>,
+}
+impl SharedSpeech {
+    fn advance(&mut self) {
+        self.epoch = self.epoch.saturating_add(1);
+        self.lost |= self.epoch == u64::MAX;
+    }
+    fn retire(&mut self, operation: Box<dyn SynthesisOperation>) -> Result<(), String> {
+        self.advance();
+        self.retired.push(operation);
+        // Keep custody even if Cancel fails or unwinds.
+        let result = self.retired.last().unwrap().cancel();
+        self.lost |= result.is_err();
+        result
+    }
+}
+fn synthesis_finished(operation: &dyn SynthesisOperation) -> Result<bool, String> {
+    match operation.status()? {
+        AsyncStatus::Started => Ok(false),
+        AsyncStatus::Completed | AsyncStatus::Canceled | AsyncStatus::Error => Ok(true),
+        _ => Err("音声合成の終了状態を確認できません。".into()),
+    }
+}
+
+impl SpeakerObservation {
+    fn failed(self) -> bool {
+        self.lost || self.stop == SpeakerStop::Failed || self.player == SpeakerPlayer::CloseFailed
+    }
+    fn released(self) -> bool {
+        self.refs_released
+            && self.handler != SpeakerHandler::Held
+            && match self.start {
+                SpeakerStart::Failed => {
+                    self.player == SpeakerPlayer::Closed
+                        || (self.player == SpeakerPlayer::NotCreated
+                            && self.handler == SpeakerHandler::NotInstalled)
+                }
+                SpeakerStart::Started => {
+                    self.stop == SpeakerStop::Succeeded
+                        && self.player == SpeakerPlayer::Closed
+                        && self.handler == SpeakerHandler::Released
+                }
+                SpeakerStart::Pending => false,
+            }
+    }
+}
+
 pub struct Speaker {
+    shared: Option<SharedSpeech>,
     volume: f64,
     repeat: bool,
     engine: Option<SpeechPlayback>,
@@ -565,6 +651,92 @@ pub struct Speaker {
     pub voices: Vec<(String, String)>,
 }
 impl Speaker {
+    pub(crate) fn restore_observation(&self) -> SharedSpeakerObservation {
+        let active = self.engine.is_some() || self.pending.is_some();
+        let Some(shared) = self.shared.as_ref() else {
+            return SharedSpeakerObservation {
+                epoch: 0,
+                active,
+                retiring: false,
+                lost: true,
+            };
+        };
+        let current = self.engine.as_ref().and_then(|p| p.witness.as_ref());
+        let mut found = false;
+        let mut lost = shared.lost
+            || shared.epoch == u64::MAX
+            || (self.engine.is_some() && self.pending.is_some());
+        let mut retiring = !shared.retired.is_empty();
+        for witness in &shared.players {
+            let o = witness.observation();
+            lost |= o.failed();
+            if current.is_some_and(|w| w.identity == witness.identity) {
+                lost |= found
+                    || o.start != SpeakerStart::Started
+                    || o.player != SpeakerPlayer::Held
+                    || o.refs_released;
+                found = true;
+            } else {
+                retiring = true;
+                lost |= o.start == SpeakerStart::Pending
+                    || o.player == SpeakerPlayer::Held
+                    || (o.start == SpeakerStart::Started && o.stop != SpeakerStop::Succeeded);
+            }
+        }
+        lost |= found != self.engine.is_some();
+        SharedSpeakerObservation {
+            epoch: shared.epoch,
+            active,
+            retiring,
+            lost,
+        }
+    }
+
+    pub(crate) fn collect_retired(&mut self) {
+        let Some(shared) = &mut self.shared else {
+            return;
+        };
+        let mut i = 0;
+        while i < shared.retired.len() {
+            match synthesis_finished(&*shared.retired[i]) {
+                Ok(true) => {
+                    // Retired synthesis never supplies a player, even on Completed.
+                    drop(shared.retired.swap_remove(i));
+                    shared.advance();
+                    continue;
+                }
+                Ok(false) => {}
+                Err(_) => shared.lost = true,
+            }
+            i += 1;
+        }
+        let mut i = 0;
+        while i < shared.players.len() {
+            let o = shared.players[i].observation();
+            shared.lost |= o.failed();
+            if o.released() {
+                shared.players.swap_remove(i);
+                shared.advance();
+            } else {
+                i += 1;
+            }
+        }
+    }
+
+    pub(crate) fn release_current(&mut self) -> Result<(), String> {
+        if let Some(mut engine) = self.engine.take() {
+            if let Some(shared) = &mut self.shared {
+                shared.advance();
+                shared.lost |= engine.witness.as_ref().is_none_or(|w| {
+                    !shared.players.iter().any(|p| p.identity == w.identity)
+                        || w.observation().stop != SpeakerStop::Succeeded
+                });
+            }
+            engine.release()?;
+        }
+        Ok(())
+    }
+
     pub fn new() -> Self {
         let voices = SpeechSynthesizer::AllVoices()
             .map(|voices| {
@@ -584,6 +756,7 @@ impl Speaker {
             repeat: false,
             engine: None,
             pending: None,
+            shared: Some(SharedSpeech::default()),
             voices,
         }
     }
@@ -625,10 +798,33 @@ impl Speaker {
         let operation = synthesizer
             .SynthesizeTextToStreamAsync(&HSTRING::from(text))
             .map_err(native_error)?;
-        self.stop()?;
-        self.engine = None;
+        self.begin_synthesis(
+            Box::new(NativeSynthesis {
+                _synthesizer: synthesizer,
+                operation,
+            }),
+            rate,
+        )
+    }
+
+    fn begin_synthesis(
+        &mut self,
+        operation: Box<dyn SynthesisOperation>,
+        rate: f64,
+    ) -> Result<(), String> {
+        // The new operation is already running when we try to stop the old one.
+        let shared = self.shared.as_mut().expect("shared synthesis");
+        shared.advance();
+        shared.retired.push(operation);
+        let index = shared.retired.len() - 1;
+        let stopped = self.stop().and_then(|()| self.release_current());
+        let shared = self.shared.as_mut().unwrap();
+        let operation = shared.retired.swap_remove(index);
+        if let Err(error) = stopped {
+            let _ = shared.retire(operation);
+            return Err(error);
+        }
         self.pending = Some(PendingSpeech {
-            _synthesizer: synthesizer,
             operation,
             rate,
             play_when_ready: true,
@@ -637,6 +833,9 @@ impl Speaker {
     }
 
     pub(crate) fn tracked_identity(&self) -> Option<SpeakerIdentity> {
+        if self.shared.is_some() {
+            return None;
+        }
         self.engine
             .as_ref()?
             .witness
@@ -681,37 +880,67 @@ impl Speaker {
         self.ensure_reusable()?;
         let rate = validate_playback_rate(rate)?;
         validate_wav(wav)?;
-        let playback = SpeechPlayback::new(create()?, rate, self.volume, self.repeat, witness)?;
-        self.stop()?;
-        self.pending = None;
-        self.engine = Some(playback);
-        self.engine.as_mut().unwrap().player().play()
+        self.install_playback(rate, true, create, witness)
+    }
+
+    fn install_playback(
+        &mut self,
+        rate: f64,
+        play: bool,
+        create: impl FnOnce() -> Result<PlayerBackend, String>,
+        witness: Option<SpeakerWitness>,
+    ) -> Result<(), String> {
+        let attempt = self.shared.as_mut().map(|shared| {
+            let attempt = SpeakerAttempt::new();
+            shared.advance();
+            shared.players.push(attempt.witness());
+            attempt
+        });
+        let witness = attempt.as_ref().map(SpeakerAttempt::witness).or(witness);
+        let _operation = SpeakerOperation(witness.clone());
+        let result = (|| {
+            let mut playback =
+                SpeechPlayback::new(create()?, rate, self.volume, self.repeat, witness)?;
+            self.stop()?;
+            self.release_current()?;
+            // On Play failure only this local player is released by Drop.
+            if play {
+                playback.player().play()?;
+            }
+            self.engine = Some(playback);
+            Ok(())
+        })();
+        if let Some(attempt) = attempt {
+            attempt.finish_start(result.is_ok());
+            if result.is_err() {
+                self.shared.as_mut().unwrap().advance();
+            }
+        }
+        result
     }
 
     fn poll(&mut self) -> Result<(), String> {
-        let Some(pending) = self.pending.take() else {
+        let Some(pending) = self.pending.as_ref() else {
             return Ok(());
         };
-        let status = pending.operation.Status().map_err(native_error)?;
-        if status == AsyncStatus::Started {
-            self.pending = Some(pending);
-            return Ok(());
+        match synthesis_finished(&*pending.operation) {
+            Ok(false) => return Ok(()),
+            Err(error) => {
+                let shared = self.shared.as_mut().unwrap();
+                shared.lost = true;
+                let _ = shared.retire(self.pending.take().unwrap().operation);
+                return Err(error);
+            }
+            Ok(true) => {}
         }
-        // GetResults is called only after completion and propagates errors.
-        let stream = pending.operation.GetResults().map_err(native_error)?;
-        let content_type = stream.ContentType().map_err(native_error)?;
-        let mut playback = SpeechPlayback::new(
-            PlayerBackend::native(stream.cast().map_err(native_error)?, content_type)?,
+        let pending = self.pending.take().unwrap();
+        self.shared.as_mut().unwrap().advance();
+        self.install_playback(
             pending.rate,
-            self.volume,
-            self.repeat,
+            pending.play_when_ready,
+            || pending.operation.player(),
             None,
-        )?;
-        if pending.play_when_ready {
-            playback.player().play()?;
-        }
-        self.engine = Some(playback);
-        Ok(())
+        )
     }
 
     /// Poll globally, including while the chat tab is hidden.
@@ -757,7 +986,7 @@ impl Speaker {
     }
     pub fn stop(&mut self) -> Result<(), String> {
         if let Some(pending) = self.pending.take() {
-            pending.operation.Cancel().map_err(native_error)?;
+            self.shared.as_mut().unwrap().retire(pending.operation)?;
         }
         if let Some(engine) = &mut self.engine {
             engine.stop()?;
@@ -844,6 +1073,7 @@ mod tests {
     #[test]
     fn invalid_wav_does_not_change_unloaded_player_state() {
         let mut speaker = Speaker {
+            shared: Some(SharedSpeech::default()),
             volume: 0.5,
             repeat: false,
             engine: None,
@@ -864,6 +1094,7 @@ mod tests {
     #[test]
     fn unloaded_player_is_safe_without_a_voice_or_audio_device() {
         let mut speaker = Speaker {
+            shared: Some(SharedSpeech::default()),
             volume: 0.5,
             repeat: false,
             engine: None,
@@ -1181,6 +1412,7 @@ pub(crate) mod c0_speaker_tests {
     #[test]
     fn s01_shared_stop_resume_preserves_volume_repeat_and_engine() {
         let mut s = Speaker {
+            shared: Some(SharedSpeech::default()),
             volume: 0.5,
             repeat: false,
             engine: None,
@@ -1241,5 +1473,268 @@ pub(crate) mod c0_speaker_tests {
                 assert_eq!(o.player, SpeakerPlayer::Closed);
             }
         }
+    }
+    // Use the real shared load/play path with the synthetic native backend.
+    pub(crate) fn play_shared(
+        speaker: &mut Speaker,
+        wav: &[u8],
+        rate: f64,
+        case: Case,
+    ) -> Result<(), String> {
+        speaker.play_wav_with(wav, rate, move || backend(case))
+    }
+
+    #[test]
+    fn h_s_shared_two_starts_and_stop_resume_keep_settings() {
+        let mut speaker = Speaker::new();
+        speaker.set_volume(0.37).unwrap();
+        speaker.set_repeat(true).unwrap();
+        let first = Case {
+            retain: true,
+            ..Case::default()
+        };
+        let old = first.probe.clone();
+        play_shared(&mut speaker, WAV, 1., first).unwrap();
+        let before = speaker.restore_observation();
+        speaker.stop().unwrap();
+        assert!(
+            speaker.restore_observation().active,
+            "panel stop preserves resume target"
+        );
+        speaker.resume().unwrap();
+        let second = Case::default();
+        let next = second.probe.clone();
+        play_shared(&mut speaker, WAV, 1., second).unwrap();
+        let changed = speaker.restore_observation();
+        assert!(
+            changed.epoch > before.epoch && changed.active && changed.retiring && !changed.lost
+        );
+        old.late_failure();
+        speaker.stop().unwrap();
+        speaker.release_current().unwrap();
+        old.release();
+        speaker.collect_retired();
+        let ended = speaker.restore_observation();
+        assert!(!ended.active && !ended.retiring && !ended.lost);
+        assert_eq!(old.calls().iter().filter(|v| **v == "close").count(), 1);
+        assert_eq!(next.calls().iter().filter(|v| **v == "close").count(), 1);
+        let value = speaker.snapshot().unwrap();
+        assert_eq!(value.volume, 0.37);
+        assert!(value.repeat);
+    }
+
+    #[test]
+    fn h_s_shared_play_failure_releases_only_new_player_and_waits_for_handler() {
+        let mut speaker = Speaker::new();
+        let case = Case {
+            retain: true,
+            ..Case::default()
+        };
+        let probe = case.probe.clone();
+        *probe.fault.lock().unwrap() = Fault::Play;
+        assert!(play_shared(&mut speaker, WAV, 1., case).is_err());
+        let observed = speaker.restore_observation();
+        assert!(!observed.active && observed.retiring && !observed.lost);
+        let calls = probe.calls();
+        assert_eq!(calls.iter().filter(|v| **v == "close").count(), 1);
+        for _ in 0..3 {
+            let _ = speaker.restore_observation();
+        }
+        assert_eq!(probe.calls(), calls, "observation never polls or plays");
+        speaker.collect_retired();
+        assert!(speaker.restore_observation().retiring);
+        probe.release();
+        speaker.collect_retired();
+        let ended = speaker.restore_observation();
+        assert!(!ended.active && !ended.retiring && !ended.lost);
+    }
+
+    #[test]
+    fn h_s_shared_close_failure_is_not_erased_by_later_success() {
+        let mut speaker = Speaker::new();
+        let case = Case::default();
+        let probe = case.probe.clone();
+        play_shared(&mut speaker, WAV, 1., case).unwrap();
+        speaker.stop().unwrap();
+        *probe.fault.lock().unwrap() = Fault::Close;
+        assert!(speaker.release_current().is_err());
+        speaker.collect_retired();
+        assert!(speaker.restore_observation().lost);
+        // No reset or replacement of Speaker is permitted to clean the witness.
+        let _ = play_shared(&mut speaker, WAV, 1., Case::default());
+        assert!(speaker.restore_observation().lost);
+    }
+
+    // Native synthesis only is replaced; real begin_synthesis/stop/poll/collector run.
+    pub(crate) struct TtsProbe {
+        status: Mutex<Result<AsyncStatus, String>>,
+        cancel_error: std::sync::atomic::AtomicBool,
+        status_calls: AtomicUsize,
+        cancel_calls: AtomicUsize,
+        player_calls: AtomicUsize,
+        drops: AtomicUsize,
+    }
+    impl TtsProbe {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                status: Mutex::new(Ok(AsyncStatus::Started)),
+                cancel_error: std::sync::atomic::AtomicBool::new(false),
+                status_calls: AtomicUsize::new(0),
+                cancel_calls: AtomicUsize::new(0),
+                player_calls: AtomicUsize::new(0),
+                drops: AtomicUsize::new(0),
+            })
+        }
+        pub(crate) fn terminal(&self) {
+            *self.status.lock().unwrap() = Ok(AsyncStatus::Canceled);
+        }
+        pub(crate) fn calls(&self) -> [usize; 4] {
+            [
+                &self.status_calls,
+                &self.cancel_calls,
+                &self.player_calls,
+                &self.drops,
+            ]
+            .map(|v| v.load(Ordering::SeqCst))
+        }
+    }
+    struct SyntheticSynthesis(Arc<TtsProbe>);
+    impl SynthesisOperation for SyntheticSynthesis {
+        fn status(&self) -> Result<AsyncStatus, String> {
+            self.0.status_calls.fetch_add(1, Ordering::SeqCst);
+            self.0.status.lock().unwrap().clone()
+        }
+        fn cancel(&self) -> Result<(), String> {
+            self.0.cancel_calls.fetch_add(1, Ordering::SeqCst);
+            if self.0.cancel_error.load(Ordering::SeqCst) {
+                Err("synthetic Cancel failure".into())
+            } else {
+                Ok(())
+            }
+        }
+        fn player(&self) -> Result<PlayerBackend, String> {
+            self.0.player_calls.fetch_add(1, Ordering::SeqCst);
+            backend(Case::default())
+        }
+    }
+    impl Drop for SyntheticSynthesis {
+        fn drop(&mut self) {
+            self.0.drops.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+    pub(crate) fn begin_shared_tts(speaker: &mut Speaker) -> Arc<TtsProbe> {
+        let p = TtsProbe::new();
+        speaker
+            .begin_synthesis(Box::new(SyntheticSynthesis(p.clone())), 1.)
+            .unwrap();
+        p
+    }
+
+    #[test]
+    fn h_s_tts_cancel_success_waits_for_real_terminal_without_result_adoption() {
+        for terminal in [
+            AsyncStatus::Canceled,
+            AsyncStatus::Completed,
+            AsyncStatus::Error,
+        ] {
+            let mut speaker = Speaker::new();
+            let p = begin_shared_tts(&mut speaker);
+            assert!(speaker.restore_observation().active);
+            speaker.stop().unwrap();
+            assert_eq!(p.calls()[1..], [1, 0, 0]);
+            let before = speaker.restore_observation();
+            assert!(!before.active && before.retiring && !before.lost);
+            let calls = p.calls();
+            for _ in 0..3 {
+                assert_eq!(speaker.restore_observation(), before);
+            }
+            assert_eq!(p.calls(), calls, "read cannot poll, cancel, adopt, or drop");
+            speaker.collect_retired();
+            assert!(speaker.restore_observation().retiring);
+            assert_eq!(p.calls()[2..], [0, 0]);
+            *p.status.lock().unwrap() = Ok(terminal);
+            speaker.collect_retired();
+            let done = speaker.restore_observation();
+            assert!(!done.active && !done.retiring && !done.lost);
+            assert_eq!(
+                p.calls()[2..],
+                [0, 1],
+                "retired completion never obtains a player"
+            );
+        }
+    }
+
+    #[test]
+    fn h_s_tts_status_failure_keeps_owner_and_sticky_loss_after_later_success() {
+        let mut speaker = Speaker::new();
+        let p = begin_shared_tts(&mut speaker);
+        *p.status.lock().unwrap() = Err("synthetic Status failure".into());
+        assert!(speaker.snapshot().is_err());
+        assert_eq!(
+            p.calls()[2..],
+            [0, 0],
+            "Status failure must not detach its owner"
+        );
+        let failed = speaker.restore_observation();
+        assert!(failed.lost && failed.retiring);
+        p.terminal();
+        speaker.collect_retired();
+        assert_eq!(p.calls()[2..], [0, 1]);
+        let next = begin_shared_tts(&mut speaker);
+        speaker.stop().unwrap();
+        next.terminal();
+        speaker.collect_retired();
+        assert!(speaker.restore_observation().lost);
+    }
+
+    #[test]
+    fn h_s_tts_cancel_error_does_not_release_started_operation() {
+        let mut speaker = Speaker::new();
+        let p = begin_shared_tts(&mut speaker);
+        p.cancel_error.store(true, Ordering::SeqCst);
+        assert!(speaker.stop().is_err());
+        speaker.collect_retired();
+        assert_eq!(p.calls()[2..], [0, 0]);
+        assert!(speaker.restore_observation().retiring && speaker.restore_observation().lost);
+        p.terminal();
+        speaker.collect_retired();
+        assert_eq!(p.calls()[2..], [0, 1]);
+        assert!(speaker.restore_observation().lost);
+    }
+
+    #[test]
+    fn h_s_new_tts_before_old_stop_failure_stays_owned_until_terminal() {
+        let mut speaker = Speaker::new();
+        let old = Case::default();
+        let old_probe = old.probe.clone();
+        play_shared(&mut speaker, WAV, 1., old).unwrap();
+        *old_probe.fault.lock().unwrap() = Fault::Pause;
+        let p = TtsProbe::new();
+        assert!(speaker
+            .begin_synthesis(Box::new(SyntheticSynthesis(p.clone())), 1.)
+            .is_err());
+        assert_eq!(p.calls()[2..], [0, 0]);
+        assert!(speaker.restore_observation().retiring && speaker.restore_observation().lost);
+        speaker.collect_retired();
+        assert_eq!(p.calls()[2..], [0, 0]);
+        p.terminal();
+        speaker.collect_retired();
+        assert_eq!(p.calls()[2..], [0, 1]);
+        assert!(speaker.restore_observation().lost);
+    }
+
+    #[test]
+    fn h_s_visible_tts_completion_still_adopts_once() {
+        let mut speaker = Speaker::new();
+        let p = begin_shared_tts(&mut speaker);
+        *p.status.lock().unwrap() = Ok(AsyncStatus::Completed);
+        assert!(speaker.snapshot().unwrap().loaded);
+        assert_eq!(p.calls()[2..], [1, 1]);
+        speaker.snapshot().unwrap();
+        assert_eq!(p.calls()[2..], [1, 1]);
+        speaker.stop().unwrap();
+        speaker.release_current().unwrap();
+        speaker.collect_retired();
+        assert!(!speaker.restore_observation().active);
     }
 }

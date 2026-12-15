@@ -1626,26 +1626,11 @@ impl WordApp {
             }
         }
         if record {
-            if !self.stop_speech() {
-                return;
-            }
-            self.recording_cancel_confirm = false;
-            let operation = DiagnosticOperation::begin(DiagnosticEntry::Recording);
-            match Recorder::start() {
-                Ok(r) => {
-                    operation.event(DiagnosticStage::Record, DiagnosticEvent::Started);
-                    self.recording_operation = Some(operation);
-                    self.chat_recording_id = self
-                        .progress
-                        .chats
-                        .get(self.chat_selected)
-                        .map(|c| c.id.clone());
-                    self.recorder = Some(r);
-                }
-                Err(e) => {
-                    operation.fail(DiagnosticStage::Record, DiagnosticError::Unavailable);
-                    self.notify_error(e);
-                }
+            if let Some(chat) = self.progress.chats.get(self.chat_selected) {
+                self.start_host_recording_with(
+                    Some(chat.id.clone()),
+                    media::RecorderAttempt::start,
+                );
             }
         }
         if let Some((id, reference, original_id)) = recognize {

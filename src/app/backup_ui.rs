@@ -33,10 +33,36 @@ pub(super) struct RestoreRuntimeSnapshot {
     unknown_reasons: Vec<&'static str>,
     unsaved_reasons: Vec<&'static str>,
     evidence: RuntimeEvidenceSnapshot,
+    shared_speaker: media::SharedSpeakerObservation,
     qwen: Option<QwenRuntimeSnapshot>,
     progress_drafts_in_preservation_scope: bool,
     i6_not_installed: bool,
 }
+impl RestoreRuntimeSnapshot {
+    pub(super) fn decision(&self) -> RestoreRuntimeDecision {
+        self.decision
+    }
+    fn same_ready_state(&self, other: &Self) -> bool {
+        matches!(self.decision, RestoreRuntimeDecision::Ready)
+            && matches!(other.decision, RestoreRuntimeDecision::Ready)
+            && Rc::ptr_eq(&self.evidence.scope, &other.evidence.scope)
+            && self.evidence.epoch == other.evidence.epoch
+            && self.shared_speaker == other.shared_speaker
+            && self.i6_not_installed == other.i6_not_installed
+            && self.evidence.owners.len() == other.evidence.owners.len()
+            && self.evidence.owners.iter().all(|(id, a)| {
+                other.evidence.owners.get(id).is_some_and(|b| {
+                    a.generation == b.generation
+                        && a.lifecycle == b.lifecycle
+                        && a.adoption_revoked == b.adoption_revoked
+                        && a.runtime_identity == b.runtime_identity
+                        && a.runtime_stopped == b.runtime_stopped
+                        && a.task_state == b.task_state
+                })
+            })
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum RuntimeOwnerState {
     NeverStarted,
@@ -207,9 +233,14 @@ pub(super) enum RecorderDisposition {
     Adopted,
     Discarded,
 }
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RecorderOwner {
+    Host,
+    Qwen(u64),
+}
 #[derive(Clone)]
 struct RecorderRecord {
-    owner: u64,
+    owner: RecorderOwner,
     start_generation: u64,
     disposition: RecorderDisposition,
     release: RecorderRelease,
@@ -269,7 +300,7 @@ impl RecorderRecord {
 
 fn recorder_matches(
     records: &HashMap<RecorderIdentity, RecorderRecord>,
-    owner: u64,
+    owner: RecorderOwner,
     present: bool,
     dialog_present: bool,
     identity: Option<&RecorderIdentity>,
@@ -716,6 +747,12 @@ impl RestoreRuntimeEvidence {
             .media_present[2] = false;
     }
     pub(super) fn register_recorder(&self, owner: u64, generation: u64, witness: RecorderWitness) {
+        self.register_recording(Some((owner, generation)), witness);
+    }
+    pub(super) fn register_host_recorder(&self, witness: RecorderWitness) {
+        self.register_recording(None, witness);
+    }
+    fn register_recording(&self, qwen: Option<(u64, u64)>, witness: RecorderWitness) {
         use RecorderDisposition::*;
         let Ok(mut state) = self.state.try_borrow_mut() else {
             self.mark_lost();
@@ -723,26 +760,29 @@ impl RestoreRuntimeEvidence {
         };
         let id = witness.identity();
         let initial = witness.snapshot();
-        let valid = generation != u64::MAX
-            && state.owners.get(&owner).is_some_and(|r| {
-                r.observation.retirement.is_none() && r.observation.generation == generation
-            })
-            && state.witnesses.get(&owner).is_some_and(|w| {
-                let current = w.snapshot();
-                current.owner() == owner
-                    && current.generation() == generation
-                    && current.state() == ReadingRetirementState::OwnerAlive
-            })
-            && initial.outcome == RecorderOutcome::Starting
+        let owner = qwen.map_or(RecorderOwner::Host, |(id, _)| RecorderOwner::Qwen(id));
+        let valid = qwen.is_none_or(|(owner, generation)| {
+            generation != u64::MAX
+                && state.owners.get(&owner).is_some_and(|r| {
+                    r.observation.retirement.is_none() && r.observation.generation == generation
+                })
+                && state.witnesses.get(&owner).is_some_and(|w| {
+                    let current = w.snapshot();
+                    current.owner() == owner
+                        && current.generation() == generation
+                        && current.state() == ReadingRetirementState::OwnerAlive
+                })
+        }) && initial.outcome == RecorderOutcome::Starting
             && initial.release == RecorderRelease::Pending
             && !initial.data_gone
             && !initial.error_gone
             && !state.recorders.contains_key(&id)
             && !state.recorder_witnesses.contains_key(&id)
-            && !state
-                .recorders
-                .values()
-                .any(|r| r.owner == owner && matches!(r.disposition, Starting | Handling));
+            && !state.recorders.values().any(|r| {
+                r.owner == owner
+                    && (matches!(r.disposition, Starting | Handling)
+                        || (owner == RecorderOwner::Host && r.disposition == Active))
+            });
         if !valid {
             self.lose_recorder(&mut state, &id);
             return;
@@ -750,6 +790,7 @@ impl RestoreRuntimeEvidence {
         if !self.advance(&mut state) {
             return;
         }
+        let generation = qwen.map_or(state.epoch, |(_, g)| g);
         state.recorders.insert(
             id.clone(),
             RecorderRecord {
@@ -780,12 +821,23 @@ impl RestoreRuntimeEvidence {
         id: &RecorderIdentity,
         next: RecorderDisposition,
     ) {
+        self.note_recording(RecorderOwner::Qwen(owner), id, next);
+    }
+    pub(super) fn note_host_recorder(&self, id: &RecorderIdentity, next: RecorderDisposition) {
+        self.note_recording(RecorderOwner::Host, id, next);
+    }
+    fn note_recording(
+        &self,
+        owner: RecorderOwner,
+        id: &RecorderIdentity,
+        next: RecorderDisposition,
+    ) {
         use RecorderDisposition::*;
         let Ok(mut state) = self.state.try_borrow_mut() else {
             self.mark_lost();
             return;
         };
-        let (Some(record), Some(host)) = (state.recorders.get(id), state.owners.get(&owner)) else {
+        let Some(record) = state.recorders.get(id) else {
             self.lose_recorder(&mut state, id);
             return;
         };
@@ -797,9 +849,15 @@ impl RestoreRuntimeEvidence {
         if r.disposition == next && matches!(next, Adopted | Discarded) {
             return;
         }
-        let allowed = host.observation.retirement.as_ref().is_none_or(|dto| {
-            dto.recorder_identity.as_ref() == Some(id) && matches!(next, Handling | Discarded)
-        });
+        let allowed = match owner {
+            RecorderOwner::Host => r.start_generation <= state.epoch,
+            RecorderOwner::Qwen(id_owner) => state.owners.get(&id_owner).is_some_and(|host| {
+                host.observation.retirement.as_ref().is_none_or(|dto| {
+                    dto.recorder_identity.as_ref() == Some(id)
+                        && matches!(next, Handling | Discarded)
+                })
+            }),
+        };
         let valid = match (r.disposition, next, r.outcome) {
             (Starting, Active, RecorderOutcome::Open) => {
                 r.release == RecorderRelease::Pending
@@ -823,10 +881,13 @@ impl RestoreRuntimeEvidence {
         r.disposition = next;
         r.finalize();
         state.recorders.insert(id.clone(), r);
+        let RecorderOwner::Qwen(owner) = owner else {
+            return;
+        };
         let present = state
             .recorders
             .values()
-            .any(|r| r.owner == owner && r.disposition == Active);
+            .any(|r| r.owner == RecorderOwner::Qwen(owner) && r.disposition == Active);
         state
             .owners
             .get_mut(&owner)
@@ -1200,7 +1261,7 @@ impl RestoreRuntimeEvidence {
         };
         let recording_tracked = recorder_matches(
             &state.recorders,
-            owner,
+            RecorderOwner::Qwen(owner),
             state.owners[&owner].observation.media_present[0],
             observation.recorder_present,
             observation.recorder_identity.as_ref(),
@@ -1514,9 +1575,12 @@ impl RestoreRuntimeEvidence {
             .collect();
         for recording in recorders.values_mut() {
             recording.quiesced &= !lost;
-            if !recording.quiesced {
+            if let RecorderOwner::Qwen(id) = recording.owner {
+                if recording.quiesced {
+                    continue;
+                }
                 if let Some(owner) = owners
-                    .get_mut(&recording.owner)
+                    .get_mut(&id)
                     .filter(|o| o.adoption_revoked && o.lifecycle != RuntimeOwnerState::Unknown)
                 {
                     owner.lifecycle = if recording.lost {
@@ -1557,12 +1621,11 @@ impl WordApp {
         let evidence = self.restore_runtime_evidence.snapshot();
         let mut busy = Vec::new();
         let mut unsaved = Vec::new();
-        // C0-O covers only reading-dialog owners. None/false on other fields is
-        // not proof that detached workers, devices or ink have stopped.
-        let mut unknown = vec![
-            "Other host workers and media stop acknowledgements are not covered",
-            "Ink point coverage is not established",
-        ];
+        let mut unknown = Vec::new();
+        let shared_speaker = self.speaker.restore_observation();
+        if shared_speaker.lost {
+            unknown.push("Shared playback or synthesis evidence is unavailable or lost");
+        }
         if self
             .qwen_settings
             .as_ref()
@@ -1580,6 +1643,38 @@ impl WordApp {
             (self.batch_running, "Batch work"),
             (self.session.is_some(), "Study session"),
             (self.recorder.is_some(), "Recording"),
+            (self.chat_recording_id.is_some(), "Chat recording target"),
+            (shared_speaker.active, "Shared playback or synthesis active"),
+            (
+                shared_speaker.retiring,
+                "Shared playback or synthesis release pending",
+            ),
+            (self.settings_editor.preview_speech, "Speech preview"),
+            (
+                self.settings_editor.leave.is_some(),
+                "Pending settings decision",
+            ),
+            (self.study_end_confirm, "Pending study end"),
+            (
+                self.recording_cancel_confirm,
+                "Pending recording cancellation",
+            ),
+            (self.discard_audio_confirm, "Pending audio discard"),
+            (
+                self.discard_annotation_confirm,
+                "Pending annotation discard",
+            ),
+            (self.exit_media_requested, "Pending media exit"),
+            (
+                self.pending_chat_file_send.is_some(),
+                "Pending chat file send",
+            ),
+            (self.pending_chat_drop.is_some(), "Pending chat drop"),
+            (self.pending_chat_delete.is_some(), "Pending chat deletion"),
+            (self.pending_chat_rename.is_some(), "Pending chat rename"),
+            (self.chat_media_open, "Chat media editor"),
+            (self.chat_material_open, "Chat material editor"),
+            (self.chat_context_open, "Chat context editor"),
             (self.pending_import.is_some(), "Pending import"),
             (self.pending_restore.is_some(), "Pending restore"),
             (self.backup_restore.is_some(), "Pending backup restore"),
@@ -1595,13 +1690,28 @@ impl WordApp {
             (self.unsaved_chat_audio.is_some(), "Unsaved chat audio"),
             (self.wav.is_some(), "Unsaved recording"),
             (
-                self.annotation.frozen() || !self.annotation.text.is_empty(),
+                self.annotation.frozen()
+                    || !self.annotation.text.is_empty()
+                    || self
+                        .annotation
+                        .strokes
+                        .iter()
+                        .any(|stroke| !stroke.is_empty()),
                 "Unsaved annotation",
             ),
             (self.settings_changed(), "Unsaved settings"),
             (self.color_editor.is_some(), "Color editor draft"),
             (!self.answer.is_empty(), "Study answer"),
             (!self.draft_text.is_empty(), "Material draft"),
+            (!self.ink.empty(), "Study ink"),
+            (!self.material_base.is_empty(), "Material source"),
+            (!self.provided_words.is_empty(), "Provided words"),
+            (!self.replacement_phrase.is_empty(), "Replacement phrase"),
+            (!self.replacement_meaning.is_empty(), "Replacement meaning"),
+            (
+                !self.replacement_conditions.is_empty(),
+                "Replacement conditions",
+            ),
         ] {
             if present {
                 unsaved.push(reason);
@@ -1616,6 +1726,15 @@ impl WordApp {
             } else if !player.quiesced {
                 busy.push("Qwen playback release pending");
             }
+        }
+        if !recorder_matches(
+            &evidence.recorders,
+            RecorderOwner::Host,
+            self.recorder.is_some(),
+            self.recorder.is_some(),
+            self.recorder.as_ref().map(Recorder::identity).as_ref(),
+        ) {
+            unknown.push("Current recording has no matching host registration");
         }
         for recording in evidence.recorders.values() {
             if !recording.quiesced {
@@ -1642,6 +1761,16 @@ impl WordApp {
             .map(|dialog| dialog.restore_runtime_snapshot());
         let current_owner = qwen.as_ref().map(|snapshot| snapshot.controller.owner());
         for (owner, record) in &evidence.owners {
+            if record.generation == u64::MAX {
+                unknown.push("Qwen owner generation exhausted");
+            }
+            if record.lifecycle != RuntimeOwnerState::Quiesced || !record.adoption_revoked {
+                busy.push("Qwen owner is not quiescent");
+            } else if record.task_state != ReadingRetirementState::TasksFinished
+                || record.retirement.is_none()
+            {
+                unknown.push("Qwen owner retirement is inconsistent");
+            }
             if record.lifecycle == RuntimeOwnerState::Live && current_owner != Some(*owner) {
                 unknown.push("Registered Qwen owner has no current dialog");
             }
@@ -1718,7 +1847,7 @@ impl WordApp {
                 .is_some_and(|owner| {
                     recorder_matches(
                         &evidence.recorders,
-                        controller.owner(),
+                        RecorderOwner::Qwen(controller.owner()),
                         owner.media_present[0],
                         snapshot.recorder_present,
                         snapshot.recorder_identity.as_ref(),
@@ -1788,8 +1917,16 @@ impl WordApp {
                 unsaved.push("Volatile Qwen content");
             }
         }
+        let decision = if !unknown.is_empty() {
+            RestoreRuntimeDecision::Unknown
+        } else if !busy.is_empty() || !unsaved.is_empty() {
+            RestoreRuntimeDecision::Blocked
+        } else {
+            RestoreRuntimeDecision::Ready
+        };
         RestoreRuntimeSnapshot {
-            decision: RestoreRuntimeDecision::Unknown,
+            decision,
+            shared_speaker,
             busy_reasons: busy,
             unknown_reasons: unknown,
             unsaved_reasons: unsaved,
@@ -2142,6 +2279,25 @@ pub(super) mod c0_evidence_tests {
             .into_iter()
             .find(|o| o.owner == id)
             .expect("registered owner must survive dialog destruction")
+    }
+
+    pub(crate) fn observe_ready(app: &WordApp) {
+        let s = app.observe_restore_runtime();
+        assert!(matches!(s.decision, RestoreRuntimeDecision::Ready));
+        assert!(s.busy_reasons.is_empty());
+        assert!(s.unsaved_reasons.is_empty());
+        assert!(s.unknown_reasons.is_empty());
+    }
+    pub(crate) fn observe_blocked(app: &WordApp) {
+        let s = app.observe_restore_runtime();
+        assert!(matches!(s.decision, RestoreRuntimeDecision::Blocked));
+        assert!(s.unknown_reasons.is_empty());
+        assert!(!s.busy_reasons.is_empty() || !s.unsaved_reasons.is_empty());
+    }
+
+    pub(crate) fn observe_busy_and_blocked(app: &WordApp) {
+        observe_blocked(app);
+        assert!(!app.observe_restore_runtime().busy_reasons.is_empty());
     }
 
     pub(crate) fn observe_unknown(app: &WordApp) {
@@ -2807,7 +2963,12 @@ pub(super) mod c0_recorder_evidence_tests {
             .get(id)
             .expect("registered real recorder identity");
         RecordProbe {
-            owner: r.owner,
+            owner: match r.owner {
+                RecorderOwner::Qwen(owner) => owner,
+                RecorderOwner::Host => {
+                    panic!("Qwen recorder fixture unexpectedly owns host recorder")
+                }
+            },
             disposition: match r.disposition {
                 RecorderDisposition::Starting => "Starting",
                 RecorderDisposition::Active => "Active",
@@ -3125,7 +3286,8 @@ pub(super) mod c0_recorder_evidence_tests {
         let calls = p.calls();
         for _ in 0..4 {
             let s = app.observe_restore_runtime();
-            assert!(matches!(s.decision, RestoreRuntimeDecision::Unknown));
+            assert!(matches!(s.decision, RestoreRuntimeDecision::Blocked));
+            assert!(s.unknown_reasons.is_empty());
             assert!(!s.busy_reasons.is_empty());
             assert!(s.qwen.unwrap().recorder_identity.as_ref() == Some(&w.identity()));
         }
@@ -3648,5 +3810,240 @@ mod hw_evidence_tests {
         e.collect_finished();
         assert_eq!(e.snapshot().epoch, u64::MAX);
         assert!(e.snapshot().coverage_lost);
+    }
+}
+
+// Independent C0-02/04/05 expectations; no production state repair.
+#[cfg(test)]
+mod h_a_acceptance_tests {
+    use super::super::{harness_tests, qwen_reading_ui::c0_qwen_owner_tests as qwen};
+    use super::*;
+
+    #[test]
+    fn h_r_unregistered_recorder_removal_keeps_sticky_loss() {
+        use crate::media::{
+            c0_recorder_tests::{synthetic, Case},
+            RecorderAttempt,
+        };
+        let mut f = Fixture::new();
+        f.1.recorder = Some(synthetic(RecorderAttempt::new(), Case::default()).unwrap());
+        c0_evidence_tests::observe_unknown(&f.1);
+        f.1.cancel_recording();
+        assert!(f.1.recorder.is_none());
+        c0_evidence_tests::observe_unknown(&f.1);
+        f.1.start_host_recording_with(None, |a| synthetic(a, Case::default()));
+        f.1.cancel_recording();
+        harness_tests::frame(&f.0, &mut f.1, false);
+        c0_evidence_tests::observe_unknown(&f.1);
+    }
+
+    struct Fixture(egui::Context, WordApp, std::path::PathBuf);
+    impl Fixture {
+        fn new() -> Self {
+            let (ctx, app, root) = harness_tests::fixture();
+            Self(ctx, app, root)
+        }
+    }
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            self.1.qwen_dialog = None;
+            drop(self.1.storage.take());
+            std::fs::remove_dir_all(&self.2).expect("isolated fixture cleanup");
+        }
+    }
+    fn ready(app: &WordApp) {
+        let s = app.observe_restore_runtime();
+        assert!(
+            matches!(s.decision, RestoreRuntimeDecision::Ready),
+            "busy={:?}, unsaved={:?}, unknown={:?}",
+            s.busy_reasons,
+            s.unsaved_reasons,
+            s.unknown_reasons
+        );
+        assert!(
+            s.busy_reasons.is_empty()
+                && s.unsaved_reasons.is_empty()
+                && s.unknown_reasons.is_empty()
+        );
+    }
+    fn blocked(app: &WordApp) {
+        let s = app.observe_restore_runtime();
+        assert!(
+            matches!(s.decision, RestoreRuntimeDecision::Blocked),
+            "busy={:?}, unsaved={:?}, unknown={:?}",
+            s.busy_reasons,
+            s.unsaved_reasons,
+            s.unknown_reasons
+        );
+        assert!(s.unknown_reasons.is_empty());
+        assert!(!s.busy_reasons.is_empty() || !s.unsaved_reasons.is_empty());
+    }
+    #[test]
+    fn h_a_real_constructor_and_unchanged_settings_are_ready() {
+        let mut f = Fixture::new();
+        assert!(f.1.dirty && f.1.study_focus_pending);
+        ready(&f.1);
+        let before = f.1.restore_runtime_evidence.snapshot().epoch;
+        f.1.begin_settings_edit();
+        assert!(!f.1.settings_changed());
+        for _ in 0..3 {
+            ready(&f.1);
+        }
+        assert_eq!(f.1.restore_runtime_evidence.snapshot().epoch, before);
+    }
+    #[test]
+    fn h_a_preserved_progress_drafts_are_not_volatile_editor_inputs() {
+        let mut f = Fixture::new();
+        f.1.progress.chats[0].draft = "preserved conversation draft".into();
+        f.1.progress
+            .japanese_drafts
+            .insert("test".into(), "保全対象".into());
+        let value = serde_json::to_value(&f.1.progress).unwrap();
+        ready(&f.1);
+        assert_eq!(serde_json::to_value(&f.1.progress).unwrap(), value);
+    }
+    #[test]
+    fn h_a_each_volatile_text_is_blocked_without_session() {
+        for field in 0..7 {
+            let mut f = Fixture::new();
+            assert!(f.1.session.is_none());
+            let text = match field {
+                0 => &mut f.1.answer,
+                1 => &mut f.1.draft_text,
+                2 => &mut f.1.material_base,
+                3 => &mut f.1.provided_words,
+                4 => &mut f.1.replacement_phrase,
+                5 => &mut f.1.replacement_meaning,
+                _ => &mut f.1.replacement_conditions,
+            };
+            *text = "保存されない入力".into();
+            let epoch = f.1.restore_runtime_evidence.snapshot().epoch;
+            for _ in 0..3 {
+                blocked(&f.1);
+            }
+            let text = match field {
+                0 => &f.1.answer,
+                1 => &f.1.draft_text,
+                2 => &f.1.material_base,
+                3 => &f.1.provided_words,
+                4 => &f.1.replacement_phrase,
+                5 => &f.1.replacement_meaning,
+                _ => &f.1.replacement_conditions,
+            };
+            assert_eq!(text, "保存されない入力");
+            assert_eq!(f.1.restore_runtime_evidence.snapshot().epoch, epoch);
+        }
+    }
+    #[test]
+    fn h_a_one_ink_point_and_unfrozen_annotation_point_are_not_empty() {
+        for annotation in [false, true] {
+            let mut f = Fixture::new();
+            f.1.ink.strokes = vec![vec![]];
+            f.1.annotation.strokes = vec![vec![]];
+            ready(&f.1);
+            if annotation {
+                f.1.annotation.strokes.push(vec![[0.25, 0.5]]);
+            } else {
+                f.1.ink.strokes.push(vec![[0.25, 0.5]]);
+            }
+            assert!(!f.1.annotation.frozen() && f.1.annotation.text.is_empty());
+            let ink = f.1.ink.strokes.clone();
+            let strokes = f.1.annotation.strokes.clone();
+            for _ in 0..3 {
+                blocked(&f.1);
+            }
+            assert_eq!(f.1.ink.strokes, ink);
+            assert_eq!(f.1.annotation.strokes, strokes);
+        }
+    }
+    #[test]
+    fn h_a_empty_owner_requires_real_frame_collection() {
+        let mut f = Fixture::new();
+        let evidence = f.1.restore_runtime_evidence.clone();
+        f.1.qwen_dialog = Some(qwen::bound(evidence.clone()));
+        blocked(&f.1);
+        f.1.qwen_dialog = None;
+        let before = c0_evidence_tests::probe(&evidence);
+        for _ in 0..3 {
+            blocked(&f.1);
+        }
+        assert_eq!(c0_evidence_tests::probe(&evidence), before);
+        harness_tests::frame(&f.0, &mut f.1, false);
+        ready(&f.1);
+        assert!(c0_evidence_tests::probe(&evidence).epoch > before.epoch);
+    }
+    #[test]
+    fn h_a_busy_and_actual_unregistered_owner_loss_keep_both_reasons() {
+        let mut f = Fixture::new();
+        f.1.batch_running = true;
+        f.1.qwen_dialog = Some(qwen::unbound());
+        let before = c0_evidence_tests::probe(&f.1.restore_runtime_evidence);
+        for _ in 0..3 {
+            c0_evidence_tests::observe_busy_and_unknown(&f.1);
+        }
+        assert_eq!(
+            c0_evidence_tests::probe(&f.1.restore_runtime_evidence),
+            before
+        );
+        assert!(f.1.batch_running && f.1.qwen_dialog.is_some());
+    }
+    #[test]
+    fn h_a_ready_stamp_rejects_other_scope_and_real_owner_aba() {
+        let mut f = Fixture::new();
+        let other = Fixture::new();
+        ready(&f.1);
+        ready(&other.1);
+        let before = f.1.observe_restore_runtime();
+        assert!(before.same_ready_state(&f.1.observe_restore_runtime()));
+        assert!(!before.same_ready_state(&other.1.observe_restore_runtime()));
+        f.1.qwen_dialog = Some(qwen::bound(f.1.restore_runtime_evidence.clone()));
+        f.1.qwen_dialog = None;
+        harness_tests::frame(&f.0, &mut f.1, false);
+        ready(&f.1);
+        assert!(!before.same_ready_state(&f.1.observe_restore_runtime()));
+    }
+    #[test]
+    fn h_r_explicit_cancel_waits_for_each_old_callback_before_ready() {
+        use crate::media::c0_recorder_tests::{synthetic, Case};
+        for guard in [0, 1] {
+            let mut f = Fixture::new();
+            let case = Case {
+                hold_guard: Some(guard),
+                ..Case::default()
+            };
+            let probe = case.probe.clone();
+            let mut id = None;
+            f.1.start_host_recording_with(None, |a| {
+                id = Some(a.witness().identity());
+                synthetic(a, case)
+            });
+            let id = id.unwrap();
+            blocked(&f.1);
+            f.1.cancel_recording();
+            assert!(f.1.recorder.is_none() && f.1.wav.is_none());
+            harness_tests::frame(&f.0, &mut f.1, false);
+            blocked(&f.1);
+            assert!(
+                !f.1.restore_runtime_evidence
+                    .snapshot()
+                    .recorders
+                    .get(&id)
+                    .unwrap()
+                    .quiesced
+            );
+            probe.release();
+            // Read-only observation cannot collect a newly released guard.
+            blocked(&f.1);
+            harness_tests::frame(&f.0, &mut f.1, false);
+            assert!(
+                f.1.restore_runtime_evidence
+                    .snapshot()
+                    .recorders
+                    .get(&id)
+                    .unwrap()
+                    .quiesced
+            );
+            ready(&f.1);
+        }
     }
 }

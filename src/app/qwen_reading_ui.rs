@@ -1648,11 +1648,17 @@ impl WordApp {
             );
             return;
         }
-        if self.speaker.stop().is_err() {
+        if self
+            .speaker
+            .stop()
+            .and_then(|()| self.speaker.release_current())
+            .is_err()
+        {
             self.notify_error("読み上げを停止できないため、音声評価を開けません。".into());
             return;
         }
         self.speech_visible = false;
+        self.settings_editor.preview_speech = false;
         let result = ReqwestTransport::new().and_then(|transport| {
             QwenDialog::new(entry, self.qwen_store.clone(), Arc::new(transport))
         });

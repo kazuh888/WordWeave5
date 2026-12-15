@@ -313,9 +313,14 @@ impl WordApp {
                 if ui.ww_button("問題に戻る").clicked() {
                     self.study_end_confirm = false;
                 }
-                if ui.ww_button("未記録の回答を破棄して終了").clicked() {
-                    self.study_end_confirm = false;
+                if ui.ww_button("未記録の回答を破棄して終了").clicked() && self.session.is_some()
+                {
                     self.finish();
+                    if self.session.is_none() {
+                        self.answer.clear();
+                        self.ink.clear();
+                        self.wav = None;
+                    }
                 }
             });
         });

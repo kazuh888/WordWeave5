@@ -1172,6 +1172,7 @@ impl WordApp {
         self.study_end_confirm = false;
         self.message.clear();
         let queue = self.study_queue(minutes);
+        self.restore_runtime_evidence.host_transition();
         self.session = Some(Session {
             review_start: self.progress.reviews.len(),
             queue,
@@ -1243,6 +1244,7 @@ impl WordApp {
             return;
         }
         if let Some(s) = self.session.take() {
+            self.restore_runtime_evidence.host_transition();
             self.session_summary = Some(session_end::SessionSummary::collect(
                 &s,
                 &self.progress,
@@ -1684,9 +1686,53 @@ impl WordApp {
             }
         }
     }
+    fn start_host_recording_with(
+        &mut self,
+        chat_id: Option<String>,
+        start: impl FnOnce(media::RecorderAttempt) -> Result<Recorder, String>,
+    ) {
+        if self.recorder.is_some() || !self.stop_speech() {
+            return;
+        }
+        let operation = DiagnosticOperation::begin(DiagnosticEntry::Recording);
+        let attempt = media::RecorderAttempt::new();
+        let witness = attempt.witness();
+        let id = witness.identity();
+        self.restore_runtime_evidence
+            .register_host_recorder(witness);
+        match start(attempt) {
+            Ok(r) => {
+                operation.event(DiagnosticStage::Record, DiagnosticEvent::Started);
+                self.recording_operation = Some(operation);
+                self.recording_cancel_confirm = false;
+                self.chat_recording_id = chat_id;
+                let actual = r.identity();
+                if actual != id {
+                    self.restore_runtime_evidence.mark_lost();
+                }
+                self.recorder = Some(r);
+                self.restore_runtime_evidence
+                    .note_host_recorder(&actual, backup_ui::RecorderDisposition::Active);
+            }
+            Err(e) => {
+                operation.fail(DiagnosticStage::Record, DiagnosticError::Unavailable);
+                self.notify_error(e);
+                self.restore_runtime_evidence
+                    .note_host_recorder(&id, backup_ui::RecorderDisposition::Discarded);
+            }
+        }
+    }
+
+    fn take_host_recording(&mut self) -> Option<(media::RecorderIdentity, Recorder)> {
+        let id = self.recorder.as_ref()?.identity();
+        self.restore_runtime_evidence
+            .note_host_recorder(&id, backup_ui::RecorderDisposition::Handling);
+        Some((id, self.recorder.take()?))
+    }
+
     fn stop_recording(&mut self) {
         self.recording_cancel_confirm = false;
-        if let Some(r) = self.recorder.take() {
+        if let Some((key, r)) = self.take_host_recording() {
             let operation = self.recording_operation.take();
             match r.finish_with_warning() {
                 Ok(captured) => {
@@ -1709,6 +1755,8 @@ impl WordApp {
                         ));
                         self.notify_warning(self.message.clone());
                     }
+                    self.restore_runtime_evidence
+                        .note_host_recorder(&key, backup_ui::RecorderDisposition::Adopted);
                 }
                 Err(e) => {
                     if let Some(operation) = operation {
@@ -1716,6 +1764,8 @@ impl WordApp {
                     }
                     self.chat_recording_id = None;
                     self.notify_error(e);
+                    self.restore_runtime_evidence
+                        .note_host_recorder(&key, backup_ui::RecorderDisposition::Discarded);
                 }
             }
         }
@@ -2030,29 +2080,10 @@ impl WordApp {
                         } else {
                             ui.horizontal(|ui| {
                                 if ui.ww_button("録音する（英語）").clicked() {
-                                    if !self.stop_speech() {
-                                        return;
-                                    }
-                                    let operation =
-                                        DiagnosticOperation::begin(DiagnosticEntry::Recording);
-                                    match Recorder::start() {
-                                        Ok(r) => {
-                                            operation.event(
-                                                DiagnosticStage::Record,
-                                                DiagnosticEvent::Started,
-                                            );
-                                            self.recording_operation = Some(operation);
-                                            self.recording_cancel_confirm = false;
-                                            self.recorder = Some(r);
-                                        }
-                                        Err(e) => {
-                                            operation.fail(
-                                                DiagnosticStage::Record,
-                                                DiagnosticError::Unavailable,
-                                            );
-                                            self.notify_error(e);
-                                        }
-                                    }
+                                    self.start_host_recording_with(
+                                        None,
+                                        media::RecorderAttempt::start,
+                                    );
                                 }
                                 if ui
                                     .add_enabled(
@@ -3014,6 +3045,7 @@ impl WordApp {
         }
     }
     fn update_ui(&mut self, ctx: &egui::Context) {
+        self.speaker.collect_retired();
         self.note_qwen_host_coverage();
         self.restore_runtime_evidence.collect_finished();
         let page_tint = self.effective_tint().page;
@@ -3171,8 +3203,10 @@ impl eframe::App for WordApp {
         }
         if self.chat_recording_id.is_some() {
             self.stop_recording();
-        } else {
-            self.recorder = None;
+        } else if let Some((key, recorder)) = self.take_host_recording() {
+            drop(recorder);
+            self.restore_runtime_evidence
+                .note_host_recorder(&key, backup_ui::RecorderDisposition::Discarded);
         }
         self.stop_speech();
         self.credit_time();
@@ -3871,7 +3905,7 @@ pub(super) mod c0_app_lifetime_tests {
         assert!(!p.lost);
         assert_eq!(p.epoch, 0);
         assert!(p.owners.is_empty());
-        evidence_test::observe_unknown(app);
+        evidence_test::observe_ready(app);
     }
 
     #[test]
@@ -3958,13 +3992,13 @@ pub(super) mod c0_app_lifetime_tests {
         let before = evidence_test::probe(&evidence);
         assert_eq!(evidence_test::owner(&evidence, id).lifecycle, "Retiring");
         for _ in 0..3 {
-            evidence_test::observe_unknown(&f.app);
+            evidence_test::observe_blocked(&f.app);
         }
         assert_eq!(evidence_test::probe(&evidence), before);
         harness_tests::frame(&f.ctx, &mut f.app, false);
         assert_eq!(evidence_test::owner(&evidence, id).lifecycle, "Quiesced");
         assert!(evidence_test::probe(&evidence).epoch > before.epoch);
-        evidence_test::observe_unknown(&f.app);
+        evidence_test::observe_ready(&f.app);
     }
 
     #[test]
@@ -4014,7 +4048,7 @@ pub(super) mod c0_app_lifetime_tests {
         let raw = f.app.unsaved_chat_audio.clone();
         let stamp = evidence_test::probe(&f.app.restore_runtime_evidence);
         for _ in 0..3 {
-            evidence_test::observe_busy_and_unknown(&f.app);
+            evidence_test::observe_busy_and_blocked(&f.app);
             assert_eq!(
                 disk_tree(&f.root, f.app.storage.as_ref().unwrap()),
                 disk,
@@ -4176,7 +4210,7 @@ pub(super) mod c0_app_lifetime_tests {
             harness_tests::frame(&f.ctx, &mut f.app, false);
             assert!(!evidence_test::probe(&evidence).lost);
             assert!(!evidence_test::probe(&evidence).never_started);
-            evidence_test::observe_unknown(&f.app);
+            evidence_test::observe_ready(&f.app);
         }
     }
 
@@ -4555,6 +4589,447 @@ pub(super) mod c0_app_lifetime_tests {
                 f.app.tick(&f.ctx);
                 assert!(f.app.pending.is_none());
             }
+        }
+    }
+    // Host recording uses the synthetic input backend; no microphone is accessed.
+    #[test]
+    fn h_r_on_exit_routes_study_discard_and_chat_save_by_actual_owner() {
+        use crate::media::c0_recorder_tests::{pcm, synthetic, Case};
+        for chat in [false, true] {
+            let mut f = Fixture::new();
+            let id = chat.then(|| f.app.progress.chats[0].id.clone());
+            let mut w = None;
+            f.app.start_host_recording_with(id, |a| {
+                w = Some(a.witness());
+                synthetic(a, Case::default())
+            });
+            assert!(f.app.recorder.is_some());
+            eframe::App::on_exit(&mut f.app, None);
+            assert!(f.app.recorder.is_none() && f.app.wav.is_none());
+            assert!(f.app.chat_recording_id.is_none());
+            let s = w.unwrap().snapshot();
+            assert!(s.data_gone && s.error_gone);
+            if chat {
+                assert!(f.app.unsaved_chat_audio.is_none());
+                let attachment = &f.app.progress.chats[0].draft_attachments[0];
+                let bytes = wordweave5::assets::AssetStore::new(f.root.join("data"))
+                    .read(&attachment.original)
+                    .unwrap();
+                assert_eq!(pcm(&bytes), vec![1000; 4000]);
+            } else {
+                assert!(f.app.progress.chats[0].draft_attachments.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn h_r_chat_storage_failure_retains_exact_captured_audio() {
+        use crate::media::c0_recorder_tests::{pcm, synthetic, Case};
+        let mut f = Fixture::new();
+        let id = f.app.progress.chats[0].id.clone();
+        f.app
+            .start_host_recording_with(Some(id.clone()), |a| synthetic(a, Case::default()));
+        // Block the real local asset directory with an ordinary fixture-owned file.
+        let assets = f.root.join("data/assets");
+        assert!(
+            !assets.exists(),
+            "fixture requires a fresh store without assets"
+        );
+        std::fs::write(&assets, b"synthetic directory blocker").unwrap();
+        f.app.stop_recording();
+        let (saved_id, bytes) = f
+            .app
+            .unsaved_chat_audio
+            .as_ref()
+            .expect("failed save retains bytes");
+        assert_eq!(saved_id, &id);
+        assert_eq!(pcm(bytes), vec![1000; 4000]);
+        assert!(f.app.recorder.is_none());
+        let bytes = bytes.clone();
+        for _ in 0..3 {
+            let _ = f.app.observe_restore_runtime();
+        }
+        assert_eq!(f.app.unsaved_chat_audio.as_ref().unwrap().1, bytes);
+        assert_eq!(
+            std::fs::read(assets).unwrap(),
+            b"synthetic directory blocker"
+        );
+    }
+    #[test]
+    fn h_r_actual_stop_preserves_pcm_and_waits_for_each_callback() {
+        use crate::media::c0_recorder_tests::{pcm, synthetic, Case};
+        for guard in [0, 1] {
+            let mut f = Fixture::new();
+            let case = Case {
+                hold_guard: Some(guard),
+                ..Case::default()
+            };
+            let probe = case.probe.clone();
+            let mut witness = None;
+            f.app.start_host_recording_with(None, |a| {
+                witness = Some(a.witness());
+                synthetic(a, case)
+            });
+            let witness = witness.unwrap();
+            assert_eq!(
+                f.app.recorder.as_ref().unwrap().identity(),
+                witness.identity()
+            );
+            f.app.stop_recording();
+            assert!(f.app.recorder.is_none());
+            assert_eq!(pcm(f.app.wav.as_ref().unwrap()), vec![1000; 4000]);
+            let before = evidence_test::probe(&f.app.restore_runtime_evidence);
+            let calls = probe.calls();
+            for _ in 0..3 {
+                let _ = f.app.observe_restore_runtime();
+            }
+            assert_eq!(probe.calls(), calls);
+            assert_eq!(
+                evidence_test::probe(&f.app.restore_runtime_evidence),
+                before
+            );
+            let observed = witness.snapshot();
+            assert_eq!(observed.data_gone, guard != 0);
+            assert_eq!(observed.error_gone, guard != 1);
+            probe.release();
+            harness_tests::frame(&f.ctx, &mut f.app, false);
+            let observed = witness.snapshot();
+            assert!(observed.data_gone && observed.error_gone);
+            assert_eq!(pcm(f.app.wav.as_ref().unwrap()), vec![1000; 4000]);
+            assert_eq!(probe.calls(), (1, 0, 1));
+        }
+    }
+
+    #[test]
+    fn h_r_failed_start_then_retry_and_cancel_do_not_drop_old_callback() {
+        use crate::media::c0_recorder_tests::{synthetic, Case};
+        use std::sync::atomic::Ordering;
+        let mut f = Fixture::new();
+        let case = Case {
+            hold_guard: Some(0),
+            ..Case::default()
+        };
+        let old_probe = case.probe.clone();
+        old_probe.fail_play.store(true, Ordering::SeqCst);
+        let mut old = None;
+        f.app.start_host_recording_with(None, |a| {
+            old = Some(a.witness());
+            synthetic(a, case)
+        });
+        assert!(f.app.recorder.is_none());
+        let old = old.unwrap();
+        assert!(!old.snapshot().data_gone);
+        let mut next = None;
+        f.app.start_host_recording_with(None, |a| {
+            next = Some(a.witness());
+            synthetic(a, Case::default())
+        });
+        let next = next.unwrap();
+        assert_ne!(old.identity(), next.identity());
+        f.app.cancel_recording();
+        assert!(f.app.recorder.is_none() && f.app.wav.is_none());
+        assert!(next.snapshot().data_gone && next.snapshot().error_gone);
+        assert!(!old.snapshot().data_gone);
+        old_probe.release();
+        harness_tests::frame(&f.ctx, &mut f.app, false);
+        assert!(old.snapshot().data_gone && old.snapshot().error_gone);
+    }
+
+    // Exercise the actual explicit-discard button, not finish() as a substitute.
+    #[test]
+    fn h_a_timeout_and_no_session_do_not_invent_explicit_discard() {
+        for timeout in [false, true] {
+            let mut f = Fixture::new();
+            if timeout {
+                f.app.start(5);
+                assert!(f.app.session.is_some());
+            }
+            f.app.answer = "not explicitly discarded".into();
+            f.app.ink.strokes = vec![vec![[0.1, 0.2]]];
+            f.app.wav = Some(vec![51, 52]);
+            if timeout {
+                f.app.finish_session(super::session_end::EndReason::Time);
+            } else {
+                f.app.study_end_confirm = true;
+                h_a_click_study_end(&mut f, "未記録の回答を破棄して終了");
+            }
+            assert!(f.app.session.is_none());
+            assert_eq!(f.app.answer, "not explicitly discarded");
+            assert_eq!(f.app.ink.strokes, vec![vec![[0.1, 0.2]]]);
+            assert_eq!(f.app.wav, Some(vec![51, 52]));
+        }
+    }
+    fn h_a_click_study_end(f: &mut Fixture, label: &str) {
+        fn center(shape: &egui::epaint::Shape, label: &str) -> Option<egui::Pos2> {
+            match shape {
+                egui::epaint::Shape::Text(t) if t.galley.text() == label => {
+                    Some(t.pos + t.galley.size() * 0.5)
+                }
+                egui::epaint::Shape::Vec(v) => v.iter().find_map(|s| center(s, label)),
+                _ => None,
+            }
+        }
+        let draw = |f: &mut Fixture, events| {
+            f.ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1120., 850.),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| f.app.request_study_end(ui));
+                },
+            )
+        };
+        draw(f, vec![]);
+        let out = draw(f, vec![]);
+        let pos = out
+            .shapes
+            .iter()
+            .find_map(|s| center(&s.shape, label))
+            .expect("actual confirmation button must be visible");
+        for pressed in [true, false] {
+            draw(
+                f,
+                vec![
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+            );
+        }
+    }
+
+    #[test]
+    fn h_a_explicit_study_discard_clears_only_after_successful_finish() {
+        for fail_save in [false, true] {
+            let mut f = Fixture::new();
+            f.app.start(5);
+            assert!(
+                f.app.session.is_some(),
+                "fixture must have a real study session"
+            );
+            f.app.answer = "unrecorded answer".into();
+            f.app.ink.strokes = vec![vec![[0.1, 0.2]]];
+            f.app.wav = Some(vec![21, 22, 23]);
+            f.app.annotation.text = "unrelated annotation".into();
+            f.app.draft_text = "unrelated material input".into();
+            f.app.study_end_confirm = true;
+            f.app.dirty = true;
+            // Block real local save I/O while preserving the exact old file.
+            use std::os::windows::fs::OpenOptionsExt;
+            let path = f.root.join("data/progress.json");
+            let saved = std::fs::read(&path).unwrap();
+            let locked = fail_save.then(|| {
+                std::fs::OpenOptions::new()
+                    .read(true)
+                    .share_mode(0)
+                    .open(&path)
+                    .unwrap()
+            });
+            h_a_click_study_end(&mut f, "未記録の回答を破棄して終了");
+            if fail_save {
+                assert!(
+                    f.app.session.is_some(),
+                    "fixture must demonstrate actual save failure"
+                );
+                assert!(
+                    f.app.fatal.is_some(),
+                    "failure must be reported, not a no-op"
+                );
+                assert_eq!(f.app.answer, "unrecorded answer");
+                assert_eq!(f.app.ink.strokes, vec![vec![[0.1, 0.2]]]);
+                assert_eq!(f.app.wav, Some(vec![21, 22, 23]));
+            } else {
+                assert!(f.app.session.is_none());
+                assert!(f.app.answer.is_empty() && f.app.ink.empty() && f.app.wav.is_none());
+            }
+            assert_eq!(f.app.annotation.text, "unrelated annotation");
+            assert_eq!(f.app.draft_text, "unrelated material input");
+            drop(locked);
+            if fail_save {
+                assert_eq!(std::fs::read(path).unwrap(), saved);
+            }
+        }
+    }
+
+    #[test]
+    fn h_a_return_to_question_preserves_all_unrecorded_content() {
+        let mut f = Fixture::new();
+        f.app.start(5);
+        assert!(f.app.session.is_some());
+        f.app.answer = "keep answer".into();
+        f.app.ink.strokes = vec![vec![[0.1, 0.2]]];
+        f.app.wav = Some(vec![31, 32]);
+        f.app.study_end_confirm = true;
+        let stamp = evidence_test::probe(&f.app.restore_runtime_evidence);
+        h_a_click_study_end(&mut f, "問題に戻る");
+        assert!(f.app.session.is_some() && !f.app.study_end_confirm);
+        assert_eq!(f.app.answer, "keep answer");
+        assert_eq!(f.app.ink.strokes, vec![vec![[0.1, 0.2]]]);
+        assert_eq!(f.app.wav, Some(vec![31, 32]));
+        assert_eq!(evidence_test::probe(&f.app.restore_runtime_evidence), stamp);
+    }
+
+    #[test]
+    fn h_s_preview_stop_during_synthesis_becomes_ready_after_terminal_frame() {
+        use crate::media::c0_speaker_tests::begin_shared_tts;
+        let mut f = Fixture::new();
+        // Open the settings page through its normal frame initialization.
+        // An active editor on Home is correctly discarded by the navigation guard.
+        f.app.page = Page::Settings;
+        harness_tests::frame(&f.ctx, &mut f.app, false);
+        assert!(f.app.page == Page::Settings && f.app.settings_editor.active);
+        assert!(!f.app.settings_changed());
+        evidence_test::observe_ready(&f.app);
+        let settings = serde_json::to_value(&f.app.progress.settings).unwrap();
+        let p = begin_shared_tts(&mut f.app.speaker);
+        f.app.speech_visible = true;
+        f.app.settings_editor.preview_speech = true;
+
+        // Obtain the actual enabled stop button while synthesis is still Started.
+        harness_tests::frame(&f.ctx, &mut f.app, false);
+        harness_tests::frame(&f.ctx, &mut f.app, false);
+        assert!(f.app.speech_visible && f.app.settings_editor.preview_speech);
+        let pos = f.ctx.data(|data| {
+            assert_eq!(
+                data.get_temp::<bool>(egui::Id::new(("speech-control-enabled", "stop"))),
+                Some(true),
+                "stop must remain enabled during synthesis"
+            );
+            data.get_temp::<egui::Rect>(egui::Id::new(("speech-control", "stop")))
+                .expect("visible synthesis stop button")
+                .center()
+        });
+        for pressed in [true, false] {
+            let _ = f.ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1120.0, 850.0),
+                    )),
+                    events: vec![
+                        egui::Event::PointerMoved(pos),
+                        egui::Event::PointerButton {
+                            pos,
+                            button: egui::PointerButton::Primary,
+                            pressed,
+                            modifiers: egui::Modifiers::NONE,
+                        },
+                    ],
+                    ..Default::default()
+                },
+                |ctx| f.app.update_ui(ctx),
+            );
+        }
+        assert_eq!(
+            p.calls()[1..],
+            [1, 0, 0],
+            "real stop requests cancellation once"
+        );
+        harness_tests::frame(&f.ctx, &mut f.app, false);
+        assert!(!f.app.speech_visible);
+        assert!(f.app.speaker.restore_observation().retiring);
+        evidence_test::observe_blocked(&f.app);
+        assert_eq!(p.calls()[2..], [0, 0]);
+
+        p.terminal();
+        harness_tests::frame(&f.ctx, &mut f.app, false);
+        assert_eq!(
+            p.calls()[2..],
+            [0, 1],
+            "retired preview never adopts a player"
+        );
+        assert!(!f.app.speaker.restore_observation().retiring);
+        evidence_test::observe_ready(&f.app);
+        assert!(!f.app.settings_editor.preview_speech);
+        assert_eq!(
+            serde_json::to_value(&f.app.progress.settings).unwrap(),
+            settings
+        );
+    }
+
+    #[test]
+    fn h_s_hidden_frame_collects_tts_without_adopting_result() {
+        use crate::media::c0_speaker_tests::begin_shared_tts;
+        let mut f = Fixture::new();
+        let p = begin_shared_tts(&mut f.app.speaker);
+        f.app.speaker.stop().unwrap();
+        f.app.speech_visible = false;
+        let before = p.calls();
+        for _ in 0..3 {
+            let _ = f.app.observe_restore_runtime();
+        }
+        assert_eq!(p.calls(), before);
+        harness_tests::frame(&f.ctx, &mut f.app, false);
+        assert!(f.app.speaker.restore_observation().retiring);
+        assert_eq!(p.calls()[2..], [0, 0]);
+        p.terminal();
+        harness_tests::frame(&f.ctx, &mut f.app, false);
+        assert_eq!(p.calls()[2..], [0, 1]);
+        assert!(!f.app.speaker.restore_observation().retiring);
+        assert!(!f.app.speech_visible);
+    }
+
+    #[test]
+    fn h_s_hidden_failed_wav_waits_for_handler_on_real_update() {
+        use crate::media::c0_speaker_tests::{play_shared, Case, Fault, WAV};
+        let mut f = Fixture::new();
+        let case = Case {
+            retain: true,
+            ..Case::default()
+        };
+        let p = case.probe.clone();
+        *p.fault.lock().unwrap() = Fault::Play;
+        assert!(play_shared(&mut f.app.speaker, WAV, 1., case).is_err());
+        assert!(!f.app.speech_visible);
+        assert!(!f.app.speaker.restore_observation().active);
+        let calls = p.calls();
+        for _ in 0..3 {
+            let _ = f.app.observe_restore_runtime();
+        }
+        assert_eq!(p.calls(), calls);
+        harness_tests::frame(&f.ctx, &mut f.app, false);
+        assert!(f.app.speaker.restore_observation().retiring);
+        p.release();
+        harness_tests::frame(&f.ctx, &mut f.app, false);
+        assert!(!f.app.speaker.restore_observation().retiring);
+        assert_eq!(p.calls().iter().filter(|v| **v == "close").count(), 1);
+        assert_eq!(p.calls().iter().filter(|v| **v == "snapshot").count(), 0);
+    }
+
+    #[test]
+    fn h_s_panel_close_and_qwen_open_release_current_without_changing_preferences() {
+        use crate::media::c0_speaker_tests::{play_shared, Case, WAV};
+        for open_qwen in [false, true] {
+            let mut f = Fixture::new();
+            f.app.change_speech_volume(0.37).unwrap();
+            f.app.change_speech_repeat(true).unwrap();
+            let case = Case::default();
+            let p = case.probe.clone();
+            play_shared(&mut f.app.speaker, WAV, 1., case).unwrap();
+            f.app.speech_visible = true;
+            f.app.settings_editor.preview_speech = true;
+            if open_qwen {
+                f.app.qwen_store = qwen::empty_store();
+                f.app.open_qwen_reading(&qwen::entry());
+                assert!(f.app.qwen_dialog.is_some());
+            } else {
+                assert!(f.app.stop_speech());
+            }
+            assert!(!f.app.speech_visible);
+            assert!(!f.app.settings_editor.preview_speech);
+            assert!(!f.app.speaker.restore_observation().active);
+            assert_eq!(p.calls().iter().filter(|v| **v == "close").count(), 1);
+            assert_eq!(f.app.progress.settings.speech_volume, 0.37);
+            assert!(f.app.progress.settings.speech_repeat);
         }
     }
 }
