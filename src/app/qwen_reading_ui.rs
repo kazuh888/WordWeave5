@@ -129,7 +129,7 @@ mod trial_egress_tests {
 use super::{
     backup_ui::{
         AudioLoadDisposition, MediaOwnerKind, RecorderDisposition, RetirementRecordOutcome,
-        RuntimeTransition,
+        RuntimeIdentity, RuntimeTransition,
     },
     controls::{Button, UiControls},
     WordApp,
@@ -158,6 +158,7 @@ use wordweave5::{
 pub(super) enum QwenAction {
     Cancel,
     Close,
+    ViewportClose,
     Send(PreparedId),
     Restart,
     GoToSettings,
@@ -174,6 +175,7 @@ pub(super) struct QwenRuntimeSnapshot {
     pub(super) has_raw_audio: bool,
     pub(super) has_sent_preview: bool,
     pub(super) runtime_present: bool,
+    pub(super) runtime_identity: Option<RuntimeIdentity>,
     pub(super) recorder_present: bool,
     pub(super) recorder_identity: Option<RecorderIdentity>,
     pub(super) audio_job_present: bool,
@@ -187,12 +189,24 @@ pub(super) struct QwenRetirementObservation {
     pub(super) has_raw_audio: bool,
     pub(super) has_sent_preview: bool,
     pub(super) runtime_present: bool,
+    pub(super) runtime_identity: Option<RuntimeIdentity>,
+    pub(super) explicit_discard: bool,
     pub(super) recorder_present: bool,
     pub(super) recorder_identity: Option<RecorderIdentity>,
     pub(super) audio_job_present: bool,
     pub(super) audio_load_identity: Option<qwen_audio::AudioLoadIdentity>,
     pub(super) speaker_present: bool,
     pub(super) speaker_identity: Option<SpeakerIdentity>,
+}
+impl QwenRetirementObservation {
+    pub(super) fn has_volatile_content(&self) -> bool {
+        self.controller.has_audio()
+            || self.has_raw_audio
+            || self.controller.has_prepared()
+            || self.controller.has_result()
+            || self.has_sent_preview
+            || self.controller.has_settings_draft()
+    }
 }
 impl QwenDialog {
     pub(super) fn restore_runtime_snapshot(&self) -> QwenRuntimeSnapshot {
@@ -201,6 +215,15 @@ impl QwenDialog {
             has_raw_audio: self.raw_audio.is_some(),
             has_sent_preview: self.sent_preview.is_some(),
             runtime_present: self.runtime.is_some(),
+            runtime_identity: self
+                .runtime_identity
+                .as_ref()
+                .filter(|id| {
+                    self.runtime
+                        .as_ref()
+                        .is_some_and(|runtime| id.matches(runtime))
+                })
+                .cloned(),
             recorder_present: self.recorder.is_some(),
             recorder_identity: self.recorder.as_ref().map(Recorder::identity),
             audio_job_present: self.audio_job.is_some(),
@@ -219,6 +242,8 @@ impl QwenDialog {
             has_raw_audio: snapshot.has_raw_audio,
             has_sent_preview: snapshot.has_sent_preview,
             runtime_present: snapshot.runtime_present,
+            runtime_identity: snapshot.runtime_identity,
+            explicit_discard: false,
             recorder_present: snapshot.recorder_present,
             recorder_identity: snapshot.recorder_identity,
             audio_job_present: snapshot.audio_job_present,
@@ -242,6 +267,7 @@ impl QwenDialog {
             || snapshot.has_raw_audio
             || snapshot.has_sent_preview
             || snapshot.runtime_present
+            || self.runtime_identity.is_some()
             || snapshot.recorder_present
             || snapshot.audio_job_present
             || snapshot.speaker_present
@@ -260,12 +286,14 @@ impl QwenDialog {
             .as_ref()
             .is_some_and(|bound| std::rc::Rc::ptr_eq(bound, evidence))
     }
-    fn record_runtime_retirement(&mut self) {
+    fn record_runtime_retirement(&mut self, explicit_discard: bool) {
         if self.runtime_retirement_recorded {
             return;
         }
         if self.runtime_retirement_observation.is_none() {
-            self.runtime_retirement_observation = Some(self.retirement_observation());
+            let mut first = self.retirement_observation();
+            first.explicit_discard = explicit_discard;
+            self.runtime_retirement_observation = Some(first);
         }
         if let Some(evidence) = self.runtime_evidence.as_ref() {
             let outcome = evidence.retire_qwen(
@@ -332,6 +360,14 @@ impl QwenDialog {
     }
 }
 
+#[cfg(test)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RuntimeReleaseFault {
+    Spawn,
+    Handoff,
+    Panic,
+}
+
 pub(super) struct QwenDialog {
     runtime_evidence: Option<std::rc::Rc<super::backup_ui::RestoreRuntimeEvidence>>,
     runtime_retirement_recorded: bool,
@@ -349,6 +385,9 @@ pub(super) struct QwenDialog {
     #[cfg(test)]
     speaker_factory: Option<Box<dyn FnOnce(SpeakerAttempt, &[u8], f64) -> Result<Speaker, String>>>,
     runtime: Option<tokio::runtime::Runtime>,
+    runtime_identity: Option<RuntimeIdentity>,
+    #[cfg(test)]
+    release_fault: Option<RuntimeReleaseFault>,
     pub(super) settings_requested: bool,
     credential_present: bool,
     audio_job: Option<AudioLoadJob>,
@@ -425,6 +464,9 @@ impl QwenDialog {
             #[cfg(test)]
             speaker_factory: None,
             runtime: None,
+            runtime_identity: None,
+            #[cfg(test)]
+            release_fault: None,
             settings_requested: false,
             credential_present: settings.credential_present,
             audio_job: None,
@@ -446,7 +488,7 @@ impl QwenDialog {
                 ReadingPhase::Invalidated | ReadingPhase::Closed
             )
         {
-            self.record_runtime_retirement();
+            self.record_runtime_retirement(false);
             self.controller.invalidate_target();
             self.stop_media();
             self.raw_audio = None;
@@ -631,13 +673,78 @@ impl QwenDialog {
         self.stop_playback();
     }
     pub(super) fn close(&mut self) {
-        self.record_runtime_retirement();
+        self.close_with_disposition(false);
+    }
+    fn close_with_disposition(&mut self, explicit_discard: bool) {
+        self.record_runtime_retirement(explicit_discard);
         self.controller.close();
         self.stop_media();
         self.raw_audio = None;
         self.sent_preview = None;
         if let Some(runtime) = self.runtime.take() {
+            self.release_runtime(runtime);
+        }
+    }
+    fn release_runtime(&mut self, runtime: tokio::runtime::Runtime) {
+        let owner = self.controller.runtime_snapshot().owner();
+        let Some(evidence) = &self.runtime_evidence else {
             runtime.shutdown_background();
+            return;
+        };
+        let Some(id) = self.runtime_identity.take().filter(|id| {
+            id.matches(&runtime)
+                && self.runtime_retirement_recorded
+                && self
+                    .runtime_retirement_observation
+                    .as_ref()
+                    .is_some_and(|first| {
+                        first.controller.owner() == owner
+                            && first.runtime_identity.as_ref() == Some(id)
+                    })
+        }) else {
+            evidence.runtime_release_failed(owner);
+            runtime.shutdown_background();
+            return;
+        };
+
+        // Never capture the runtime in a spawn closure: a failed spawn drops its captures here.
+        let (send, receive) = std::sync::mpsc::sync_channel::<tokio::runtime::Runtime>(1);
+        #[cfg(test)]
+        let fault = self.release_fault.take();
+        let spawn = || {
+            std::thread::Builder::new()
+                .name("qwen-runtime-release".into())
+                .spawn(move || {
+                    let runtime = receive.recv().expect("runtime handoff");
+                    drop(runtime);
+                    #[cfg(test)]
+                    if fault == Some(RuntimeReleaseFault::Panic) {
+                        panic!("synthetic release failure");
+                    }
+                })
+        };
+        #[cfg(test)]
+        let spawn = || {
+            if fault == Some(RuntimeReleaseFault::Spawn) {
+                return Err(std::io::Error::other("synthetic spawn failure"));
+            }
+            if fault == Some(RuntimeReleaseFault::Handoff) {
+                drop(spawn);
+                return std::thread::Builder::new().spawn(|| {});
+            }
+            spawn()
+        };
+        let Ok(handle) = spawn() else {
+            evidence.runtime_release_failed(owner);
+            runtime.shutdown_background();
+            return;
+        };
+        match send.send(runtime) {
+            Ok(()) => evidence.retire_runtime(owner, &id, handle),
+            Err(error) => {
+                evidence.runtime_release_failed(owner);
+                error.0.shutdown_background();
+            }
         }
     }
     #[cfg(test)]
@@ -722,8 +829,15 @@ impl QwenDialog {
     }
     pub(super) fn dispatch_frame(&mut self, actions: &[QwenAction], ctx: &egui::Context) -> bool {
         // Cancellation wins even if a send or ready completion occurs in this same frame.
-        if actions.iter().any(|a| matches!(a, QwenAction::Close)) {
+        if actions
+            .iter()
+            .any(|a| matches!(a, QwenAction::ViewportClose))
+        {
             self.close();
+            return true;
+        }
+        if actions.iter().any(|a| matches!(a, QwenAction::Close)) {
+            self.close_with_disposition(true);
             return true;
         }
         if actions.iter().any(|a| matches!(a, QwenAction::Cancel)) {
@@ -747,8 +861,10 @@ impl QwenDialog {
                             .build()
                         {
                             Ok(runtime) => {
+                                let id = RuntimeIdentity::for_runtime(&runtime);
+                                self.runtime_identity = Some(id.clone());
                                 self.runtime = Some(runtime);
-                                self.note_runtime_transition(RuntimeTransition::RuntimeCreated);
+                                self.note_runtime_transition(RuntimeTransition::RuntimeStarted(id));
                             }
                             Err(_) => {
                                 self.notice = Some("評価処理を開始できません。閉じて開き直してください。送信していません。".into());
@@ -789,7 +905,7 @@ impl QwenDialog {
                         )
                     {
                         self.settings_requested = true;
-                        self.close();
+                        self.close_with_disposition(true);
                         return true;
                     }
                     Ok(())
@@ -860,7 +976,9 @@ impl QwenDialog {
                     self.stop_playback();
                     Ok(())
                 }
-                QwenAction::Cancel | QwenAction::Close => unreachable!(),
+                QwenAction::Cancel | QwenAction::Close | QwenAction::ViewportClose => {
+                    unreachable!()
+                }
             };
             if let Err(e) = result {
                 self.notice = Some(user_error(&e).into());
@@ -1232,8 +1350,8 @@ impl QwenDialog {
                 });
                 record_rect(ctx, "qwen-footer", footer.response.rect);
             });
-        if response.should_close() {
-            actions.push(QwenAction::Close);
+        if response.should_close() || ctx.input(|i| i.viewport().close_requested()) {
+            actions.push(QwenAction::ViewportClose);
         }
         self.dispatch_frame(&actions, ctx)
     }
@@ -1974,11 +2092,11 @@ pub(super) mod c0_qwen_owner_tests {
         assert!(first.owners[2]);
         d.close();
         drop(d);
-        super::c0_audio_load_owner_tests::assert_discarded(&evidence, id, &witness);
+        super::c0_audio_load_owner_tests::assert_proven_discarded(&evidence, id, &witness);
         evidence.collect_finished();
         let record = evidence_test::owner(&evidence, id);
         assert!(!record.media_lost[1]);
-        assert_ne!(record.lifecycle, "Quiesced");
+        assert_eq!(record.lifecycle, "Quiesced");
         assert_eq!(record.retirement, Some(first));
         assert!(
             super::super::backup_ui::c0_audio_load_evidence_tests::retirement(&evidence, id)
@@ -2010,9 +2128,16 @@ pub(super) mod c0_qwen_owner_tests {
             "only RuntimeCreated; failed human_send is not SendStarted"
         );
         let id = d.controller.runtime_snapshot().owner();
+        let release = super::h_q_runtime_tests::hold_runtime(&d);
         drop(d);
         evidence.collect_finished();
-        assert!(evidence_test::owner(&evidence, id).runtime_unknown);
+        assert_eq!(evidence_test::owner(&evidence, id).lifecycle, "Retiring");
+        assert!(!evidence_test::owner(&evidence, id).runtime_unknown);
+        release
+            .send(())
+            .expect("fixture: runtime remains held until explicit release");
+        super::h_q_runtime_tests::collect_quiesced(&evidence, id);
+        assert_eq!(wire.count(), 0);
     }
 }
 
@@ -2111,16 +2236,21 @@ pub(super) mod c0_audio_load_owner_tests {
             std::thread::yield_now();
         }
     }
-    pub(crate) fn assert_discarded(e: &RestoreRuntimeEvidence, owner: u64, w: &AudioLoadWitness) {
+    pub(crate) fn assert_proven_discarded(
+        e: &RestoreRuntimeEvidence,
+        owner: u64,
+        w: &AudioLoadWitness,
+    ) {
         wait(w);
         e.collect_finished();
         let p = load_test::load(e, &w.identity());
         assert_eq!(p.owner, owner);
         assert_eq!(p.disposition, "Discarded");
-        assert!(p.finished && p.quiesced && p.decoder_unknown);
+        assert_eq!(w.snapshot().decoder_stopped(), Some(true));
+        assert!(p.finished && p.quiesced && !p.decoder_unknown);
         assert!(w.snapshot().receiver_state() == AudioLoadReceiverState::Dropped);
         assert!(!old::owner(e, owner).media_lost[1]);
-        assert_ne!(old::owner(e, owner).lifecycle, "Quiesced");
+        assert_eq!(old::owner(e, owner).lifecycle, "Quiesced");
     }
 
     #[test]
@@ -2217,7 +2347,7 @@ pub(super) mod c0_audio_load_owner_tests {
         a.close();
         a.close();
         drop(a);
-        assert_discarded(&e, owner, &next);
+        assert_proven_discarded(&e, owner, &next);
         assert!(load_test::retirement(&e, owner) == first_dto);
         b.close();
     }
@@ -2649,5 +2779,412 @@ pub(super) mod c0_speaker_owner_tests {
         d.close();
         drop(d);
         assert_eq!(p.calls(), calls, "release must not repeat on close or Drop");
+    }
+}
+
+#[cfg(test)]
+mod h_d_host_tests {
+    use super::super::backup_ui::{
+        c0_audio_load_evidence_tests as loads, c0_evidence_tests as owners, RestoreRuntimeEvidence,
+    };
+    use super::c0_audio_load_owner_tests::{wait, Files};
+    use super::*;
+    use std::rc::Rc;
+
+    #[test]
+    fn h_d_proven_decoder_close_keeps_first_identity_and_dto() {
+        for valid in [false, true] {
+            let mut files = Files::new();
+            let e = Rc::new(RestoreRuntimeEvidence::new_qwen_scope());
+            let mut d = c0_qwen_owner_tests::bound(e.clone());
+            d.select_audio(Some(files.path(valid)));
+            let w = d.audio_job.as_ref().unwrap().runtime_witness();
+            files.track(w.clone());
+            // Finish before close so this is a deterministic normal decode, not a cancel race.
+            wait(&w);
+            assert_eq!(w.snapshot().decoder_stopped(), Some(true));
+            let first = owners::retirement(&d.retirement_observation());
+            assert!(first.owners[2]);
+            d.close();
+            d.close();
+            drop(d);
+            e.collect_finished();
+            let p = loads::load(&e, &w.identity());
+            assert_eq!(p.owner, first.owner);
+            assert_eq!(p.disposition, "Discarded");
+            assert!(p.finished && p.quiesced);
+            assert!(!p.decoder_unknown);
+            assert!(w.snapshot().receiver_state() == qwen_audio::AudioLoadReceiverState::Dropped);
+            let owner = owners::owner(&e, first.owner);
+            assert!(!owner.media_lost[1]);
+            assert!(owner.adoption_revoked);
+            assert_eq!(owner.lifecycle, "Quiesced");
+            assert_eq!(owner.retirement, Some(first));
+            let frozen = owners::probe(&e);
+            for _ in 0..3 {
+                e.snapshot();
+            }
+            assert_eq!(owners::probe(&e), frozen);
+        }
+    }
+
+    #[test]
+    fn h_d_decoder_finished_does_not_consume_result_or_retire_live_dialog() {
+        let mut files = Files::new();
+        let e = Rc::new(RestoreRuntimeEvidence::new_qwen_scope());
+        let mut d = c0_qwen_owner_tests::bound(e.clone());
+        let owner = d.controller.runtime_snapshot().owner();
+        d.select_audio(Some(files.path(true)));
+        let w = d.audio_job.as_ref().unwrap().runtime_witness();
+        files.track(w.clone());
+        wait(&w);
+        e.collect_finished();
+        let pending = loads::load(&e, &w.identity());
+        assert!(!pending.decoder_unknown);
+        assert!(!pending.quiesced);
+        assert_eq!(pending.disposition, "Awaiting");
+        assert_eq!(owners::owner(&e, owner).lifecycle, "Live");
+        assert!(d.audio_job.is_some());
+        assert!(d.raw_audio.is_none());
+        assert!(w.snapshot().receiver_state() == qwen_audio::AudioLoadReceiverState::Open);
+        d.poll_audio();
+        let bytes = d.raw_audio.clone().expect("real RIFF adopted");
+        assert!(loads::load(&e, &w.identity()).quiesced);
+        let epoch = owners::probe(&e).epoch;
+        for _ in 0..3 {
+            e.snapshot();
+            d.restore_runtime_snapshot();
+        }
+        assert_eq!(d.raw_audio.as_ref(), Some(&bytes));
+        assert_eq!(owners::probe(&e).epoch, epoch);
+        assert_eq!(owners::owner(&e, owner).lifecycle, "Live");
+    }
+}
+
+#[cfg(test)]
+mod h_q_runtime_tests {
+    use super::super::backup_ui::{c0_evidence_tests as evidence, RestoreRuntimeEvidence};
+    use super::c0_fixture::{audio, Reply, Store, Wire};
+    use super::*;
+    use std::{
+        rc::Rc,
+        sync::mpsc,
+        time::{Duration, Instant},
+    };
+
+    fn runtime_dialog(e: Rc<RestoreRuntimeEvidence>) -> (QwenDialog, Arc<Wire>) {
+        let wire = Wire::new(Reply::Pending);
+        let mut d = QwenDialog::new(
+            &c0_qwen_owner_tests::entry(),
+            Store::configured(),
+            wire.clone(),
+        )
+        .unwrap();
+        d.bind_runtime_evidence(e);
+        let mut donor = c0_qwen_owner_tests::unbound();
+        donor.accept_recording(CapturedRecording {
+            wav: audio(),
+            warning: None,
+        });
+        let foreign = donor.controller.prepare().unwrap().id;
+        d.dispatch_frame(&[QwenAction::Send(foreign)], &egui::Context::default());
+        assert!(d.runtime.is_some(), "production runtime creation reached");
+        assert_eq!(d.controller.view().phase, ReadingPhase::Input);
+        assert!(d.sent_preview.is_none());
+        assert_eq!(wire.count(), 0);
+        (d, wire)
+    }
+
+    // Keep the actual runtime Drop from returning; no synthetic stop acknowledgement.
+    // Receiver disconnect also releases the task during assertion unwinding.
+    pub(super) fn hold_runtime(d: &QwenDialog) -> mpsc::Sender<()> {
+        let (release, wait) = mpsc::channel();
+        let (entered, ready) = mpsc::channel();
+        d.runtime.as_ref().unwrap().spawn_blocking(move || {
+            entered.send(()).unwrap();
+            let _ = wait.recv_timeout(Duration::from_secs(5));
+        });
+        ready
+            .recv_timeout(Duration::from_secs(5))
+            .expect("fixture: blocking task entered");
+        release
+    }
+
+    pub(super) fn collect_quiesced(e: &RestoreRuntimeEvidence, owner: u64) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            e.collect_finished();
+            if evidence::owner(e, owner).lifecycle == "Quiesced" {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "owner did not reach Quiesced after real release"
+            );
+            std::thread::yield_now();
+        }
+    }
+
+    #[test]
+    fn h_q_registered_runtime_waits_for_drop_and_collection_with_post_zero() {
+        let e = Rc::new(RestoreRuntimeEvidence::new_qwen_scope());
+        let (mut d, wire) = runtime_dialog(e.clone());
+        let release = hold_runtime(&d);
+        let first = evidence::retirement(&d.retirement_observation());
+        assert!(first.owners[0]);
+        d.close();
+        d.close();
+        drop(d);
+        e.collect_finished();
+        let held = evidence::owner(&e, first.owner);
+        assert!(held.adoption_revoked);
+        assert!(
+            !held.runtime_unknown,
+            "registered pending release is known, not lost"
+        );
+        assert_eq!(held.lifecycle, "Retiring");
+        assert_eq!(held.retirement, Some(first.clone()));
+        let frozen = evidence::probe(&e);
+        for _ in 0..3 {
+            e.snapshot();
+        }
+        assert_eq!(evidence::probe(&e), frozen);
+        release
+            .send(())
+            .expect("fixture: release still held during observation");
+        // Read-only snapshots cannot collect even if the release thread has finished.
+        for _ in 0..3 {
+            e.snapshot();
+        }
+        assert_eq!(evidence::probe(&e), frozen);
+        collect_quiesced(&e, first.owner);
+        let terminal = evidence::owner(&e, first.owner);
+        assert!(!terminal.runtime_unknown);
+        assert_eq!(terminal.retirement, Some(first));
+        let epoch = evidence::probe(&e).epoch;
+        e.collect_finished();
+        assert_eq!(
+            evidence::probe(&e).epoch,
+            epoch,
+            "terminal collection is idempotent"
+        );
+        assert_eq!(wire.count(), 0);
+    }
+
+    #[test]
+    fn h_q_one_runtime_release_cannot_complete_another_owner() {
+        let e = Rc::new(RestoreRuntimeEvidence::new_qwen_scope());
+        let (mut a, wa) = runtime_dialog(e.clone());
+        let (mut b, wb) = runtime_dialog(e.clone());
+        let aid = a.controller.runtime_snapshot().owner();
+        let bid = b.controller.runtime_snapshot().owner();
+        assert_ne!(aid, bid);
+        let release_a = hold_runtime(&a);
+        let release_b = hold_runtime(&b);
+        a.close();
+        b.close();
+        drop(a);
+        drop(b);
+        release_a.send(()).unwrap();
+        collect_quiesced(&e, aid);
+        assert_eq!(evidence::owner(&e, bid).lifecycle, "Retiring");
+        assert!(!evidence::owner(&e, bid).runtime_unknown);
+        release_b
+            .send(())
+            .expect("fixture: second runtime remained held");
+        collect_quiesced(&e, bid);
+        assert_eq!(wa.count(), 0);
+        assert_eq!(wb.count(), 0);
+    }
+
+    #[test]
+    fn h_q_only_explicit_close_or_valid_settings_disposes_initial_volatile_content() {
+        for route in 0..4 {
+            let e = Rc::new(RestoreRuntimeEvidence::new_qwen_scope());
+            // No credentials makes GoToSettings a valid existing action.
+            let mut d = QwenDialog::new(
+                &c0_qwen_owner_tests::entry(),
+                Store::new(None),
+                Wire::new(Reply::Pending),
+            )
+            .unwrap();
+            d.bind_runtime_evidence(e.clone());
+            d.raw_audio = Some(vec![61, 62]);
+            let first = evidence::retirement(&d.retirement_observation());
+            assert!(first.content[4]);
+            match route {
+                0 => {
+                    assert!(d.dispatch_frame(&[QwenAction::Close], &egui::Context::default()));
+                }
+                1 => {
+                    assert!(
+                        d.dispatch_frame(&[QwenAction::GoToSettings], &egui::Context::default())
+                    );
+                }
+                2 => {
+                    d.close();
+                }
+                _ => {
+                    d.check_target(None);
+                }
+            }
+            if route >= 2 {
+                // A later explicit close cannot repair an earlier unaccounted loss.
+                d.dispatch_frame(&[QwenAction::Close], &egui::Context::default());
+            }
+            drop(d);
+            e.collect_finished();
+            let owner = evidence::owner(&e, first.owner);
+            assert_eq!(owner.retirement, Some(first));
+            assert_eq!(
+                owner.lifecycle,
+                if route < 2 { "Quiesced" } else { "Unknown" }
+            );
+        }
+    }
+
+    #[test]
+    fn h_q_play_failure_waits_for_retained_handler_and_preserves_confirmation() {
+        use super::super::backup_ui::c0_speaker_evidence_tests as speakers;
+        use crate::media::c0_speaker_tests::{synthetic, Case, Fault};
+        let e = Rc::new(RestoreRuntimeEvidence::new_qwen_scope());
+        let mut d = c0_qwen_owner_tests::bound(e.clone());
+        d.accept_recording(CapturedRecording {
+            wav: audio(),
+            warning: None,
+        });
+        let preview = d.controller.prepare().unwrap();
+        let raw = d.raw_audio.clone();
+        let reference = d.reference.clone();
+        let captured = Rc::new(std::cell::RefCell::new(None));
+        let capture = captured.clone();
+        let case = Case {
+            retain: true,
+            ..Case::default()
+        };
+        let probe = case.probe.clone();
+        *probe.fault.lock().unwrap() = Fault::Play;
+        d.speaker_factory = Some(Box::new(move |attempt, wav, rate| {
+            *capture.borrow_mut() = Some(attempt.identity());
+            synthetic(attempt, wav, rate, case)
+        }));
+        d.dispatch_frame(&[QwenAction::Play], &egui::Context::default());
+        let key = captured
+            .borrow()
+            .clone()
+            .expect("actual Play entered factory");
+        assert!(d.speaker.is_none());
+        assert!(d.notice.is_some());
+        assert!(speakers::contains(&e, &key));
+        e.collect_finished();
+        assert!(
+            !speakers::record(&e, &key).quiesced,
+            "retained handler is still live"
+        );
+        let calls = probe.calls();
+        assert_eq!(calls.iter().filter(|&&v| v == "close").count(), 1);
+        let epoch = evidence::probe(&e).epoch;
+        for _ in 0..3 {
+            e.snapshot();
+            d.restore_runtime_snapshot();
+        }
+        assert_eq!(evidence::probe(&e).epoch, epoch);
+        assert_eq!(probe.calls(), calls);
+        assert_eq!(d.raw_audio, raw);
+        assert_eq!(d.reference, reference);
+        assert_eq!(d.controller.view().preview.unwrap().id, preview.id);
+        probe.release();
+        e.collect_finished();
+        assert!(speakers::record(&e, &key).quiesced);
+        assert_eq!(d.raw_audio, raw);
+        assert_eq!(d.controller.view().preview.unwrap().id, preview.id);
+        assert_eq!(
+            probe.calls(),
+            calls,
+            "collection cannot close the player twice"
+        );
+    }
+
+    #[test]
+    fn h_q_release_faults_remain_unknown_after_another_owner_completes() {
+        for fault in [
+            RuntimeReleaseFault::Spawn,
+            RuntimeReleaseFault::Handoff,
+            RuntimeReleaseFault::Panic,
+        ] {
+            let e = Rc::new(RestoreRuntimeEvidence::new_qwen_scope());
+            let (mut d, wire) = runtime_dialog(e.clone());
+            let release = hold_runtime(&d);
+            let key = d
+                .runtime_identity
+                .clone()
+                .expect("real registered runtime key");
+            let first = d.retirement_observation();
+            let owner = first.controller.owner();
+            assert!(first.runtime_identity.as_ref() == Some(&key));
+            d.release_fault = Some(fault);
+            d.close();
+            assert!(d.runtime.is_none());
+            // If close synchronously drops runtime, the five-second guard has already expired
+            // and this send fails. Elapsed wall time itself is not the stopping oracle.
+            release
+                .send(())
+                .expect("close must not synchronously wait for runtime Drop");
+            drop(d);
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                e.collect_finished();
+                if evidence::owner(&e, owner).runtime_unknown {
+                    break;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "release failure was not recorded"
+                );
+                std::thread::yield_now();
+            }
+            let failed = evidence::owner(&e, owner);
+            assert_eq!(failed.lifecycle, "Unknown");
+            assert_eq!(failed.retirement, Some(evidence::retirement(&first)));
+            let (mut good, good_wire) = runtime_dialog(e.clone());
+            let good_owner = good.controller.runtime_snapshot().owner();
+            good.close();
+            drop(good);
+            collect_quiesced(&e, good_owner);
+            assert!(evidence::owner(&e, owner).runtime_unknown);
+            assert_eq!(evidence::owner(&e, owner).lifecycle, "Unknown");
+            assert_eq!(wire.count(), 0);
+            assert_eq!(good_wire.count(), 0);
+        }
+    }
+
+    #[test]
+    fn h_q_actual_viewport_close_keeps_unaccounted_content_unknown() {
+        let e = Rc::new(RestoreRuntimeEvidence::new_qwen_scope());
+        let mut d = c0_qwen_owner_tests::bound(e.clone());
+        d.raw_audio = Some(vec![61, 62]);
+        let owner = d.controller.runtime_snapshot().owner();
+        let ctx = egui::Context::default();
+        let mut input = egui::RawInput::default();
+        input
+            .viewports
+            .entry(egui::ViewportId::ROOT)
+            .or_default()
+            .events
+            .push(egui::ViewportEvent::Close);
+        let mut closed = false;
+        let _ = ctx.run(input, |ctx| {
+            closed = d.render(ctx);
+        });
+        assert!(closed, "real viewport close route must be reached");
+        let first = d
+            .runtime_retirement_observation
+            .as_ref()
+            .expect("first retirement retained");
+        assert!(first.has_raw_audio);
+        assert!(!first.explicit_discard);
+        drop(d);
+        e.collect_finished();
+        assert_eq!(evidence::owner(&e, owner).lifecycle, "Unknown");
     }
 }

@@ -47,6 +47,8 @@ enum RuntimeOwnerState {
 }
 #[derive(Clone)]
 struct RuntimeOwnerSnapshot {
+    runtime_identity: Option<RuntimeIdentity>,
+    runtime_stopped: bool,
     generation: u64,
     lifecycle: RuntimeOwnerState,
     adoption_revoked: bool,
@@ -57,6 +59,38 @@ struct RuntimeOwnerSnapshot {
     runtime_created: bool,
     task_state: ReadingRetirementState,
 }
+// The allocation prevents ABA after Tokio reuses an id. Check the native id
+// as well, so replacing the runtime without its registration is detectable.
+#[derive(Clone, Debug)]
+pub(super) struct RuntimeIdentity {
+    allocation: Rc<()>,
+    native: Option<tokio::runtime::Id>,
+}
+impl RuntimeIdentity {
+    pub(super) fn for_runtime(runtime: &tokio::runtime::Runtime) -> Self {
+        Self {
+            allocation: Rc::new(()),
+            native: Some(runtime.handle().id()),
+        }
+    }
+    #[cfg(test)]
+    pub(super) fn new() -> Self {
+        Self {
+            allocation: Rc::new(()),
+            native: None,
+        }
+    }
+    pub(super) fn matches(&self, runtime: &tokio::runtime::Runtime) -> bool {
+        self.native == Some(runtime.handle().id())
+    }
+}
+impl PartialEq for RuntimeIdentity {
+    fn eq(&self, other: &Self) -> bool {
+        Rc::ptr_eq(&self.allocation, &other.allocation)
+    }
+}
+impl Eq for RuntimeIdentity {}
+
 struct RuntimeOwnerRecord {
     observation: RuntimeOwnerSnapshot,
 }
@@ -66,6 +100,7 @@ struct RuntimeEvidenceState {
     // Actual custody awaiting collection. Completed owner history remains in
     // owners, but does not participate in the per-frame collection scan.
     witnesses: BTreeMap<u64, ReadingRuntimeWitness>,
+    runtime_releases: BTreeMap<u64, (RuntimeIdentity, std::thread::JoinHandle<()>)>,
     recorders: HashMap<RecorderIdentity, RecorderRecord>,
     recorder_witnesses: HashMap<RecorderIdentity, RecorderWitness>,
     speakers: HashMap<SpeakerIdentity, SpeakerRecord>,
@@ -368,6 +403,7 @@ pub(super) enum RuntimeTransition {
         present: bool,
         lost: bool,
     },
+    RuntimeStarted(RuntimeIdentity),
     RuntimeCreated,
 }
 #[derive(Clone, Copy)]
@@ -398,6 +434,7 @@ impl RestoreRuntimeEvidence {
                 epoch: 0,
                 owners: BTreeMap::new(),
                 witnesses: BTreeMap::new(),
+                runtime_releases: BTreeMap::new(),
                 recorders: HashMap::new(),
                 recorder_witnesses: HashMap::new(),
                 speakers: HashMap::new(),
@@ -709,7 +746,7 @@ impl RestoreRuntimeEvidence {
                 disposition: AudioLoadDisposition::Awaiting,
                 thread_state: AudioLoadThreadState::Running,
                 quiesced: false,
-                decoder_stop_unobserved: true,
+                decoder_stop_unobserved: false,
                 witness: Some(witness.clone()),
                 receiver_state: initial.receiver_state(),
                 cancel_requested: initial.cancel_requested(),
@@ -848,6 +885,8 @@ impl RestoreRuntimeEvidence {
                     media_owner_lost: [false; 3],
                     media_present: [false; 3],
                     runtime_created: false,
+                    runtime_identity: None,
+                    runtime_stopped: false,
                     task_state: ReadingRetirementState::OwnerAlive,
                 },
             },
@@ -889,13 +928,33 @@ impl RestoreRuntimeEvidence {
         if snapshot.owner() != owner || snapshot.generation() == u64::MAX {
             self.mark_lost();
         }
+        let duplicate_key = match &event {
+            RuntimeTransition::RuntimeStarted(id) => state
+                .owners
+                .values()
+                .any(|r| r.observation.runtime_identity.as_ref() == Some(id)),
+            _ => false,
+        };
         let record = state.owners.get_mut(&owner).expect("owner checked above");
         record.observation.generation = snapshot.generation();
         match event {
+            RuntimeTransition::RuntimeStarted(id) => {
+                let saved = &mut record.observation;
+                if saved.runtime_created
+                    || saved.retirement.is_some()
+                    || duplicate_key
+                    || id.native.is_none()
+                    || snapshot.state() != ReadingRetirementState::OwnerAlive
+                {
+                    saved.runtime_shutdown_unobserved = true;
+                } else {
+                    saved.runtime_identity = Some(id);
+                }
+                saved.runtime_created = true;
+            }
             RuntimeTransition::RuntimeCreated => {
                 record.observation.runtime_created = true;
-                record.observation.runtime_shutdown_unobserved |=
-                    record.observation.retirement.is_some();
+                record.observation.runtime_shutdown_unobserved = true;
             }
             RuntimeTransition::MediaOwnerChanged {
                 kind,
@@ -908,6 +967,48 @@ impl RestoreRuntimeEvidence {
                     lost || (present && record.observation.retirement.is_some());
             }
             _ => {}
+        }
+    }
+    pub(super) fn runtime_release_failed(&self, owner: u64) {
+        let Ok(mut state) = self.state.try_borrow_mut() else {
+            self.mark_lost();
+            return;
+        };
+        if let Some(record) = state.owners.get_mut(&owner) {
+            if !record.observation.runtime_shutdown_unobserved {
+                record.observation.runtime_shutdown_unobserved = true;
+                self.advance(&mut state);
+            }
+        } else {
+            self.mark_lost();
+        }
+    }
+    pub(super) fn retire_runtime(
+        &self,
+        owner: u64,
+        id: &RuntimeIdentity,
+        handle: std::thread::JoinHandle<()>,
+    ) {
+        let Ok(mut state) = self.state.try_borrow_mut() else {
+            self.mark_lost();
+            return;
+        };
+        let valid = state.owners.get(&owner).is_some_and(|record| {
+            let saved = &record.observation;
+            saved.runtime_created
+                && !saved.runtime_stopped
+                && saved.runtime_identity.as_ref() == Some(id)
+                && saved.retirement.as_ref().is_some_and(|first| {
+                    first.runtime_present && first.runtime_identity.as_ref() == Some(id)
+                })
+        }) && !state.runtime_releases.contains_key(&owner);
+        if !valid {
+            drop(state);
+            self.runtime_release_failed(owner);
+            return;
+        }
+        if self.advance(&mut state) {
+            state.runtime_releases.insert(owner, (id.clone(), handle));
         }
     }
     pub(super) fn retire_qwen(
@@ -927,6 +1028,17 @@ impl RestoreRuntimeEvidence {
             if first == observation {
                 return RetirementRecordOutcome::AlreadyRecorded;
             }
+            self.mark_lost();
+            return RetirementRecordOutcome::Lost;
+        }
+        if observation.explicit_discard
+            && !state.witnesses.get(&owner).is_some_and(|w| {
+                let live = w.snapshot();
+                live.owner() == owner
+                    && live.generation() == observation.controller.generation()
+                    && live.state() == ReadingRetirementState::OwnerAlive
+            })
+        {
             self.mark_lost();
             return RetirementRecordOutcome::Lost;
         }
@@ -992,7 +1104,9 @@ impl RestoreRuntimeEvidence {
         saved.generation = observation.controller.generation();
         saved.lifecycle = RuntimeOwnerState::Retiring;
         saved.retirement = Some(observation.clone());
-        saved.runtime_shutdown_unobserved |= saved.runtime_created || observation.runtime_present;
+        saved.runtime_shutdown_unobserved |= saved.runtime_created != observation.runtime_present
+            || observation.runtime_present != observation.runtime_identity.is_some()
+            || saved.runtime_identity != observation.runtime_identity;
         saved.runtime_created |= observation.runtime_present;
         saved.media_owner_lost[0] |= !recording_tracked;
         saved.media_owner_lost[1] |= !tracked;
@@ -1004,6 +1118,39 @@ impl RestoreRuntimeEvidence {
         let Ok(mut state) = self.state.try_borrow_mut() else {
             return;
         };
+        let finished_runtimes: Vec<_> = state
+            .runtime_releases
+            .iter()
+            .filter_map(|(&owner, (_, handle))| handle.is_finished().then_some(owner))
+            .collect();
+        for owner in finished_runtimes {
+            if !self.advance(&mut state) {
+                return;
+            }
+            let (id, handle) = state
+                .runtime_releases
+                .remove(&owner)
+                .expect("retained release");
+            let joined = handle.join().is_ok();
+            let Some(record) = state.owners.get_mut(&owner) else {
+                self.mark_lost();
+                continue;
+            };
+            let saved = &mut record.observation;
+            if joined
+                && !saved.runtime_shutdown_unobserved
+                && !saved.runtime_stopped
+                && saved.runtime_identity.as_ref() == Some(&id)
+                && saved
+                    .retirement
+                    .as_ref()
+                    .is_some_and(|first| first.runtime_identity.as_ref() == Some(&id))
+            {
+                saved.runtime_stopped = true;
+            } else {
+                saved.runtime_shutdown_unobserved = true;
+            }
+        }
         let released_players: Vec<_> = state
             .speaker_witnesses
             .iter()
@@ -1062,6 +1209,17 @@ impl RestoreRuntimeEvidence {
             .iter()
             .filter_map(|(id, w)| {
                 let snapshot = w.snapshot();
+                if &w.identity() != id
+                    || !state.audio_loads.get(id).is_some_and(|r| {
+                        !r.thread_collected
+                            && r.witness
+                                .as_ref()
+                                .is_some_and(|kept| &kept.identity() == id)
+                    })
+                {
+                    self.mark_lost();
+                    return None;
+                }
                 (snapshot.thread_state() == AudioLoadThreadState::Finished)
                     .then_some((id.clone(), snapshot))
             })
@@ -1073,6 +1231,8 @@ impl RestoreRuntimeEvidence {
             let r = state.audio_loads.get_mut(&id).expect("registered load");
             r.thread_state = AudioLoadThreadState::Finished;
             r.thread_collected = true;
+            // Freeze this load's decoder evidence before finalize may drop its witness.
+            r.decoder_stop_unobserved |= snapshot.decoder_stopped() != Some(true);
             r.receiver_state = snapshot.receiver_state();
             r.cancel_requested = snapshot.cancel_requested();
             r.finalize();
@@ -1106,18 +1266,15 @@ impl RestoreRuntimeEvidence {
             if !self.advance(&mut state) {
                 return;
             }
+            let release_pending = state.runtime_releases.contains_key(&owner);
             let record = state.owners.get_mut(&owner).expect("retained owner");
             let saved = &mut record.observation;
             saved.adoption_revoked = true;
             saved.generation = witness.generation();
             saved.task_state = ReadingRetirementState::TasksFinished;
-            saved.lifecycle = if saved.runtime_shutdown_unobserved
-                || saved.media_owner_lost.iter().any(|lost| *lost)
-            {
-                RuntimeOwnerState::Unknown
-            } else {
-                RuntimeOwnerState::Quiesced
-            };
+            // A later handoff cannot repair missing custody at final owner retirement.
+            saved.runtime_shutdown_unobserved |=
+                saved.runtime_created && !saved.runtime_stopped && !release_pending;
             state.witnesses.remove(&owner);
         }
     }
@@ -1153,14 +1310,18 @@ impl RestoreRuntimeEvidence {
                 (id.clone(), observed)
             })
             .collect();
-        let mut owner_loads: HashMap<u64, bool> = HashMap::new();
+        let mut owner_loads: HashMap<u64, (bool, bool)> = HashMap::new();
         let audio_loads: HashMap<_, _> = state
             .audio_loads
             .iter()
             .map(|(id, record)| {
                 let mut observed = record.observe();
                 observed.quiesced &= !lost;
-                *owner_loads.entry(observed.owner).or_default() |= !observed.quiesced;
+                let (pending, unknown) = owner_loads.entry(observed.owner).or_default();
+                *pending |= !observed.quiesced;
+                *unknown |= observed.decoder_stop_unobserved
+                    || observed.lost
+                    || observed.thread_state == AudioLoadThreadState::Unknown;
                 (id.clone(), observed)
             })
             .collect();
@@ -1180,13 +1341,26 @@ impl RestoreRuntimeEvidence {
                 } else if !observed.adoption_revoked {
                     lost = true;
                 }
-                if let Some(pending) = owner_loads.get(owner).filter(|_| observed.adoption_revoked)
+                if observed.runtime_shutdown_unobserved
+                    || observed.media_owner_lost.iter().any(|lost| *lost)
+                    || observed.task_state == ReadingRetirementState::Unknown
+                    || observed
+                        .retirement
+                        .as_ref()
+                        .is_some_and(|dto| dto.has_volatile_content() && !dto.explicit_discard)
                 {
-                    observed.lifecycle = if *pending {
-                        RuntimeOwnerState::Retiring
-                    } else {
-                        RuntimeOwnerState::Unknown
-                    };
+                    observed.lifecycle = RuntimeOwnerState::Unknown;
+                } else if observed.adoption_revoked
+                    && (!observed.runtime_created || observed.runtime_stopped)
+                {
+                    observed.lifecycle = RuntimeOwnerState::Quiesced;
+                }
+                if let Some(&(pending, unknown)) = owner_loads.get(owner) {
+                    if unknown {
+                        observed.lifecycle = RuntimeOwnerState::Unknown;
+                    } else if pending && observed.lifecycle == RuntimeOwnerState::Quiesced {
+                        observed.lifecycle = RuntimeOwnerState::Retiring;
+                    }
                 }
                 (*owner, observed)
             })
@@ -1196,9 +1370,13 @@ impl RestoreRuntimeEvidence {
             if !recording.quiesced {
                 if let Some(owner) = owners
                     .get_mut(&recording.owner)
-                    .filter(|o| o.adoption_revoked)
+                    .filter(|o| o.adoption_revoked && o.lifecycle != RuntimeOwnerState::Unknown)
                 {
-                    owner.lifecycle = RuntimeOwnerState::Retiring;
+                    owner.lifecycle = if recording.lost {
+                        RuntimeOwnerState::Unknown
+                    } else {
+                        RuntimeOwnerState::Retiring
+                    };
                 }
             }
         }
@@ -1316,16 +1494,21 @@ impl WordApp {
             if record.task_state == ReadingRetirementState::Unknown {
                 unknown.push("Qwen task custody is unobserved");
             }
+            if record.lifecycle == RuntimeOwnerState::Unknown {
+                unknown.push("Qwen owner termination or content disposition is unconfirmed");
+            }
+            if record.runtime_created
+                && !record.runtime_stopped
+                && !record.runtime_shutdown_unobserved
+            {
+                busy.push("Qwen runtime release pending");
+            }
             if record.lifecycle == RuntimeOwnerState::Retiring && !record.adoption_revoked {
                 busy.push("Qwen retirement awaits task completion and adoption revocation");
             }
             if let Some(dto) = record.retirement.as_ref() {
-                if dto.controller.has_audio()
-                    || dto.has_raw_audio
-                    || dto.controller.has_prepared()
-                    || dto.controller.has_result()
-                    || dto.has_sent_preview
-                    || dto.controller.has_settings_draft()
+                if dto.has_volatile_content()
+                    && !(dto.explicit_discard && record.lifecycle == RuntimeOwnerState::Quiesced)
                 {
                     unsaved.push("Volatile Qwen content existed at retirement");
                 }
@@ -1333,6 +1516,22 @@ impl WordApp {
         }
         if let (Some(dialog), Some(snapshot)) = (self.qwen_dialog.as_ref(), qwen.as_ref()) {
             let controller = &snapshot.controller;
+            busy.push("Qwen dialog open");
+            if !evidence
+                .owners
+                .get(&controller.owner())
+                .is_some_and(|record| {
+                    snapshot.runtime_present == snapshot.runtime_identity.is_some()
+                        && if record.retirement.is_some() && !snapshot.runtime_present {
+                            true
+                        } else {
+                            record.runtime_created == snapshot.runtime_present
+                                && record.runtime_identity == snapshot.runtime_identity
+                        }
+                })
+            {
+                unknown.push("Current Qwen runtime has no matching registration");
+            }
             if !dialog.runtime_evidence_matches(&self.restore_runtime_evidence)
                 || !evidence.owners.contains_key(&controller.owner())
             {
@@ -2301,6 +2500,8 @@ pub(super) mod c0_audio_load_evidence_tests {
             drop(job);
             e.note_audio_load(owner, &w.identity(), AudioLoadDisposition::Discarded);
             wait(&w);
+            e.collect_finished();
+            super::h_d_unproven_fixture::freeze_unproven_decoder(&e, &w.identity());
             d.close();
             drop(d);
             e.collect_finished();
@@ -2670,13 +2871,15 @@ pub(super) mod c0_recorder_evidence_tests {
                 },
             );
         }
+        drop(job);
+        e.note_audio_load(c.owner(), &load.identity(), AudioLoadDisposition::Discarded);
+        super::super::qwen_reading_ui::c0_audio_load_owner_tests::wait(&load);
+        e.collect_finished();
+        super::h_d_unproven_fixture::freeze_unproven_decoder(&e, &load.identity());
         let (w, r) = register(&e, &d, Case::default());
         e.note_recorder(c.owner(), &w.identity(), RecorderDisposition::Handling);
         r.cancel();
         e.note_recorder(c.owner(), &w.identity(), RecorderDisposition::Discarded);
-        drop(job);
-        e.note_audio_load(c.owner(), &load.identity(), AudioLoadDisposition::Discarded);
-        super::super::qwen_reading_ui::c0_audio_load_owner_tests::wait(&load);
         e.collect_finished();
         assert!(record(&e, &w.identity()).quiesced);
         let s = e.snapshot();
@@ -3003,6 +3206,11 @@ pub(super) mod c0_speaker_evidence_tests {
                 lost: true,
             },
         );
+        drop(job);
+        e.note_audio_load(c.owner(), &load.identity(), AudioLoadDisposition::Discarded);
+        wait(&load);
+        e.collect_finished();
+        super::h_d_unproven_fixture::freeze_unproven_decoder(&e, &load.identity());
         let a = SpeakerAttempt::new();
         let w = a.witness();
         let id = w.identity();
@@ -3017,9 +3225,6 @@ pub(super) mod c0_speaker_evidence_tests {
         e.note_qwen_transition(c.owner(), RuntimeTransition::SpeakerStarted(id.clone()));
         s.stop_and_release().unwrap();
         e.retire_speaker(c.owner(), &id);
-        drop(job);
-        e.note_audio_load(c.owner(), &load.identity(), AudioLoadDisposition::Discarded);
-        wait(&load);
         e.collect_finished();
         assert!(record(&e, &id).quiesced);
         let snapshot = e.snapshot();
@@ -3032,5 +3237,185 @@ pub(super) mod c0_speaker_evidence_tests {
             e.snapshot().owners[&c.owner()].lifecycle,
             RuntimeOwnerState::Quiesced
         ));
+    }
+}
+
+// Parent-approved preservation fixture for d04/r03/s03; NOT proof that a real child wait failed.
+#[cfg(test)]
+mod h_d_unproven_fixture {
+    use super::*;
+
+    pub(super) fn freeze_unproven_decoder(e: &RestoreRuntimeEvidence, id: &AudioLoadIdentity) {
+        // Caller has already completed/discarded the real load and collected D.
+        // The fixture represents a frozen historical record whose decoder evidence is absent.
+        let mut state = e.state.borrow_mut();
+        assert!(!state.audio_load_witnesses.contains_key(id));
+        let r = state
+            .audio_loads
+            .get_mut(id)
+            .expect("fixture: same registered load");
+        assert!(r.thread_state == AudioLoadThreadState::Finished);
+        assert!(r.thread_collected && r.quiesced && !r.lost);
+        assert!(r.disposition.terminal());
+        assert!(r.disposition.accepts_receiver(r.receiver_state));
+        assert!(
+            r.witness.is_none(),
+            "fixture must not race a subsequent live sample"
+        );
+        r.decoder_stop_unobserved = true;
+    }
+}
+
+#[cfg(test)]
+mod h_q_runtime_key_tests {
+    use super::super::qwen_reading_ui::c0_qwen_owner_tests as qwen;
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    fn finished_handle() -> std::thread::JoinHandle<()> {
+        let h = std::thread::spawn(|| {});
+        let until = Instant::now() + Duration::from_secs(5);
+        while !h.is_finished() {
+            assert!(Instant::now() < until, "fixture: local release thread");
+            std::thread::yield_now();
+        }
+        h
+    }
+
+    #[test]
+    fn h_q_wrong_key_owner_or_duplicate_registration_cannot_supply_runtime_ack() {
+        for fault in 0..3 {
+            let e = Rc::new(RestoreRuntimeEvidence::new_qwen_scope());
+            let a = qwen::bound(e.clone());
+            let b = qwen::bound(e.clone());
+            let aid = a.restore_runtime_snapshot().controller.owner();
+            let bid = b.restore_runtime_snapshot().controller.owner();
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .build()
+                .unwrap();
+            let key = RuntimeIdentity::for_runtime(&runtime);
+            e.note_qwen_transition(aid, RuntimeTransition::RuntimeStarted(key.clone()));
+            let mut first = qwen::dto(&a);
+            first.runtime_present = true;
+            first.runtime_identity = Some(key.clone());
+            e.retire_qwen(&first);
+            match fault {
+                0 => e.retire_runtime(aid, &RuntimeIdentity::new(), finished_handle()),
+                1 => e.retire_runtime(bid, &key, finished_handle()),
+                _ => e.note_qwen_transition(aid, RuntimeTransition::RuntimeStarted(key.clone())),
+            }
+            let affected = if fault == 1 { bid } else { aid };
+            assert!(
+                e.snapshot().owners[&affected].runtime_shutdown_unobserved,
+                "fault {fault} must be sticky runtime evidence loss"
+            );
+            e.collect_finished();
+            let s = e.snapshot();
+            assert!(s.owners[&aid].runtime_identity.as_ref() == Some(&key));
+            assert!(!s.owners[&aid].runtime_stopped);
+            assert!(s.owners[&affected].runtime_shutdown_unobserved);
+            // A correct late release cannot erase the already-recorded mismatch.
+            e.retire_runtime(aid, &key, finished_handle());
+            e.collect_finished();
+            assert!(e.snapshot().owners[&affected].runtime_shutdown_unobserved);
+            drop(runtime);
+        }
+    }
+
+    #[test]
+    fn h_q_release_join_is_collected_once_and_observation_never_joins() {
+        let e = Rc::new(RestoreRuntimeEvidence::new_qwen_scope());
+        let d = qwen::bound(e.clone());
+        let owner = d.restore_runtime_snapshot().controller.owner();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let key = RuntimeIdentity::for_runtime(&runtime);
+        e.note_qwen_transition(owner, RuntimeTransition::RuntimeStarted(key.clone()));
+        let mut first = qwen::dto(&d);
+        first.runtime_present = true;
+        first.runtime_identity = Some(key.clone());
+        e.retire_qwen(&first);
+        let release = std::thread::spawn(move || drop(runtime));
+        let until = Instant::now() + Duration::from_secs(5);
+        while !release.is_finished() {
+            assert!(Instant::now() < until, "fixture: runtime release thread");
+            std::thread::yield_now();
+        }
+        e.retire_runtime(owner, &key, release);
+        let epoch = e.snapshot().epoch;
+        for _ in 0..3 {
+            assert!(!e.snapshot().owners[&owner].runtime_stopped);
+            assert!(e.state.borrow().runtime_releases.contains_key(&owner));
+        }
+        assert_eq!(e.snapshot().epoch, epoch);
+        e.collect_finished();
+        assert!(e.snapshot().owners[&owner].runtime_stopped);
+        assert!(!e.state.borrow().runtime_releases.contains_key(&owner));
+        let after = e.snapshot().epoch;
+        assert!(after > epoch);
+        e.collect_finished();
+        assert_eq!(e.snapshot().epoch, after);
+        assert!(
+            e.snapshot().owners[&owner].lifecycle != RuntimeOwnerState::Quiesced,
+            "runtime release does not revoke a still-live dialog"
+        );
+    }
+
+    #[test]
+    fn h_q_completed_recorder_contradiction_is_unknown_not_retiring() {
+        use super::super::qwen_reading_ui::{c0_recorder_owner_tests, QwenAction};
+        use crate::media::c0_recorder_tests::Case;
+
+        let e = Rc::new(RestoreRuntimeEvidence::new_qwen_scope());
+        let mut d = qwen::bound(e.clone());
+        let owner = d.restore_runtime_snapshot().controller.owner();
+        let witness = c0_recorder_owner_tests::start(&mut d, Case::default());
+        let id = witness.identity();
+        let ctx = egui::Context::default();
+        d.dispatch_frame(&[QwenAction::FinishRecording], &ctx);
+        e.collect_finished();
+        let completed = e.snapshot();
+        let recorded = &completed.recorders[&id];
+        assert!(recorded.outcome == RecorderOutcome::Captured);
+        assert!(recorded.release == RecorderRelease::DropReturned);
+        assert!(recorded.disposition == RecorderDisposition::Adopted);
+        assert!(recorded.collected && recorded.quiesced && !recorded.lost);
+        assert!(
+            !completed.coverage_lost,
+            "fixture: normal recording completion"
+        );
+
+        // Only the announced, explicit close disposes this test's captured PCM.
+        assert!(d.dispatch_frame(&[QwenAction::Close], &ctx));
+        drop(d);
+        e.collect_finished();
+        let before = e.snapshot();
+        assert!(before.owners[&owner].adoption_revoked);
+        assert!(before.owners[&owner].lifecycle == RuntimeOwnerState::Quiesced);
+        assert!(before.recorders[&id].quiesced);
+        assert!(!e.state.borrow().recorder_witnesses.contains_key(&id));
+        let first = before.owners[&owner].retirement.clone().unwrap();
+        assert!(first.explicit_discard && first.has_raw_audio);
+
+        // A delayed Active notification contradicts the same key's finalized Adopted state.
+        // Inject at the transition entry, not by changing a stored loss/lifecycle flag.
+        e.note_recorder(owner, &id, RecorderDisposition::Active);
+        for _ in 0..2 {
+            let after = e.snapshot();
+            assert!(after.coverage_lost);
+            assert!(after.recorders[&id].lost);
+            assert!(!after.recorders[&id].quiesced);
+            assert!(after.recorders[&id].collected);
+            assert!(after.recorders[&id].outcome == RecorderOutcome::Captured);
+            assert!(after.recorders[&id].disposition == RecorderDisposition::Adopted);
+            assert!(
+                after.owners[&owner].lifecycle == RuntimeOwnerState::Unknown,
+                "evidence contradiction is Unknown; Retiring would misreport it as pending cleanup"
+            );
+            assert!(after.owners[&owner].retirement.as_ref() == Some(&first));
+            assert!(!e.state.borrow().recorder_witnesses.contains_key(&id));
+            e.collect_finished();
+        }
     }
 }

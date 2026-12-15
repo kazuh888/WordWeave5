@@ -1,4 +1,9 @@
-use crate::{audio::check_cancel, error::err, read_audio, AudioInput, ErrorCode, SafeError};
+use crate::{
+    audio::{check_cancel, read_audio_tracked},
+    audio_backend::DecoderTrace,
+    error::err,
+    AudioInput, ErrorCode, SafeError,
+};
 use std::{
     path::PathBuf,
     sync::{
@@ -34,6 +39,7 @@ struct AudioLoadEvidence {
     handle: Mutex<HandleState>,
     identity: AudioLoadIdentity,
     receiver: AtomicU8,
+    decoder_stopped: Option<Arc<AtomicBool>>,
     cancel: CancellationToken,
     lost: AtomicBool,
 }
@@ -47,6 +53,7 @@ pub struct AudioLoadSnapshot {
     thread: AudioLoadThreadState,
     receiver: AudioLoadReceiverState,
     cancelled: bool,
+    decoder_stopped: Option<bool>,
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum AudioLoadThreadState {
@@ -84,10 +91,22 @@ impl AudioLoadWitness {
                 _ => AudioLoadReceiverState::Dropped,
             },
             cancelled: e.cancel.is_cancelled(),
+            decoder_stopped: e.decoder_stopped.as_ref().and_then(|stopped| {
+                if stopped.load(Ordering::Acquire) {
+                    Some(true)
+                } else {
+                    (thread == AudioLoadThreadState::Running).then_some(false)
+                }
+            }),
         }
     }
 }
 impl AudioLoadSnapshot {
+    /// Some(true) requires a tracked load to return with every child accounted for.
+    /// The outer worker and receiver have independent completion conditions.
+    pub fn decoder_stopped(&self) -> Option<bool> {
+        self.decoder_stopped
+    }
     pub fn thread_state(&self) -> AudioLoadThreadState {
         self.thread
     }
@@ -152,6 +171,11 @@ pub struct AudioLoadJob {
     receiver: Option<Receiver<Result<AudioInput, SafeError>>>,
     evidence: Arc<AudioLoadEvidence>,
 }
+enum Loader {
+    Path(PathBuf),
+    #[cfg(test)]
+    Untracked(Box<dyn FnOnce(&CancellationToken) -> Result<AudioInput, SafeError> + Send>),
+}
 impl AudioLoadJob {
     pub fn runtime_witness(&self) -> AudioLoadWitness {
         AudioLoadWitness {
@@ -160,18 +184,33 @@ impl AudioLoadJob {
     }
     // Normal Err exits are closed-registry rejection or spawn failure; neither creates a worker.
     pub fn start(path: PathBuf) -> Result<Self, SafeError> {
-        Self::start_with(registry(), move |cancel| read_audio(&path, cancel))
+        Self::start_path(registry(), path)
     }
+    fn start_path(registry: &Mutex<Registry>, path: PathBuf) -> Result<Self, SafeError> {
+        Self::start_inner(
+            registry,
+            Loader::Path(path),
+            #[cfg(test)]
+            || {},
+            #[cfg(test)]
+            || {},
+        )
+    }
+    #[cfg(test)]
+    fn start_path_with(
+        registry: &Mutex<Registry>,
+        path: PathBuf,
+        before_load: impl FnOnce() + Send + 'static,
+        after_send: impl FnOnce() + Send + 'static,
+    ) -> Result<Self, SafeError> {
+        Self::start_inner(registry, Loader::Path(path), before_load, after_send)
+    }
+    #[cfg(test)]
     fn start_with(
         registry: &Mutex<Registry>,
         load: impl FnOnce(&CancellationToken) -> Result<AudioInput, SafeError> + Send + 'static,
     ) -> Result<Self, SafeError> {
-        Self::start_inner(
-            registry,
-            load,
-            #[cfg(test)]
-            || {},
-        )
+        Self::start_with_after_send(registry, load, || {})
     }
     #[cfg(test)]
     fn start_with_after_send(
@@ -179,11 +218,17 @@ impl AudioLoadJob {
         load: impl FnOnce(&CancellationToken) -> Result<AudioInput, SafeError> + Send + 'static,
         after_send: impl FnOnce() + Send + 'static,
     ) -> Result<Self, SafeError> {
-        Self::start_inner(registry, load, after_send)
+        Self::start_inner(
+            registry,
+            Loader::Untracked(Box::new(load)),
+            || {},
+            after_send,
+        )
     }
     fn start_inner(
         registry: &Mutex<Registry>,
-        load: impl FnOnce(&CancellationToken) -> Result<AudioInput, SafeError> + Send + 'static,
+        load: Loader,
+        #[cfg(test)] before_load: impl FnOnce() + Send + 'static,
         #[cfg(test)] after_send: impl FnOnce() + Send + 'static,
     ) -> Result<Self, SafeError> {
         let mut registry = registry.lock().unwrap_or_else(|p| p.into_inner());
@@ -201,12 +246,33 @@ impl AudioLoadJob {
         }
         let cancel = CancellationToken::new();
         let worker_cancel = cancel.clone();
+        let decoder_stopped =
+            matches!(load, Loader::Path(_)).then(|| Arc::new(AtomicBool::new(false)));
+        let worker_stopped = decoder_stopped.clone();
         let (sender, receiver) = mpsc::channel();
         let worker = thread::Builder::new()
             .name("audio-load".into())
             .spawn(move || {
-                let result = check_cancel(&worker_cancel).and_then(|_| load(&worker_cancel));
-                // Invalidate raced success. Local thread completion does not certify decoder cleanup.
+                #[cfg(test)]
+                before_load();
+                let result = match load {
+                    Loader::Path(path) => {
+                        let mut trace = DecoderTrace::default();
+                        let result = check_cancel(&worker_cancel)
+                            .and_then(|_| read_audio_tracked(&path, &worker_cancel, &mut trace));
+                        if trace.stopped() {
+                            worker_stopped
+                                .expect("tracked path")
+                                .store(true, Ordering::Release);
+                        }
+                        result
+                    }
+                    #[cfg(test)]
+                    Loader::Untracked(load) => {
+                        check_cancel(&worker_cancel).and_then(|_| load(&worker_cancel))
+                    }
+                };
+                // Preserve the existing cancellation priority independently of cleanup.
                 let result = check_cancel(&worker_cancel).and(result);
                 let _ = sender.send(result);
                 #[cfg(test)]
@@ -219,6 +285,7 @@ impl AudioLoadJob {
                 allocation: Arc::new(()),
             },
             receiver: AtomicU8::new(0),
+            decoder_stopped,
             cancel: cancel.clone(),
             lost: AtomicBool::new(false),
         });
@@ -550,5 +617,192 @@ mod c0_audio_load_tests {
         assert!(w.snapshot().thread_state() == AudioLoadThreadState::Unknown);
         shutdown(&f.registry);
         assert!(w.snapshot().thread_state() == AudioLoadThreadState::Unknown);
+    }
+}
+
+// Expected new API: AudioLoadSnapshot::decoder_stopped() -> Option<bool>.
+#[cfg(test)]
+mod h_d_decoder_tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    fn finished(w: &AudioLoadWitness) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while w.snapshot().thread_state() != AudioLoadThreadState::Finished {
+            assert!(
+                Instant::now() < deadline,
+                "fixture: load worker did not finish"
+            );
+            thread::yield_now();
+        }
+    }
+
+    #[test]
+    fn h_d_real_riff_and_missing_path_prove_no_decoder_without_consuming_result() {
+        let dir = tempfile::tempdir().unwrap();
+        for (name, bytes, success) in [
+            (
+                "tone.wav",
+                Some(include_bytes!("../tests/fixtures/formats/tone.wav").as_slice()),
+                true,
+            ),
+            ("invalid.wav", Some(b"RIFFbroken".as_slice()), false),
+            ("absent.wav", None, false),
+        ] {
+            let path = dir.path().join(name);
+            if let Some(bytes) = bytes {
+                std::fs::write(&path, bytes).unwrap();
+            }
+            let registry = Mutex::new(Registry::default());
+            let mut job = AudioLoadJob::start_path(&registry, path.clone()).unwrap();
+            let w = job.runtime_witness();
+            finished(&w);
+            for _ in 0..3 {
+                assert_eq!(w.snapshot().decoder_stopped(), Some(true));
+                assert!(w.snapshot().receiver_state() == AudioLoadReceiverState::Open);
+                assert!(!w.snapshot().cancel_requested());
+            }
+            assert_eq!(
+                job.try_take().expect("finished load sends result").is_ok(),
+                success
+            );
+            assert!(job.try_take().is_none());
+            assert!(w.snapshot().receiver_state() == AudioLoadReceiverState::Consumed);
+            drop(job);
+            assert_eq!(w.snapshot().decoder_stopped(), Some(true));
+            if let Some(bytes) = bytes {
+                assert_eq!(std::fs::read(path).unwrap(), bytes);
+            }
+            shutdown(&registry);
+        }
+    }
+
+    #[test]
+    fn h_d_arbitrary_closure_success_and_panic_cannot_certify_no_decoder() {
+        for panic in [false, true] {
+            let registry = Mutex::new(Registry::default());
+            let mut job = AudioLoadJob::start_with(&registry, move |_| {
+                if panic {
+                    panic!("synthetic untracked loader panic");
+                }
+                AudioInput::parse(include_bytes!("../tests/fixtures/formats/tone.wav").to_vec())
+            })
+            .unwrap();
+            let w = job.runtime_witness();
+            let (_, handle) = registry.lock().unwrap().workers.pop().unwrap();
+            assert_eq!(handle.join().is_err(), panic);
+            assert_eq!(w.snapshot().decoder_stopped(), None);
+            let result = job.try_take().expect("completed or disconnected receiver");
+            assert_eq!(result.is_err(), panic);
+            drop(job);
+            assert_eq!(w.snapshot().decoder_stopped(), None);
+        }
+    }
+
+    #[test]
+    fn h_d_cancel_does_not_turn_an_untracked_running_loader_into_stopped() {
+        // Local registry, real worker, no decoder execution or global shutdown.
+        let registry = Mutex::new(Registry::default());
+        let (release, wait) = mpsc::channel();
+        let (entered, ready) = mpsc::channel();
+        let job = AudioLoadJob::start_with(&registry, move |_| {
+            entered.send(()).unwrap();
+            let _ = wait.recv_timeout(Duration::from_secs(5));
+            AudioInput::parse(include_bytes!("../tests/fixtures/formats/tone.wav").to_vec())
+        })
+        .unwrap();
+        let w = job.runtime_witness();
+        ready
+            .recv_timeout(Duration::from_secs(5))
+            .expect("fixture: loader entered");
+        job.cancel();
+        drop(job);
+        assert!(w.snapshot().thread_state() == AudioLoadThreadState::Running);
+        assert!(w.snapshot().receiver_state() == AudioLoadReceiverState::Dropped);
+        assert_ne!(w.snapshot().decoder_stopped(), Some(true));
+        release.send(()).unwrap();
+        shutdown(&registry);
+        assert_eq!(w.snapshot().decoder_stopped(), None);
+    }
+
+    #[test]
+    fn h_d_preload_cancel_is_uncreated_but_after_send_is_not_worker_completion() {
+        for cancel_before_load in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("synthetic.wav");
+            let bytes = include_bytes!("../tests/fixtures/formats/tone.wav");
+            std::fs::write(&path, bytes).unwrap();
+            let registry = Mutex::new(Registry::default());
+            let (release_load, wait_load) = mpsc::channel();
+            let (load_entered, load_ready) = mpsc::channel();
+            let (release_send, wait_send) = mpsc::channel();
+            let (sent, sent_ready) = mpsc::channel();
+            let mut job = AudioLoadJob::start_path_with(
+                &registry,
+                path.clone(),
+                move || {
+                    load_entered.send(()).unwrap();
+                    let _ = wait_load.recv_timeout(Duration::from_secs(5));
+                },
+                move || {
+                    sent.send(()).unwrap();
+                    let _ = wait_send.recv_timeout(Duration::from_secs(5));
+                },
+            )
+            .unwrap();
+            let w = job.runtime_witness();
+            load_ready
+                .recv_timeout(Duration::from_secs(5))
+                .expect("fixture: before load");
+            assert_eq!(w.snapshot().decoder_stopped(), Some(false));
+            if cancel_before_load {
+                job.cancel();
+            }
+            assert!(job.try_take().is_none());
+            release_load.send(()).unwrap();
+            sent_ready
+                .recv_timeout(Duration::from_secs(5))
+                .expect("fixture: after send");
+            assert_eq!(w.snapshot().decoder_stopped(), Some(true));
+            assert!(w.snapshot().thread_state() == AudioLoadThreadState::Running);
+            assert!(w.snapshot().receiver_state() == AudioLoadReceiverState::Open);
+            let result = job.try_take().unwrap();
+            if cancel_before_load {
+                assert_eq!(result.unwrap_err().code(), ErrorCode::Cancelled);
+            } else {
+                assert_eq!(result.unwrap().bytes(), bytes);
+            }
+            assert!(w.snapshot().thread_state() == AudioLoadThreadState::Running);
+            drop(job);
+            assert!(w.snapshot().receiver_state() == AudioLoadReceiverState::Consumed);
+            release_send.send(()).unwrap();
+            shutdown(&registry);
+            assert!(w.snapshot().thread_state() == AudioLoadThreadState::Finished);
+            assert_eq!(w.snapshot().decoder_stopped(), Some(true));
+            assert_eq!(std::fs::read(path).unwrap(), bytes);
+        }
+    }
+
+    #[test]
+    fn h_d_tracked_loader_panic_never_uses_default_trace_as_no_child_proof() {
+        let registry = Mutex::new(Registry::default());
+        let dir = tempfile::tempdir().unwrap();
+        let mut job = AudioLoadJob::start_path_with(
+            &registry,
+            dir.path().join("absent.wav"),
+            || panic!("synthetic panic before tracked load"),
+            || {},
+        )
+        .unwrap();
+        let w = job.runtime_witness();
+        let (_, handle) = registry.lock().unwrap().workers.pop().unwrap();
+        assert!(handle.join().is_err());
+        assert_eq!(w.snapshot().decoder_stopped(), None);
+        assert_eq!(
+            job.try_take().unwrap().unwrap_err().code(),
+            ErrorCode::AudioDecodeFailed
+        );
+        drop(job);
+        assert_eq!(w.snapshot().decoder_stopped(), None);
     }
 }

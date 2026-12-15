@@ -97,10 +97,40 @@ impl Input<'_> {
     }
 }
 
+// One worker owns the trace. Probe and decode children are strictly sequential.
+#[derive(Default)]
+pub(crate) struct DecoderTrace {
+    spawn_count: u64,
+    wait_count: u64,
+    lost: bool,
+}
+impl DecoderTrace {
+    pub(crate) fn spawned(&mut self) {
+        if self.spawn_count != self.wait_count {
+            self.lost = true;
+        }
+        match self.spawn_count.checked_add(1) {
+            Some(n) => self.spawn_count = n,
+            None => self.lost = true,
+        }
+    }
+    pub(crate) fn waited(&mut self, success: bool) {
+        if !success || self.wait_count >= self.spawn_count {
+            self.lost = true;
+            return;
+        }
+        self.wait_count += 1;
+    }
+    pub(crate) fn stopped(&self) -> bool {
+        !self.lost && self.spawn_count == self.wait_count
+    }
+}
+
 pub(crate) fn decode(
     bytes: &[u8],
     format: AudioFormat,
     cancel: &CancellationToken,
+    trace: &mut DecoderTrace,
 ) -> Result<(Vec<u8>, u32, u16), SafeError> {
     check_cancel(cancel)?;
     let backend = Backend::discover()?;
@@ -128,6 +158,7 @@ pub(crate) fn decode(
                     format,
                 },
                 cancel,
+                trace,
             )
         })();
         finish_cleanup(result, || temporary.close(), &CLEANUP_WARNING)
@@ -140,6 +171,7 @@ pub(crate) fn decode(
                 format,
             },
             cancel,
+            trace,
         )
     }
 }
@@ -161,6 +193,7 @@ fn decode_input(
     backend: &Backend,
     input: &Input<'_>,
     cancel: &CancellationToken,
+    trace: &mut DecoderTrace,
 ) -> Result<(Vec<u8>, u32, u16), SafeError> {
     let deadline = Instant::now() + Duration::from_secs(15);
     let mut args: Vec<OsString> = [
@@ -183,6 +216,7 @@ fn decode_input(
         None,
         deadline,
         cancel,
+        trace,
     )?;
     let (rate, channels, wideband) = probe_info(&json, input.format)?;
     // AAC can signal decoded attributes in-band (e.g. SBR), beyond its ADTS header.
@@ -231,6 +265,7 @@ fn decode_input(
         audit,
         deadline,
         cancel,
+        trace,
     )?;
     if pcm.len() > maximum {
         return Err(err(ErrorCode::AudioTooLong));
@@ -287,6 +322,7 @@ fn run(
     audit: Option<(u32, u16)>,
     deadline: Instant,
     cancel: &CancellationToken,
+    trace: &mut DecoderTrace,
 ) -> Result<Vec<u8>, SafeError> {
     check_cancel(cancel)?;
     if Instant::now() >= deadline {
@@ -316,11 +352,12 @@ fn run(
         use std::os::windows::process::CommandExt;
         command.creation_flags(0x08000000); // CREATE_NO_WINDOW
     }
-    supervise(command, input, limit, audit, deadline, cancel, || {})
+    supervise_tracked(command, input, limit, audit, deadline, cancel, || {}, trace)
 }
 
+#[cfg(test)]
 fn supervise(
-    mut command: Command,
+    command: Command,
     input: &Input<'_>,
     limit: usize,
     audit: Option<(u32, u16)>,
@@ -328,9 +365,32 @@ fn supervise(
     cancel: &CancellationToken,
     spawned: impl FnOnce(),
 ) -> Result<Vec<u8>, SafeError> {
+    supervise_tracked(
+        command,
+        input,
+        limit,
+        audit,
+        deadline,
+        cancel,
+        spawned,
+        &mut DecoderTrace::default(),
+    )
+}
+
+fn supervise_tracked(
+    mut command: Command,
+    input: &Input<'_>,
+    limit: usize,
+    audit: Option<(u32, u16)>,
+    deadline: Instant,
+    cancel: &CancellationToken,
+    spawned: impl FnOnce(),
+    trace: &mut DecoderTrace,
+) -> Result<Vec<u8>, SafeError> {
     let mut child = command
         .spawn()
         .map_err(|_| err(ErrorCode::AudioBackendUnavailable))?;
+    trace.spawned();
     let stdin = child.stdin.take();
     let stdout = child.stdout.take().expect("piped stdout");
     let stderr = child.stderr.take();
@@ -344,10 +404,10 @@ fn supervise(
                 }
                 Ok(())
             })
-            .map_err(|_| stop_child(&mut child))?;
+            .map_err(|_| stop_child(&mut child, trace))?;
         let reader = thread::Builder::new()
             .spawn_scoped(scope, || read_bounded(stdout, limit, &fault))
-            .map_err(|_| stop_child(&mut child))?;
+            .map_err(|_| stop_child(&mut child, trace))?;
         let auditor = thread::Builder::new()
             .spawn_scoped(scope, || -> Result<(), SafeError> {
                 if let (Some(stderr), Some(attributes)) = (stderr, audit) {
@@ -356,7 +416,7 @@ fn supervise(
                     Ok(())
                 }
             })
-            .map_err(|_| stop_child(&mut child))?;
+            .map_err(|_| stop_child(&mut child, trace))?;
         spawned();
         let mut result = loop {
             if cancel.is_cancelled() {
@@ -377,13 +437,18 @@ fn supervise(
                     }
                 }
                 Ok(None) => thread::sleep(Duration::from_millis(5)),
-                Err(_) => break Err(err(ErrorCode::AudioDecodeFailed)),
+                Err(_) => {
+                    trace.lost = true;
+                    break Err(err(ErrorCode::AudioDecodeFailed));
+                }
             }
         };
         if result.is_err() {
             let _ = child.kill();
         }
-        if child.wait().is_err() {
+        let waited = child.wait().is_ok();
+        trace.waited(waited);
+        if !waited {
             result = Err(err(ErrorCode::AudioDecodeFailed));
         }
         let wrote = writer.join();
@@ -419,9 +484,9 @@ fn supervise(
     })
 }
 
-fn stop_child(child: &mut std::process::Child) -> SafeError {
+fn stop_child(child: &mut std::process::Child, trace: &mut DecoderTrace) -> SafeError {
     let _ = child.kill();
-    let _ = child.wait();
+    trace.waited(child.wait().is_ok());
     err(ErrorCode::AudioDecodeFailed)
 }
 
@@ -656,5 +721,159 @@ mod tests {
             || cancel.cancel(),
         );
         assert_eq!(result.unwrap_err().code(), ErrorCode::Cancelled);
+    }
+}
+
+#[cfg(test)]
+mod h_d_backend_tests {
+    use super::*;
+
+    fn child(mode: &str) -> Command {
+        let mut c = Command::new(std::env::current_exe().unwrap());
+        c.args([
+            "--exact",
+            "audio_backend::tests::process_fixture",
+            "--nocapture",
+        ])
+        .env("WORDWEAVE_SYNTHETIC_PROCESS", mode)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            c.creation_flags(0x08000000);
+        }
+        c
+    }
+
+    #[test]
+    fn h_d_real_children_reap_even_when_result_is_failure_timeout_or_cancel() {
+        let input = Input {
+            bytes: &[],
+            path: Some(PathBuf::new()),
+            format: AudioFormat::ThreeGp,
+        };
+        for (mode, expected) in [
+            ("fail", ErrorCode::AudioDecodeFailed),
+            ("timeout", ErrorCode::AudioDecodeTimeout),
+            ("cancel", ErrorCode::Cancelled),
+        ] {
+            let mut trace = DecoderTrace::default();
+            // A preceding child models the probe. Its completion cannot cover the next child.
+            let token = CancellationToken::new();
+            assert!(supervise_tracked(
+                child("ok"),
+                &input,
+                65536,
+                None,
+                Instant::now() + Duration::from_secs(5),
+                &token,
+                || {},
+                &mut trace
+            )
+            .is_ok());
+            assert!(trace.stopped());
+            assert_eq!((trace.spawn_count, trace.wait_count), (1, 1));
+            let deadline = if mode == "timeout" {
+                Instant::now()
+            } else {
+                Instant::now() + Duration::from_secs(5)
+            };
+            let result = supervise_tracked(
+                child(if mode == "fail" { "fail" } else { "hang" }),
+                &input,
+                65536,
+                None,
+                deadline,
+                &token,
+                || {
+                    if mode == "cancel" {
+                        token.cancel();
+                    }
+                },
+                &mut trace,
+            );
+            assert_eq!(result.unwrap_err().code(), expected);
+            assert_eq!((trace.spawn_count, trace.wait_count), (2, 2));
+            assert!(
+                trace.stopped(),
+                "failed decode can still have proven child cleanup"
+            );
+        }
+    }
+
+    #[test]
+    fn h_d_spawn_failure_is_uncreated_and_stop_child_records_same_child_wait() {
+        let temp = tempfile::tempdir().unwrap();
+        let input = Input {
+            bytes: &[],
+            path: Some(PathBuf::new()),
+            format: AudioFormat::ThreeGp,
+        };
+        let mut trace = DecoderTrace::default();
+        let result = supervise_tracked(
+            Command::new(temp.path().join("absent-decoder.exe")),
+            &input,
+            65536,
+            None,
+            Instant::now() + Duration::from_secs(5),
+            &CancellationToken::new(),
+            || {},
+            &mut trace,
+        );
+        assert_eq!(
+            result.unwrap_err().code(),
+            ErrorCode::AudioBackendUnavailable
+        );
+        assert_eq!((trace.spawn_count, trace.wait_count), (0, 0));
+        assert!(trace.stopped());
+        let mut process = child("hang").spawn().expect("fixture: local child spawn");
+        trace.spawned();
+        assert!(!trace.stopped());
+        assert_eq!(
+            stop_child(&mut process, &mut trace).code(),
+            ErrorCode::AudioDecodeFailed
+        );
+        assert!(
+            process.try_wait().unwrap().is_some(),
+            "actual child was reaped"
+        );
+        assert_eq!((trace.spawn_count, trace.wait_count), (1, 1));
+        assert!(trace.stopped());
+    }
+
+    #[test]
+    fn h_d_wait_failure_overflow_and_unmatched_child_remain_lost_after_success() {
+        for fault in 0..4 {
+            let mut trace = DecoderTrace::default();
+            match fault {
+                0 => {
+                    trace.spawned();
+                    trace.waited(false);
+                }
+                1 => {
+                    trace.spawn_count = u64::MAX;
+                    trace.wait_count = u64::MAX;
+                    trace.spawned();
+                }
+                2 => {
+                    trace.waited(true);
+                }
+                _ => {
+                    trace.spawned();
+                    trace.spawned();
+                }
+            }
+            assert!(trace.lost, "fault {fault} must remain evidence loss");
+            assert!(!trace.stopped());
+            trace.waited(true);
+            assert!(!trace.stopped());
+            let mut other = DecoderTrace::default();
+            other.spawned();
+            other.waited(true);
+            assert!(other.stopped());
+            assert!(!trace.stopped(), "another load cannot repair loss");
+        }
     }
 }

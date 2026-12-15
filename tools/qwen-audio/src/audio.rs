@@ -147,6 +147,17 @@ impl AudioInput {
     }
     /// Validate original bytes and decode a separate PCM preview. Run off the UI thread.
     pub fn decode(bytes: Vec<u8>, cancel: &CancellationToken) -> Result<Self, SafeError> {
+        Self::decode_tracked(
+            bytes,
+            cancel,
+            &mut crate::audio_backend::DecoderTrace::default(),
+        )
+    }
+    fn decode_tracked(
+        bytes: Vec<u8>,
+        cancel: &CancellationToken,
+        trace: &mut crate::audio_backend::DecoderTrace,
+    ) -> Result<Self, SafeError> {
         check_cancel(cancel)?;
         if bytes.len() > MAX_AUDIO_BYTES {
             return Err(err(ErrorCode::AudioTooLarge));
@@ -158,7 +169,7 @@ impl AudioInput {
             return Self::parse(bytes);
         }
         let format = crate::audio_parser::validate(&bytes)?;
-        let (pcm, rate, channels) = crate::audio_backend::decode(&bytes, format, cancel)?;
+        let (pcm, rate, channels) = crate::audio_backend::decode(&bytes, format, cancel, trace)?;
         check_cancel(cancel)?;
         let frames = (pcm.len() / (usize::from(channels) * 2)) as u64;
         let info = AudioInfo {
@@ -212,6 +223,17 @@ fn pcm_wav(pcm: &[u8], rate: u32, channels: u16) -> Vec<u8> {
     wav
 }
 pub fn read_audio(path: &Path, cancel: &CancellationToken) -> Result<AudioInput, SafeError> {
+    read_audio_tracked(
+        path,
+        cancel,
+        &mut crate::audio_backend::DecoderTrace::default(),
+    )
+}
+pub(crate) fn read_audio_tracked(
+    path: &Path,
+    cancel: &CancellationToken,
+    trace: &mut crate::audio_backend::DecoderTrace,
+) -> Result<AudioInput, SafeError> {
     check_cancel(cancel)?;
     let mut file = std::fs::File::open(path).map_err(|_| err(ErrorCode::AudioIo))?;
     let metadata = file.metadata().map_err(|_| err(ErrorCode::AudioIo))?;
@@ -237,7 +259,7 @@ pub fn read_audio(path: &Path, cancel: &CancellationToken) -> Result<AudioInput,
             return Err(err(ErrorCode::AudioTooLarge));
         }
     }
-    AudioInput::decode(bytes, cancel)
+    AudioInput::decode_tracked(bytes, cancel, trace)
 }
 pub fn read_wav(path: &Path) -> Result<AudioInput, SafeError> {
     let f = std::fs::File::open(path).map_err(|_| err(ErrorCode::AudioIo))?;
