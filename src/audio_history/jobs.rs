@@ -21,6 +21,7 @@ use crate::store::{HistoryCommitOutcome, ProgressHistoryHead};
 use qwen_audio::AudioInput;
 
 mod advice;
+mod history;
 mod interrupted;
 mod local;
 #[cfg(test)]
@@ -28,6 +29,11 @@ use advice::AdviceJobPoint;
 pub(crate) use advice::FreshSending;
 pub use advice::{
     dispatch_advice, AdviceCompletion, AdviceFailure, AdvicePreparation, AdviceStop, StartedAdvice,
+};
+pub use history::{
+    practice_recorded_at, BaselineIssue, CalendarDate, ComparisonBasis, DetailKey,
+    HeardOriginalTarget, HistoryCounts, HistoryDateError, HistoryDetail, HistoryPeriod,
+    HistoryQuery, HistoryRow, HistoryViewModel,
 };
 use interrupted::InterruptedRun;
 pub use interrupted::{
@@ -83,6 +89,8 @@ pub mod debug_worker {
 
 #[cfg(test)]
 mod advice_tests;
+#[cfg(test)]
+mod history_tests;
 
 #[cfg(test)]
 mod local_tests;
@@ -485,23 +493,32 @@ impl HistoryWorker {
         let reader = HistoryReader::new(&self.storage);
         let (root, _) = verify_snapshot(&reader, &prompt.root)?;
         conflict(!root.receipts.contains_key(attempt.operation()))?;
+        let mut mutation = attempt.request.mutation().clone();
+        let (original, claim, duplicate) = match &mut mutation {
+            HistoryMutation::CreateTrial {
+                input,
+                claim,
+                duplicate,
+                ..
+            } => (input.audio.original.sha256.clone(), claim, duplicate),
+            HistoryMutation::ConfirmPractice {
+                target,
+                claim,
+                duplicate,
+            } => {
+                self.check_confirmation_idle(&prompt.root, attempt.request.mutation(), None)?;
+                let trial = ReadSession::new(&reader).trial(&target.expected, &target.id)?;
+                (trial.input.audio.original.sha256, claim, duplicate)
+            }
+            _ => return Err(error(HistoryErrorKind::Conflict)),
+        };
         match mutation::plan(&reader, root, attempt.operation(), &attempt.request)? {
             mutation::PlanOutcome::Duplicate(ids) if ids == prompt.matches => {}
             _ => return Err(error(HistoryErrorKind::Conflict)),
         }
-        let mut mutation = attempt.request.mutation().clone();
-        let HistoryMutation::CreateTrial {
-            input,
-            claim,
-            duplicate,
-            ..
-        } = &mut mutation
-        else {
-            return Err(error(HistoryErrorKind::Conflict));
-        };
         conflict(duplicate.is_none() && !prompt.matches.is_empty())?;
         *duplicate = Some(DuplicateConfirmation {
-            original: input.audio.original.sha256.clone(),
+            original,
             matches: prompt.matches.clone(),
             confirmed_at,
         });
@@ -829,19 +846,27 @@ impl HistoryWorker {
         }
         let resume = recovery::read_intent(&self.storage, operation)?.is_some();
         conflict(!attempt.recovered || resume)?;
-        if matches!(
-            request.mutation(),
+        match request.mutation() {
             HistoryMutation::CreateTrial {
-                duplicate: Some(_),
-                ..
-            } | HistoryMutation::ConfirmPractice {
-                duplicate: Some(_),
-                ..
+                duplicate: Some(_), ..
+            } => {
+                // The original root also binds the revisions shown in the prompt.
+                conflict(self.current()? == attempt.base)?;
             }
-        ) {
-            // An intervening change can leave the duplicate IDs unchanged
-            // while changing one of the revisions that the learner saw.
-            conflict(self.current()? == attempt.base)?;
+            HistoryMutation::ConfirmPractice { .. }
+            | HistoryMutation::AddMatchEvidence {
+                evidence: MatchEvidence::HumanConfirmed { .. },
+                ..
+            } => {
+                let root = attempt
+                    .base()
+                    .ok_or_else(|| error(HistoryErrorKind::Conflict))?;
+                self.check_confirmation_idle(root, request.mutation(), Some(attempt))?;
+                if cancel.load(Ordering::Acquire) {
+                    return Ok(Publication::Cancelled);
+                }
+            }
+            _ => {}
         }
         let mut writer = self.writer()?;
         let prepared = if resume {
@@ -1034,6 +1059,31 @@ impl HistoryWorker {
                 input, created_at, ..
             } => {
                 related(saved.trial.input == *input && saved.trial.created_at == *created_at)?;
+                false
+            }
+            HistoryMutation::ConfirmPractice { target, claim, .. } => {
+                let (previous, confirmed) =
+                    history::confirmation_revisions(&reader, &saved.trial, target)?;
+                related(
+                    &saved.trial.claim == claim
+                        && &confirmed.claim == claim
+                        && previous.claim == PracticeClaim::Reference
+                        && confirmed.match_evidence == previous.match_evidence,
+                )?;
+                false
+            }
+            HistoryMutation::AddMatchEvidence { target, evidence } => {
+                let (previous, confirmed) =
+                    history::confirmation_revisions(&reader, &saved.trial, target)?;
+                related(
+                    confirmed.match_evidence.split_last()
+                        == Some((evidence, previous.match_evidence.as_slice()))
+                        && confirmed.claim == previous.claim
+                        && saved
+                            .trial
+                            .match_evidence
+                            .starts_with(&confirmed.match_evidence),
+                )?;
                 false
             }
             HistoryMutation::AddAnalysisRun { run, .. } => {

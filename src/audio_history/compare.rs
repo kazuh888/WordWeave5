@@ -27,6 +27,14 @@ pub fn load_comparison(
     root: Option<&RootRef>,
     selected: &BTreeMap<TrialId, RunId>,
 ) -> Result<ComparisonLoad, HistoryError> {
+    load_comparison_observed(reader, root, selected).map(|(load, _)| load)
+}
+
+pub(super) fn load_comparison_observed(
+    reader: &HistoryReader<'_>,
+    root: Option<&RootRef>,
+    selected: &BTreeMap<TrialId, RunId>,
+) -> Result<(ComparisonLoad, bool), HistoryError> {
     let mut load = ComparisonLoad {
         root: root.cloned(),
         trials: Vec::new(),
@@ -37,7 +45,7 @@ pub fn load_comparison(
     };
     let Some(root) = root else {
         related(selected.is_empty())?;
-        return Ok(load);
+        return Ok((load, false));
     };
     // One immutable root and one cumulative budget cover the entire inventory.
     let mut session = ReadSession::new(reader);
@@ -161,7 +169,7 @@ pub fn load_comparison(
     if load.unavailable_trial_count != 0 {
         load.duplicate_scope = DuplicateScope::Incomplete;
     }
-    Ok(load)
+    Ok((load, session.session_budget_exhausted()))
 }
 
 fn record(diagnostics: &mut Vec<HistoryDiagnostic>, id: &TrialId, error: HistoryError) {

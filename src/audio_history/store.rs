@@ -101,6 +101,35 @@ pub enum HistoryMutation {
     },
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ConfirmationKind {
+    Practice,
+    Match,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct LearnerConfirmation<'a> {
+    kind: ConfirmationKind,
+    pub(super) target: &'a TrialTarget,
+}
+
+pub(super) fn learner_confirmation(mutation: &HistoryMutation) -> Option<LearnerConfirmation<'_>> {
+    match mutation {
+        HistoryMutation::ConfirmPractice { target, .. } => Some(LearnerConfirmation {
+            kind: ConfirmationKind::Practice,
+            target,
+        }),
+        HistoryMutation::AddMatchEvidence {
+            target,
+            evidence: MatchEvidence::HumanConfirmed { .. },
+        } => Some(LearnerConfirmation {
+            kind: ConfirmationKind::Match,
+            target,
+        }),
+        _ => None,
+    }
+}
+
 pub struct FrozenHistoryRequest {
     mutation: HistoryMutation,
     mutation_json: String,
@@ -345,6 +374,7 @@ where
                 };
                 let state = match classify_with_reader(&reader, &intent, &current, false) {
                     Ok(IntentDisposition::Candidate(state, _)) => state,
+                    Ok(IntentDisposition::ExpiredConfirmation { .. }) => RecoveryState::Conflict,
                     Ok(IntentDisposition::Superseded(_)) => {
                         snapshot.diagnostics.push(error(HistoryErrorKind::Conflict));
                         RecoveryState::Conflict
@@ -402,6 +432,10 @@ pub(super) type SupersededIntents = BTreeMap<OperationId, (Sha256, TrialTarget)>
 enum IntentDisposition {
     Candidate(RecoveryState, Vec<BlobRef>),
     Superseded(TrialTarget),
+    ExpiredConfirmation {
+        kind: ConfirmationKind,
+        head: TrialTarget,
+    },
 }
 
 impl<'a> HistoryWriter<'a> {
@@ -440,6 +474,16 @@ impl<'a> HistoryWriter<'a> {
         let reader = publication_reader(storage)?;
         let base = read_history_at(&reader, published.base.clone())?;
         conflict(!base.document.receipts.contains_key(&published.operation))?;
+        if let Some(confirmation) = learner_confirmation(request.mutation()) {
+            check_confirmation_intents(
+                storage,
+                &reader,
+                base.reference.as_ref(),
+                &base.document,
+                confirmation,
+                Some(&published.operation),
+            )?;
+        }
         let (plan, missing) = checked_old_plan_with_reader(&reader, &intent, &request)?;
         if !missing.is_empty() {
             return Err(error(HistoryErrorKind::MissingObject));
@@ -533,6 +577,16 @@ impl<'a> HistoryWriter<'a> {
             return Err(error(HistoryErrorKind::QuotaExceeded));
         }
         let reader = self.reader(inventory.ledger.retained_bytes)?;
+        if let Some(confirmation) = learner_confirmation(request.mutation()) {
+            check_confirmation_intents(
+                self.storage,
+                &reader,
+                current.reference.as_ref(),
+                &current.document,
+                confirmation,
+                None,
+            )?;
+        }
         let plan = match mutation::plan(&reader, current.document, &operation, request)? {
             PlanOutcome::Duplicate(ids) => {
                 return Ok(PrepareOutcome::DuplicateConfirmationRequired(ids))
@@ -624,6 +678,16 @@ impl<'a> HistoryWriter<'a> {
             return Err(error(HistoryErrorKind::MissingObject));
         };
         conflict(intent == prepared.intent && bytes == prepared.intent_bytes)?;
+        if let Some(confirmation) = learner_confirmation(&mutation) {
+            check_confirmation_intents(
+                self.storage,
+                &self.reader(inventory.ledger.retained_bytes)?,
+                current.reference.as_ref(),
+                &current.document,
+                confirmation,
+                Some(&intent.operation),
+            )?;
+        }
         let missing = Self::missing_bytes(&inventory, &prepared.plan)?;
         if inventory.ledger.retained_bytes > self.quota.limit_bytes
             || recovery::add(inventory.ledger.retained_bytes, missing)? > self.quota.limit_bytes
@@ -738,7 +802,13 @@ impl<'a> HistoryWriter<'a> {
                     &current,
                     superseded.is_some(),
                 ) {
-                    Ok(IntentDisposition::Superseded(head)) => {
+                    Ok(IntentDisposition::ExpiredConfirmation { .. }) if superseded.is_none() => {
+                        candidate.state = RecoveryState::Conflict;
+                    }
+                    Ok(
+                        IntentDisposition::Superseded(head)
+                        | IntentDisposition::ExpiredConfirmation { head, .. },
+                    ) => {
                         let records = superseded
                             .as_deref_mut()
                             .ok_or_else(|| error(HistoryErrorKind::Conflict))?;
@@ -865,6 +935,18 @@ impl<'a> HistoryWriter<'a> {
             return Err(error(HistoryErrorKind::QuotaExceeded));
         }
         let reader = self.reader(inventory.ledger.retained_bytes)?;
+        if let Some(confirmation) = learner_confirmation(request.mutation()) {
+            // A fresh confirmation must retain the root shown to the learner.
+            conflict(current.reference == old.base)?;
+            check_confirmation_intents(
+                self.storage,
+                &reader,
+                current.reference.as_ref(),
+                &current.document,
+                confirmation,
+                Some(operation),
+            )?;
+        }
         let plan = match mutation::plan(&reader, current.document, operation, request)? {
             PlanOutcome::Planned(plan) => plan,
             PlanOutcome::Duplicate(ids) => {
@@ -1045,10 +1127,10 @@ impl<'a> HistoryWriter<'a> {
         request: &Sha256,
         affected: &TrialId,
     ) -> Result<Option<CommittedHistory>, HistoryError> {
-        let Some(receipt) = current.document.receipts.get(operation) else {
+        let Some(receipt) = matching_receipt(&current.document, operation, request, affected)?
+        else {
             return Ok(None);
         };
-        conflict(&receipt.request == request && receipt.affected == [affected.clone()])?;
         let root = current
             .reference
             .clone()
@@ -1137,6 +1219,58 @@ fn superseded_head(
     Err(error(HistoryErrorKind::Conflict))
 }
 
+fn matching_receipt<'a>(
+    current: &'a HistoryRoot,
+    operation: &OperationId,
+    request: &Sha256,
+    affected: &TrialId,
+) -> Result<Option<&'a OperationReceipt>, HistoryError> {
+    let receipt = current.receipts.get(operation);
+    if let Some(receipt) = receipt {
+        conflict(
+            &receipt.request == request
+                && receipt.affected.as_slice() == std::slice::from_ref(affected),
+        )?;
+    }
+    Ok(receipt)
+}
+
+pub(super) fn check_confirmation_intents(
+    storage: &Storage,
+    reader: &HistoryReader<'_>,
+    current_root: Option<&RootRef>,
+    current: &HistoryRoot,
+    confirmation: LearnerConfirmation<'_>,
+    own: Option<&OperationId>,
+) -> Result<(), HistoryError> {
+    let (operations, diagnostics) = recovery::operations(storage)?;
+    if let Some(diagnostic) = diagnostics.into_iter().next() {
+        return Err(diagnostic);
+    }
+    for operation in operations {
+        if own == Some(&operation) {
+            continue;
+        }
+        let (intent, _) = recovery::read_intent(storage, &operation)?
+            .ok_or_else(|| error(HistoryErrorKind::Conflict))?;
+        let request = FrozenHistoryRequest::from_exact(intent.mutation_json.clone(), vec![])?;
+        if request.mutation().affected() != &confirmation.target.id {
+            continue;
+        }
+        match classify_request_with_reader(reader, &intent, &request, current_root, current, true)?
+        {
+            IntentDisposition::Superseded(_)
+            | IntentDisposition::Candidate(RecoveryState::AlreadyCommitted, _) => {}
+            IntentDisposition::ExpiredConfirmation { kind, head }
+                if kind == confirmation.kind && &head == confirmation.target => {}
+            IntentDisposition::ExpiredConfirmation { .. } | IntentDisposition::Candidate(_, _) => {
+                return Err(error(HistoryErrorKind::Busy));
+            }
+        }
+    }
+    Ok(())
+}
+
 fn classify_with_reader(
     reader: &HistoryReader<'_>,
     intent: &RecoveryIntent,
@@ -1144,8 +1278,26 @@ fn classify_with_reader(
     separate_ancestors: bool,
 ) -> Result<IntentDisposition, HistoryError> {
     let request = FrozenHistoryRequest::from_exact(intent.mutation_json.clone(), vec![])?;
-    let (_, missing) = checked_old_plan_with_reader(reader, intent, &request)?;
-    if HistoryWriter::receipt(
+    classify_request_with_reader(
+        reader,
+        intent,
+        &request,
+        current.reference.as_ref(),
+        &current.document,
+        separate_ancestors,
+    )
+}
+
+fn classify_request_with_reader(
+    reader: &HistoryReader<'_>,
+    intent: &RecoveryIntent,
+    request: &FrozenHistoryRequest,
+    current_root: Option<&RootRef>,
+    current: &HistoryRoot,
+    separate_ancestors: bool,
+) -> Result<IntentDisposition, HistoryError> {
+    let (_, missing) = checked_old_plan_with_reader(reader, intent, request)?;
+    if matching_receipt(
         current,
         &intent.operation,
         &intent.request,
@@ -1161,18 +1313,42 @@ fn classify_with_reader(
     // Never discard a diagnostic after classification. This branch requires
     // both a valid original plan and a verified absence of a current receipt.
     if separate_ancestors {
-        if let Some(head) = superseded_head(reader, request.mutation(), &current.document)? {
+        if let Some(head) = superseded_head(reader, request.mutation(), current)? {
             return Ok(IntentDisposition::Superseded(head));
         }
     }
+    if let Some(confirmation) = learner_confirmation(request.mutation()) {
+        if intent.base.as_ref() != current_root {
+            let base = intent
+                .base
+                .as_ref()
+                .ok_or_else(|| error(HistoryErrorKind::Conflict))?;
+            // The old plan and receipt were already checked above. Establish forward
+            // progress without granting any authority to the old confirmation.
+            let previous: HistoryRoot =
+                ReadSession::new(reader).document(base.as_blob(), super::closure::ROOT_CAP)?;
+            let head_matches = |root: &HistoryRoot| {
+                root.trials
+                    .get(&confirmation.target.id)
+                    .is_some_and(|head| head.document == confirmation.target.expected)
+            };
+            conflict(
+                previous.revision < current.revision
+                    && previous
+                        .receipts
+                        .iter()
+                        .all(|(id, receipt)| current.receipts.get(id) == Some(receipt))
+                    && head_matches(&previous)
+                    && head_matches(current),
+            )?;
+            return Ok(IntentDisposition::ExpiredConfirmation {
+                kind: confirmation.kind,
+                head: confirmation.target.clone(),
+            });
+        }
+    }
     if matches!(
-        mutation::recovery_plan(
-            reader,
-            current.document.clone(),
-            &intent.operation,
-            &request,
-            true
-        )?,
+        mutation::recovery_plan(reader, current.clone(), &intent.operation, request, true)?,
         mutation::RecoveryPlanOutcome::Duplicate(_)
     ) {
         return Err(error(HistoryErrorKind::Conflict));

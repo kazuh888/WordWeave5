@@ -2069,3 +2069,52 @@ fn wr3_missing_result_accepts_only_identical_payload_through_explicit_resolution
 
 #[path = "jobs/interrupted_tests.rs"]
 mod interrupted_acceptance;
+
+// Independent 5A confirmation tests use these existing writer fault checkpoints.
+// Private hook fields stay private. This wraps existing real writer checkpoints.
+#[derive(Clone, Copy)]
+pub(super) enum HistoryAuthorFault {
+    BeforePointer,
+    AfterPointer,
+    BeforeReadback,
+    AfterReadback,
+}
+pub(super) fn history_author_fault<T>(fault: HistoryAuthorFault, body: impl FnOnce() -> T) -> T {
+    let mut hooks = TestHooks::default();
+    match fault {
+        HistoryAuthorFault::BeforePointer => {
+            hooks.fail_progress = Some(ProgressCheckpoint::BeforePointer)
+        }
+        HistoryAuthorFault::AfterPointer => {
+            hooks.fail_progress = Some(ProgressCheckpoint::AfterPointer)
+        }
+        HistoryAuthorFault::BeforeReadback => hooks.fail_worker = Some(WorkerPoint::BeforeReadback),
+        HistoryAuthorFault::AfterReadback => hooks.fail_worker = Some(WorkerPoint::AfterReadback),
+    }
+    let expected_progress = hooks.fail_progress;
+    let expected_worker = hooks.fail_worker;
+    let (value, observed) = hooked(hooks, body);
+    if let Some(point) = expected_progress {
+        assert!(
+            observed.seen_progress.contains(&point),
+            "fixture fault not reached"
+        );
+    }
+    if let Some(point) = expected_worker {
+        assert!(
+            observed.seen_worker.contains(&point),
+            "fixture fault not reached"
+        );
+    }
+    value
+}
+pub(super) fn history_author_quota<T>(limit_bytes: u64, body: impl FnOnce() -> T) -> T {
+    hooked(
+        TestHooks {
+            quota: Some(HistoryQuota { limit_bytes }),
+            ..Default::default()
+        },
+        body,
+    )
+    .0
+}
