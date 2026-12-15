@@ -220,6 +220,7 @@ impl WordApp {
     }
 
     pub(in crate::app) fn close_history_detail(&mut self) {
+        self.cancel_history_playback();
         self.hide_unclaimed_advice();
         self.history_jobs.local.detail = false;
     }

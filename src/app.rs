@@ -433,6 +433,8 @@ mod history_job_ui_tests;
 mod history_jobs;
 #[cfg(all(test, windows, not(feature = "early-trial")))]
 mod history_jobs_tests;
+#[cfg(all(windows, not(feature = "early-trial")))]
+mod history_playback;
 #[cfg(all(test, windows, not(feature = "early-trial")))]
 mod history_playback_tests;
 mod home_art;
@@ -677,6 +679,8 @@ pub struct WordApp {
     history_owner: Option<u64>,
     #[cfg(not(feature = "early-trial"))]
     history_jobs: history_jobs::HistoryJobs,
+    #[cfg(not(feature = "early-trial"))]
+    history_playback: history_playback::HistoryPlayback,
     qwen_settings: Option<qwen_settings::QwenConnectionEditor>,
     qwen_probe_transport: Option<std::sync::Arc<dyn qwen_audio::ProbeTransport>>,
     qwen_store: std::sync::Arc<dyn qwen_audio::CredentialStore>,
@@ -1037,6 +1041,8 @@ impl WordApp {
             restore_runtime_evidence,
             #[cfg(not(feature = "early-trial"))]
             history_jobs,
+            #[cfg(not(feature = "early-trial"))]
+            history_playback: history_playback::HistoryPlayback::default(),
             #[cfg(not(feature = "early-trial"))]
             history_owner,
             qwen_settings: None,
@@ -1780,6 +1786,13 @@ impl WordApp {
         chat_id: Option<String>,
         start: impl FnOnce(media::RecorderAttempt) -> Result<Recorder, String>,
     ) {
+        if let Err(error) = self
+            .restore_runtime_evidence
+            .check_history_output_available()
+        {
+            self.notify_error(error);
+            return;
+        }
         if self.recorder.is_some() || !self.stop_speech() {
             return;
         }
@@ -3165,7 +3178,11 @@ impl WordApp {
         #[cfg(not(feature = "early-trial"))]
         {
             self.poll_history_jobs();
-            if self.history_jobs.needs_repaint() {
+            if self.history_playback.take_deferred_close_if_ready() {
+                self.reissue_close(ctx);
+                return;
+            }
+            if self.history_jobs.needs_repaint() || self.history_playback.busy() {
                 ctx.request_repaint_after(Duration::from_millis(50));
             }
         }
@@ -3215,6 +3232,17 @@ impl WordApp {
     }
 
     fn handle_close(&mut self, ctx: &egui::Context) -> bool {
+        #[cfg(not(feature = "early-trial"))]
+        if self.history_playback.busy() {
+            self.cancel_history_playback();
+            self.poll_history_playback();
+            if self.history_playback.needs_close_drain() {
+                self.history_playback.defer_close();
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                ctx.request_repaint_after(Duration::from_millis(20));
+                return false;
+            }
+        }
         if let Some(dialog) = self.qwen_dialog.as_mut() {
             dialog.close();
         }
@@ -3405,7 +3433,10 @@ impl eframe::App for WordApp {
     }
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         #[cfg(not(feature = "early-trial"))]
-        self.history_jobs.stop_on_exit();
+        {
+            self.stop_history_playback_on_exit();
+            self.history_jobs.stop_on_exit();
+        }
         self.note_qwen_host_coverage();
         if let Some(dialog) = self.qwen_dialog.as_mut() {
             dialog.close();

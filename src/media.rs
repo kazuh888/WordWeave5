@@ -110,6 +110,8 @@ use std::{
 };
 
 mod speech;
+#[cfg(not(feature = "early-trial"))]
+pub(crate) use speech::HistoryMediaEvents;
 pub use speech::{PlaybackSnapshot, Speaker};
 pub(crate) use speech::{
     SharedSpeakerObservation, SpeakerAttempt, SpeakerHandler, SpeakerIdentity, SpeakerObservation,

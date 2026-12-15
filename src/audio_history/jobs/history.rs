@@ -1,4 +1,7 @@
+use super::{local, AdviceFailure, AudioFormat, JobControl, LocalFailure};
+use qwen_audio::AudioInput;
 use std::collections::BTreeMap;
+use std::{sync::Arc, time::Instant};
 
 use chrono::{FixedOffset, NaiveDate};
 
@@ -665,5 +668,121 @@ impl HistoryWorker {
             retry.map(SaveAttempt::operation),
         )?;
         conflict(self.current()?.as_ref() == Some(root))
+    }
+}
+
+pub struct PlaybackInputReport {
+    pub audio: Result<Arc<AudioInput>, LocalFailure>,
+    pub stopped: bool,
+    pub cleanup_warning: bool,
+}
+
+impl HistoryWorker {
+    pub fn playback_root_matches(&self, key: &DetailKey) -> Result<bool, HistoryError> {
+        Ok(self.current()?.as_ref() == Some(&key.root))
+    }
+
+    pub fn playback_target(&self, key: &DetailKey) -> Result<HeardOriginalTarget, HistoryError> {
+        conflict(self.playback_root_matches(key)?)?;
+        let reader = HistoryReader::new(&self.storage);
+        let mut session = ReadSession::new(&reader);
+        let root: HistoryRoot = session.document(key.root.as_blob(), ROOT_CAP)?;
+        let head = root
+            .trials
+            .get(&key.target.id)
+            .ok_or_else(|| error(HistoryErrorKind::MissingObject))?;
+        conflict(head.document == key.target.expected)?;
+        let trial = session.trial(&head.document, &key.target.id)?;
+        conflict(trial.trashed_at.is_none())?;
+        conflict(self.playback_root_matches(key)?)?;
+        Ok(HeardOriginalTarget {
+            root: key.root.clone(),
+            target: key.target.clone(),
+            original: trial.input.audio.original,
+            reference: trial.input.reference.sha256,
+        })
+    }
+
+    pub fn playback_input(&self, key: &DetailKey, control: &JobControl) -> PlaybackInputReport {
+        self.playback_input_until(
+            key,
+            control,
+            Instant::now() + acoustic_analysis::AnalysisLimits::v1().wall_time,
+        )
+    }
+
+    pub fn playback_input_until(
+        &self,
+        key: &DetailKey,
+        control: &JobControl,
+        deadline: Instant,
+    ) -> PlaybackInputReport {
+        let mut stopped = true;
+        let mut cleanup_warning = false;
+        let audio = (|| {
+            control.check(deadline)?;
+            let target = self.playback_target(key)?;
+            let max_original = usize::try_from(target.original.bytes)
+                .map_err(|_| error(HistoryErrorKind::LimitExceeded))?;
+            control.available(&[local::HISTORY_IO, max_original])?;
+            let (saved, original) = self.read_saved(&key.target.id, false)?;
+            conflict(saved.root() == &key.root && saved.target() == &key.target)?;
+            related(
+                saved.trial.input.audio.original == target.original
+                    && saved.reference_hash() == &target.reference,
+            )?;
+            // `read_saved` is the strict implementation reused by
+            // `read_saved_original`: same verified closure + exact bytes +
+            // current root; return `original` here to avoid loading it twice.
+            let decoded = self
+                .decode_saved_audio_bytes(
+                    &saved,
+                    original,
+                    control,
+                    deadline,
+                    &mut stopped,
+                    &mut cleanup_warning,
+                )
+                .map_err(|cause| match cause {
+                    AdviceFailure::History(error) => LocalFailure::History(error),
+                    AdviceFailure::Unconfirmed(error) => LocalFailure::Unconfirmed(error),
+                    AdviceFailure::Qwen(code) => LocalFailure::Decode(code),
+                    AdviceFailure::StopUnknown => LocalFailure::StopUnknown,
+                })?;
+            let expected = &saved.trial.input.audio;
+            let format = match expected.format {
+                AudioFormat::Wav => "wav",
+                AudioFormat::Mp3 => "mp3",
+                AudioFormat::Aac => "aac",
+                AudioFormat::Amr => "amr",
+                AudioFormat::ThreeGp | AudioFormat::ThreeGpp => "3gp",
+            };
+            let info = decoded.info();
+            related(
+                decoded.wire_format() == format
+                    && info.sample_rate == expected.rate
+                    && info.channels == expected.channels
+                    && info.frames == expected.frames,
+            )?;
+            control.check(deadline)?;
+            conflict(self.playback_root_matches(key)?)?;
+            let original = decoded.bytes();
+            let wav = decoded.playback_wav();
+            let separate_wav = if std::ptr::eq(original, wav) {
+                0
+            } else {
+                wav.len()
+            };
+            // Decoding and temporary Vec/Arc overlaps have ended. Keep original
+            // and derived bytes charged and admit both WinRT WAV copies before
+            // constructing even the first one.
+            control.admit_history_playback(original.len(), separate_wav, wav.len())?;
+            Ok(Arc::new(decoded))
+        })();
+        PlaybackInputReport {
+            audio,
+            stopped,
+            cleanup_warning,
+        }
     }
 }

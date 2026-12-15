@@ -239,73 +239,15 @@ impl HistoryWorker {
                 .map_err(limit)?;
             self.check_advice_idle(saved, control)?;
             let original = self.read_saved_original(saved)?;
-            control
-                .available(&[local::HISTORY_IO, original.capacity()])
-                .map_err(limit)?;
-            related(original.len() as u64 == length)?;
-            let copy = matches!(audio.format, AudioFormat::ThreeGp | AudioFormat::ThreeGpp);
-            let work = if copy {
-                self.work_root(length, 2)?
-            } else {
-                self.check_work_budget(0, 0)?;
-                std::path::absolute(self.storage.dir.join("audio-history/work"))
-                    .map_err(io_error)?
-            };
-            let mut copied = false;
-            let mut copy_error = None;
-            let mut allow_copy = |bytes| {
-                let permission = (|| {
-                    #[cfg(test)]
-                    advice_tests::event(AdviceJobPoint::BeforeCopy { bytes })?;
-                    related(copy && !copied && bytes == length)?;
-                    self.check_work_budget(bytes, 0)
-                })();
-                match permission {
-                    Ok(()) => {
-                        copied = true;
-                        true
-                    }
-                    Err(e) => {
-                        copy_error = Some(e);
-                        false
-                    }
-                }
-            };
-            check_control(control, deadline)?;
-            let budget = control.available(&[]).map_err(limit)?;
-            #[cfg(test)]
-            advice_tests::event(AdviceJobPoint::DecodeStart { budget })?;
-            #[cfg(debug_assertions)]
-            debug_worker::event(debug_worker::Event::Decode);
-            let (decoded, stopped, cleanup) = AudioInput::decode_for_saved_evaluation(
+            let mut stopped = true;
+            let decoded = self.decode_saved_audio_bytes(
+                saved,
                 original,
-                &control.token,
+                control,
                 deadline,
-                &work,
-                budget,
-                &mut allow_copy,
-            );
-            #[cfg(test)]
-            let (stopped, cleanup) = advice_tests::test_stop_evidence()
-                .map_or((stopped, cleanup), |(stop, warn)| {
-                    (stopped && stop, cleanup || warn)
-                });
-            warning = cleanup;
-            let residual = self.check_work_budget(0, 0);
-            #[cfg(test)]
-            let observed = advice_tests::event(AdviceJobPoint::AfterDecode);
-            if !stopped {
-                return Err(AdviceFailure::StopUnknown);
-            }
-            #[cfg(test)]
-            observed?;
-            if let Some(e) = copy_error {
-                return Err(e.into());
-            }
-            residual?;
-            check_control(control, deadline)?;
-            let decoded = decoded?;
-            related(copied == copy)?;
+                &mut stopped,
+                &mut warning,
+            )?;
             let prepared =
                 PreparedAdvice::prepare(saved.clone(), decoded, context, store, transport)?;
             check_control(control, deadline)?;
@@ -323,6 +265,90 @@ impl HistoryWorker {
                 retry: None,
             }),
         }
+    }
+
+    pub(super) fn decode_saved_audio_bytes(
+        &self,
+        saved: &SavedTrial,
+        original: Vec<u8>,
+        control: &JobControl,
+        deadline: Instant,
+        stopped_evidence: &mut bool,
+        warning: &mut bool,
+    ) -> Result<AudioInput, AdviceFailure> {
+        let length = saved.trial.input.audio.original.bytes;
+        let limit = |_| error(HistoryErrorKind::LimitExceeded);
+        let copy = matches!(
+            saved.trial.input.audio.format,
+            AudioFormat::ThreeGp | AudioFormat::ThreeGpp
+        );
+        control
+            .available(&[local::HISTORY_IO, original.capacity()])
+            .map_err(limit)?;
+        related(original.len() as u64 == length)?;
+        let work = if copy {
+            self.work_root(length, 2)?
+        } else {
+            self.check_work_budget(0, 0)?;
+            std::path::absolute(self.storage.dir.join("audio-history/work")).map_err(io_error)?
+        };
+        let mut copied = false;
+        let mut copy_error = None;
+        let mut allow_copy = |bytes| {
+            let permission = (|| {
+                #[cfg(test)]
+                advice_tests::event(AdviceJobPoint::BeforeCopy { bytes })?;
+                related(copy && !copied && bytes == length)?;
+                self.check_work_budget(bytes, 0)
+            })();
+            match permission {
+                Ok(()) => {
+                    copied = true;
+                    true
+                }
+                Err(e) => {
+                    copy_error = Some(e);
+                    false
+                }
+            }
+        };
+        check_control(control, deadline)?;
+        let budget = control.available(&[]).map_err(limit)?;
+        #[cfg(test)]
+        advice_tests::event(AdviceJobPoint::DecodeStart { budget })?;
+        #[cfg(debug_assertions)]
+        debug_worker::event(debug_worker::Event::Decode);
+        let (decoded, stopped, cleanup) = AudioInput::decode_for_saved_evaluation(
+            original,
+            &control.token,
+            deadline,
+            &work,
+            budget,
+            &mut allow_copy,
+        );
+        #[cfg(test)]
+        let (stopped, cleanup) = advice_tests::test_stop_evidence()
+            .map_or((stopped, cleanup), |(stop, warn)| {
+                (stopped && stop, cleanup || warn)
+            });
+        *stopped_evidence = stopped;
+        *warning = cleanup;
+        let residual = self.check_work_budget(0, 0);
+        #[cfg(test)]
+        let observed = advice_tests::event(AdviceJobPoint::AfterDecode);
+        if !stopped {
+            return Err(AdviceFailure::StopUnknown);
+        }
+        #[cfg(test)]
+        observed?;
+        if let Some(e) = copy_error {
+            return Err(e.into());
+        }
+        residual?;
+        check_control(control, deadline)?;
+        let decoded = decoded?;
+        related(copied == copy)?;
+        Ok(decoded)
     }
 
     pub fn begin_advice(

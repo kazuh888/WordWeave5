@@ -548,6 +548,14 @@ impl QwenDialog {
         self.speaker.is_none() && self.recorder.is_none() && !self.audio_loading()
     }
     #[cfg(not(feature = "early-trial"))]
+    pub(super) fn history_playback_input_busy(&self) -> bool {
+        self.recorder.is_some() || self.audio_loading()
+    }
+    #[cfg(not(feature = "early-trial"))]
+    pub(super) fn history_retained_audio(&self) -> Option<&qwen_audio::AudioInput> {
+        self.selection.as_ref().map(|selection| &selection.audio)
+    }
+    #[cfg(not(feature = "early-trial"))]
     pub(super) fn target_version(&self) -> &[u8] {
         &self.target_version
     }
@@ -1933,7 +1941,7 @@ impl WordApp {
             dialog.check_target(entry);
             #[cfg(not(feature = "early-trial"))]
             let close = {
-                dialog.local_busy = self.history_jobs.media_busy();
+                dialog.local_busy = self.history_jobs.media_busy() || self.history_playback.busy();
                 dialog.render_with_history(
                     ctx,
                     true,

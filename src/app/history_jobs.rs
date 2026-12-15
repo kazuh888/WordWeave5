@@ -670,7 +670,8 @@ impl WordApp {
         HistoryObservation {
             owner: j.id,
             epoch: j.epoch,
-            busy: j.active.is_some()
+            busy: self.history_playback.busy()
+                || j.active.is_some()
                 || j.advice.confirming()
                 || j.advice.gate.borrow().is_some()
                 || preview.is_some_and(|o| !o.released())
@@ -679,9 +680,10 @@ impl WordApp {
                 || j.review.is_some()
                 || j.exit != Exit::Open,
             unsaved: j.pending.is_some() || j.deferred_persist || j.progress_failed,
-            loss: j
-                .first_loss
-                .or(j.advice_playback_loss)
+            loss: self
+                .history_playback
+                .loss
+                .or(j.first_loss.or(j.advice_playback_loss))
                 .or(preview
                     .filter(|o| o.failed())
                     .map(|_| "Advice preview release unknown"))
@@ -689,6 +691,55 @@ impl WordApp {
                     j.registration_issue(&self.restore_runtime_evidence, self.history_owner)
                 }),
         }
+    }
+
+    pub(super) fn history_worker_has_media_allocations(&self) -> bool {
+        let j = &self.history_jobs;
+        j.active.is_some()
+            || j.pending.is_some()
+            || j.writer_pending
+            || j.duplicate.is_some()
+            || j.advice.gate.borrow().is_some()
+    }
+
+    pub(super) fn history_playback_retained_bytes(&self) -> Option<usize> {
+        let prepared = self.history_jobs.advice.prepared.borrow();
+        let controller = self
+            .qwen_dialog
+            .as_ref()
+            .and_then(|d| d.controller.selected_audio());
+        let mut allocations = std::collections::HashSet::new();
+        let mut bytes = Some(0usize);
+        let mut charge = |buffer: &[u8], capacity: usize| {
+            if capacity != 0 && allocations.insert(buffer.as_ptr()) {
+                bytes = bytes.and_then(|size| size.checked_add(capacity));
+            }
+        };
+        for wav in self
+            .wav
+            .iter()
+            .chain(self.unsaved_chat_audio.iter().map(|(_, wav)| wav))
+        {
+            charge(wav, wav.capacity());
+        }
+        if let Some(dialog) = &self.qwen_dialog {
+            if let Some(raw) = &dialog.raw_audio {
+                charge(raw, raw.capacity());
+            }
+            if let Some(selection) = dialog.history_retained_audio() {
+                charge(selection.bytes(), selection.bytes().len());
+                charge(selection.playback_wav(), selection.playback_wav().len());
+            }
+        }
+        for audio in controller
+            .as_ref()
+            .into_iter()
+            .chain(prepared.as_ref().and_then(PreparedAdvice::audio))
+        {
+            charge(audio.bytes(), audio.bytes().len());
+            charge(audio.playback_wav(), audio.playback_wav().len());
+        }
+        bytes
     }
 
     fn allow_history(&self, retry: bool) -> Result<(), String> {
@@ -711,6 +762,7 @@ impl WordApp {
             return Err("書き込みを停止しています。保存先を確認してください。".into());
         }
         if self.backup_confirmation_open()
+            || self.history_playback.busy()
             || j.active.is_some()
             || (!claiming && j.advice.confirming())
             || j.advice.gate.borrow().is_some()
@@ -1088,6 +1140,7 @@ impl WordApp {
     }
 
     pub(super) fn poll_history_jobs(&mut self) {
+        self.poll_history_playback();
         let j = &mut self.history_jobs;
         let retired_preview = j
             .advice_playback

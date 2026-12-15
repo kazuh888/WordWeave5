@@ -2486,7 +2486,10 @@ impl WordApp {
                 self.deck = deck;
                 self.progress = progress;
                 #[cfg(not(feature = "early-trial"))]
-                self.history_jobs.restored();
+                {
+                    self.invalidate_history_playback_display();
+                    self.history_jobs.restored();
+                }
                 self.dirty = false;
                 self.fatal = None;
                 self.reset_chat_view_after_restore();

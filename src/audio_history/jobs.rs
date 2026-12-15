@@ -33,7 +33,7 @@ pub use advice::{
 pub use history::{
     practice_recorded_at, BaselineIssue, CalendarDate, ComparisonBasis, DetailKey,
     HeardOriginalTarget, HistoryCounts, HistoryDateError, HistoryDetail, HistoryPeriod,
-    HistoryQuery, HistoryRow, HistoryViewModel,
+    HistoryQuery, HistoryRow, HistoryViewModel, PlaybackInputReport,
 };
 use interrupted::InterruptedRun;
 pub use interrupted::{

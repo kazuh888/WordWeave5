@@ -3,10 +3,13 @@
 use std::{
     cell::Cell,
     rc::Rc,
-    sync::{Arc, Mutex},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex,
+    },
 };
 use windows::{
-    core::{Interface, HSTRING},
+    core::{IInspectable, Interface, HSTRING},
     Foundation::{AsyncStatus, IAsyncOperation, TimeSpan, TypedEventHandler},
     Media::{
         Core::MediaSource,
@@ -297,23 +300,129 @@ impl SpeakerAttempt {
             };
         });
     }
+
+    pub(crate) fn abandon_untransferred(self) {
+        self.finish_start(false);
+    }
+
+    #[cfg(all(not(test), not(feature = "early-trial")))]
+    pub(crate) fn play_history_wav(
+        self,
+        wav: &[u8],
+        events: Arc<HistoryMediaEvents>,
+        before_play: impl FnOnce() -> Result<(), String>,
+    ) -> Result<Speaker, String> {
+        self.play_history_wav_with(wav, events, before_play, || PlayerBackend::wav(wav))
+    }
+
+    #[cfg(not(feature = "early-trial"))]
+    fn play_history_wav_with(
+        self,
+        wav: &[u8],
+        events: Arc<HistoryMediaEvents>,
+        before_play: impl FnOnce() -> Result<(), String>,
+        create: impl FnOnce() -> Result<PlayerBackend, String>,
+    ) -> Result<Speaker, String> {
+        let witness = self.witness();
+        let _operation = SpeakerOperation(Some(witness.clone()));
+        let result = (|| {
+            validate_wav(wav)?;
+            let mut playback = SpeechPlayback::new(
+                create()?,
+                1.0,
+                0.5,
+                false,
+                Some(witness),
+                Some(events.clone()),
+            )?;
+            before_play()?;
+            events.arm_ended();
+            if let Err(error) = playback.player().play() {
+                let stopped = playback.stop();
+                let closed = playback.release();
+                stopped.and(closed)?;
+                return Err(error);
+            }
+            Ok(Speaker {
+                shared: None,
+                volume: 0.5,
+                repeat: false,
+                engine: Some(playback),
+                pending: None,
+                voices: Vec::new(),
+            })
+        })();
+        self.finish_start(result.is_ok());
+        result
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct HistoryMediaEvents {
+    ended_armed: AtomicBool,
+    ended: AtomicBool,
+    failed: AtomicBool,
+    unknown: AtomicBool,
+}
+
+impl HistoryMediaEvents {
+    pub(crate) fn ended(&self) -> bool {
+        self.ended.load(Ordering::Acquire)
+    }
+    pub(crate) fn failed(&self) -> bool {
+        self.failed.load(Ordering::Acquire)
+    }
+    pub(crate) fn unknown(&self) -> bool {
+        self.unknown.load(Ordering::Acquire)
+    }
+    pub(crate) fn mark_unknown(&self) {
+        self.unknown.store(true, Ordering::Release);
+    }
+    fn arm_ended(&self) {
+        self.ended_armed.store(true, Ordering::Release);
+    }
+    fn record(&self, failed: bool) {
+        if failed {
+            self.failed.store(true, Ordering::Release);
+        } else if self.ended_armed.load(Ordering::Acquire) {
+            self.ended.store(true, Ordering::Release);
+        }
+    }
+}
+
+struct HandlerLifetime(Option<SpeakerWitness>);
+impl Drop for HandlerLifetime {
+    fn drop(&mut self) {
+        if let Some(witness) = &self.0 {
+            witness.note(|p| p.handler = SpeakerHandler::Released);
+        }
+    }
+}
+
+struct SpeakerEndedHandler {
+    _lifetime: Arc<HandlerLifetime>,
+    events: Arc<HistoryMediaEvents>,
+}
+impl SpeakerEndedHandler {
+    fn report(&self) {
+        self.events.record(false);
+    }
 }
 
 struct SpeakerFailureHandler {
     failure: Arc<Mutex<Option<String>>>,
-    witness: Option<SpeakerWitness>,
+    _lifetime: Arc<HandlerLifetime>,
+    events: Option<Arc<HistoryMediaEvents>>,
 }
 impl SpeakerFailureHandler {
     fn report(&self, message: String) {
+        if let Some(events) = &self.events {
+            events.record(true);
+        }
         if let Ok(mut error) = self.failure.lock() {
             *error = Some(message);
-        }
-    }
-}
-impl Drop for SpeakerFailureHandler {
-    fn drop(&mut self) {
-        if let Some(w) = &self.witness {
-            w.note(|p| p.handler = SpeakerHandler::Released);
+        } else if let Some(events) = &self.events {
+            events.mark_unknown();
         }
     }
 }
@@ -321,6 +430,8 @@ impl Drop for SpeakerFailureHandler {
 trait PlayerControls {
     fn configure(&mut self, rate: f64, volume: f64, repeat: bool) -> Result<(), String>;
     fn install_handler(&mut self, handler: SpeakerFailureHandler) -> Result<(), String>;
+    fn install_ended_handler(&mut self, handler: SpeakerEndedHandler) -> Result<(), String>;
+    fn attach_source(&mut self) -> Result<(), String>;
     fn play(&mut self) -> Result<(), String>;
     fn resume(&mut self) -> Result<(), String> {
         self.play()
@@ -404,6 +515,20 @@ impl PlayerControls for NativePlayer {
                 },
             ))
             .map_err(native_error)?;
+        Ok(())
+    }
+    fn install_ended_handler(&mut self, handler: SpeakerEndedHandler) -> Result<(), String> {
+        self.player
+            .MediaEnded(&TypedEventHandler::new(
+                move |_: &Option<MediaPlayer>, _: &Option<IInspectable>| {
+                    handler.report();
+                    Ok(())
+                },
+            ))
+            .map_err(native_error)?;
+        Ok(())
+    }
+    fn attach_source(&mut self) -> Result<(), String> {
         let source = MediaSource::CreateFromStream(&self.stream, &self.content_type)
             .map_err(native_error)?;
         self.player.SetSource(&source).map_err(native_error)?;
@@ -503,6 +628,7 @@ impl SpeechPlayback {
         volume: f64,
         repeat: bool,
         witness: Option<SpeakerWitness>,
+        history_events: Option<Arc<HistoryMediaEvents>>,
     ) -> Result<Self, String> {
         // From the first fallible setting on, every exit goes through release.
         let mut playback = Self {
@@ -514,14 +640,25 @@ impl SpeechPlayback {
             w.note(|p| p.player = SpeakerPlayer::Held);
         }
         playback.player().configure(rate, volume, repeat)?;
+        let lifetime = Arc::new(HandlerLifetime(playback.witness.clone()));
         let handler = SpeakerFailureHandler {
             failure: playback.failure.clone(),
-            witness: playback.witness.clone(),
+            _lifetime: lifetime.clone(),
+            events: history_events.clone(),
         };
         if let Some(w) = &playback.witness {
             w.note(|p| p.handler = SpeakerHandler::Held);
         }
         playback.player().install_handler(handler)?;
+        if let Some(events) = history_events {
+            playback
+                .player()
+                .install_ended_handler(SpeakerEndedHandler {
+                    _lifetime: lifetime,
+                    events,
+                })?;
+        }
+        playback.player().attach_source()?;
         Ok(playback)
     }
 
@@ -995,7 +1132,7 @@ impl Speaker {
         let _operation = SpeakerOperation(witness.clone());
         let result = (|| {
             let mut playback =
-                SpeechPlayback::new(create()?, rate, self.volume, self.repeat, witness)?;
+                SpeechPlayback::new(create()?, rate, self.volume, self.repeat, witness, None)?;
             self.stop()?;
             self.release_current()?;
             // On Play failure only this local player is released by Drop.
@@ -1271,6 +1408,7 @@ pub(crate) mod c0_speaker_tests {
         Create,
         Configure,
         Install,
+        InstallEnded,
         Play,
         Pause,
         Rewind,
@@ -1281,7 +1419,11 @@ pub(crate) mod c0_speaker_tests {
         pub(crate) creates: AtomicUsize,
         calls: Mutex<Vec<&'static str>>,
         pub(crate) fault: Mutex<Fault>,
-        retained: Mutex<Option<SpeakerFailureHandler>>,
+        retained: Mutex<Option<Arc<SpeakerFailureHandler>>>,
+        retained_ended: Mutex<Option<Arc<SpeakerEndedHandler>>>,
+        failed: Mutex<std::sync::Weak<SpeakerFailureHandler>>,
+        ended: Mutex<std::sync::Weak<SpeakerEndedHandler>>,
+        snapshot_position: Mutex<Option<f64>>,
     }
     impl Default for Probe {
         fn default() -> Self {
@@ -1290,6 +1432,10 @@ pub(crate) mod c0_speaker_tests {
                 calls: Mutex::new(vec![]),
                 fault: Mutex::new(Fault::None),
                 retained: Mutex::new(None),
+                retained_ended: Mutex::new(None),
+                failed: Mutex::default(),
+                ended: Mutex::default(),
+                snapshot_position: Mutex::default(),
             }
         }
     }
@@ -1310,6 +1456,35 @@ pub(crate) mod c0_speaker_tests {
                 .as_ref()
                 .unwrap()
                 .report("synthetic delayed failure".into());
+        }
+        pub(crate) fn emit_failed(&self) -> bool {
+            let Some(handler) = self.failed.lock().unwrap().upgrade() else {
+                return false;
+            };
+            handler.report("synthetic delayed failure".into());
+            true
+        }
+        pub(crate) fn emit_ended(&self) -> bool {
+            let Some(handler) = self.ended.lock().unwrap().upgrade() else {
+                return false;
+            };
+            handler.report();
+            true
+        }
+        pub(crate) fn release_failed(&self) {
+            self.release();
+        }
+        pub(crate) fn release_ended(&self) {
+            self.retained_ended.lock().unwrap().take();
+        }
+        pub(crate) fn set_snapshot_position(&self, seconds: f64) {
+            *self.snapshot_position.lock().unwrap() = Some(seconds);
+        }
+        pub(crate) fn detached_history_notification(
+            &self,
+        ) -> Option<impl Fn(bool) + Send + 'static> {
+            let events = self.ended.lock().unwrap().upgrade()?.events.clone();
+            Some(move |failed| events.record(failed))
         }
         fn call(&self, name: &'static str, fault: Fault) -> Result<(), String> {
             self.calls.lock().unwrap().push(name);
@@ -1334,7 +1509,8 @@ pub(crate) mod c0_speaker_tests {
     }
     struct Player {
         case: Case,
-        handler: Option<SpeakerFailureHandler>,
+        handler: Option<Arc<SpeakerFailureHandler>>,
+        ended: Option<Arc<SpeakerEndedHandler>>,
         state: PlaybackSnapshot,
     }
     impl TestPlayer for Player {
@@ -1347,7 +1523,19 @@ pub(crate) mod c0_speaker_tests {
         }
         fn install_handler(&mut self, h: SpeakerFailureHandler) -> Result<(), String> {
             self.case.probe.call("install", Fault::Install)?;
+            let h = Arc::new(h);
+            *self.case.probe.failed.lock().unwrap() = Arc::downgrade(&h);
             self.handler = Some(h);
+            Ok(())
+        }
+        fn install_ended_handler(&mut self, handler: SpeakerEndedHandler) -> Result<(), String> {
+            self.case.probe.call("install-ended", Fault::InstallEnded)?;
+            let handler = Arc::new(handler);
+            *self.case.probe.ended.lock().unwrap() = Arc::downgrade(&handler);
+            self.ended = Some(handler);
+            Ok(())
+        }
+        fn attach_source(&mut self) -> Result<(), String> {
             Ok(())
         }
         fn play(&mut self) -> Result<(), String> {
@@ -1370,7 +1558,11 @@ pub(crate) mod c0_speaker_tests {
         }
         fn snapshot(&mut self) -> Result<PlaybackSnapshot, String> {
             self.case.probe.call("snapshot", Fault::Snapshot)?;
-            Ok(self.state)
+            let mut state = self.state;
+            if let Some(position) = *self.case.probe.snapshot_position.lock().unwrap() {
+                state.position_seconds = position;
+            }
+            Ok(state)
         }
         fn set_rate(&mut self, v: f64) -> Result<(), String> {
             self.case.probe.call("rate", Fault::None)?;
@@ -1395,10 +1587,17 @@ pub(crate) mod c0_speaker_tests {
     }
     impl Drop for Player {
         fn drop(&mut self) {
-            self.case.probe.calls.lock().unwrap().push("drop");
+            let failed = self.handler.take();
+            let ended = self.ended.take();
             if self.case.retain {
-                *self.case.probe.retained.lock().unwrap() = self.handler.take();
+                *self.case.probe.retained.lock().unwrap() = failed;
+                *self.case.probe.retained_ended.lock().unwrap() = ended;
+            } else {
+                drop(failed);
+                drop(ended);
             }
+            // Waiting tests can release either retained handler after this marker.
+            self.case.probe.calls.lock().unwrap().push("drop");
         }
     }
     pub(super) struct SharedWav {
@@ -1433,6 +1632,7 @@ pub(crate) mod c0_speaker_tests {
         Ok(PlayerBackend::Fixture(Box::new(Player {
             case,
             handler: None,
+            ended: None,
             state: PlaybackSnapshot {
                 loaded: true,
                 can_seek: true,
@@ -1449,6 +1649,20 @@ pub(crate) mod c0_speaker_tests {
         case: Case,
     ) -> Result<Speaker, String> {
         a.play_wav_with(wav, rate, move || backend(case))
+    }
+    #[cfg(not(feature = "early-trial"))]
+    pub(crate) fn synthetic_history_wav(
+        attempt: SpeakerAttempt,
+        wav: &[u8],
+        case: Case,
+        inspect: impl FnOnce(&[u8], f64),
+        events: Arc<HistoryMediaEvents>,
+        before_play: impl FnOnce() -> Result<(), String>,
+    ) -> Result<Speaker, String> {
+        attempt.play_history_wav_with(wav, events, before_play, || {
+            inspect(wav, 1.0);
+            backend(case)
+        })
     }
     #[test]
     fn s01_invalid_input_and_create_failure_never_create_live_player() {

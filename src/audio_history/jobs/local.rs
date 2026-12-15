@@ -60,7 +60,7 @@ impl JobControl {
         self.save_flag().load(Ordering::Acquire) || self.token.is_cancelled()
     }
 
-    fn check(&self, deadline: Instant) -> Result<(), Kind> {
+    pub(super) fn check(&self, deadline: Instant) -> Result<(), Kind> {
         if self.is_cancelled() {
             Err(Kind::Cancelled)
         } else if Instant::now() >= deadline {
@@ -76,6 +76,16 @@ impl JobControl {
             .try_fold(AnalysisLimits::v1().max_buffer_bytes, |n, &bytes| {
                 n.checked_sub(bytes).ok_or(Kind::ResourceLimit)
             })
+    }
+
+    pub fn admit_history_playback(
+        &self,
+        original: usize,
+        derived_wav: usize,
+        playback_wav: usize,
+    ) -> Result<(), Kind> {
+        self.available(&[original, derived_wav, playback_wav, playback_wav])
+            .map(|_| ())
     }
 
     #[cfg(test)]
