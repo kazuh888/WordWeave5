@@ -308,9 +308,17 @@ fn committed(report: PersistReport) -> SavedTrial {
     }
 }
 fn prepare(worker: &mut HistoryWorker, saved: &SavedTrial, c: &JobControl) -> StartedLocal {
+    let prepare_started = Instant::now();
     match worker.prepare_local(saved, c) {
         Ok(s) => s,
-        Err(_) => panic!("prepare must succeed"),
+        Err(stop) => panic!(
+            "prepare must succeed: cause={:?}, running={}, stopped={}, cleanup_warning={}, elapsed={:?}",
+            stop.cause,
+            stop.running().is_some(),
+            stop.stopped(),
+            stop.cleanup_warning(),
+            prepare_started.elapsed(),
+        ),
     }
 }
 fn counts(h: &Hooks) -> (usize, usize, usize) {
@@ -569,58 +577,194 @@ fn lj03_cancellation_after_running_keeps_same_run_and_no_report() {
     assert_eq!(counts(&h).2, 0);
 }
 
-#[test]
-fn lj03_running_and_measure_share_the_original_absolute_deadline() {
-    let (_t, store, saved, _, _) = setup(8192, 8000);
-    let deadline = Instant::now() + Duration::from_secs(2);
-    let (_, h) = hooked(
-        Hooks {
-            deadline: Some(deadline),
-            backend: Some(Backend::Voiced),
-            ..Default::default()
-        },
-        || {
-            let mut w = HistoryWorker::for_store(&store).unwrap();
-            let c = JobControl::new(1, 0);
-            let started = prepare(&mut w, &saved, &c);
-            assert_eq!(started.deadline(), deadline);
-            let result = measure_local(started, None, &c);
-            assert!(result.report().is_some());
-        },
-    );
-    for e in h.events {
-        match e {
-            LocalEvent::DecodeStart { deadline: d, .. }
-            | LocalEvent::BackendInit { deadline: d }
-            | LocalEvent::Analyze { deadline: d } => assert!(d <= deadline),
-            _ => {}
+// Isolate the two-second deadline from unrelated process-wide writer contention.
+fn isolated_deadline_case(case: &str, body: impl FnOnce()) {
+    use std::os::windows::process::CommandExt;
+    use std::process::{Child, Command, Stdio};
+
+    struct ChildFixture {
+        child: Child,
+        temp: Option<Temp>,
+        reaped: bool,
+    }
+    impl Drop for ChildFixture {
+        fn drop(&mut self) {
+            if !self.reaped {
+                let _ = self.child.kill();
+                self.reaped = self.child.wait().is_ok();
+            }
+            if !self.reaped {
+                // Do not remove a directory that an unconfirmed child may use.
+                if let Some(temp) = self.temp.take() {
+                    eprintln!("unconfirmed child; retained fixture: {}", temp.0.display());
+                    std::mem::forget(temp);
+                }
+            }
+            // Otherwise Temp drops after the child has been reaped, even on panic.
         }
     }
+
+    const ENV: &str = "WW5_LJ03_DEADLINE_CHILD";
+    if std::env::var(ENV).as_deref() == Ok(case) {
+        body();
+        println!("\nWW5_LJ03_DEADLINE_CHILD_OK:{case}");
+        return;
+    }
+
+    // Match the existing store.rs isolated-test watchdog, not the job budget.
+    // The unchanged body creates its two-second deadline after setup.
+    let temp = Temp::new();
+    let stdout_path = temp.0.join("child.stdout.log");
+    let stderr_path = temp.0.join("child.stderr.log");
+    let stdout_file = std::fs::File::create(&stdout_path).unwrap();
+    let stderr_file = std::fs::File::create(&stderr_path).unwrap();
+    let child = Command::new(std::env::current_exe().unwrap())
+        .args([case, "--exact", "--nocapture"])
+        .env(ENV, case)
+        .env("TMP", &temp.0)
+        .env("TEMP", &temp.0)
+        .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(stdout_file))
+        .stderr(Stdio::from(stderr_file))
+        .spawn()
+        .unwrap();
+    let mut fixture = ChildFixture {
+        child,
+        temp: Some(temp),
+        reaped: false,
+    };
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let mut timed_out = false;
+    let mut process_errors = Vec::new();
+    loop {
+        match fixture.child.try_wait() {
+            Ok(Some(_)) => {
+                fixture.reaped = true;
+                break;
+            }
+            Ok(None) => {}
+            Err(error) => {
+                process_errors.push(format!("try_wait: {error}"));
+                break;
+            }
+        }
+        if Instant::now() >= deadline {
+            timed_out = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    if !fixture.reaped {
+        if let Err(error) = fixture.child.kill() {
+            process_errors.push(format!("kill: {error}"));
+        }
+    }
+    // Always attempt wait, including try_wait/kill failures; do not unwrap early.
+    let status = fixture.child.wait();
+    match &status {
+        Ok(_) => fixture.reaped = true,
+        Err(error) => process_errors.push(format!("wait: {error}")),
+    }
+    let stdout = std::fs::read(&stdout_path).unwrap();
+    let stderr = std::fs::read(&stderr_path).unwrap();
+    let stdout = String::from_utf8_lossy(&stdout);
+    let stderr = String::from_utf8_lossy(&stderr);
+    let cleanup = if fixture.reaped {
+        let temp = fixture.temp.take().unwrap();
+        let path = temp.0.clone();
+        drop(temp);
+        match path.try_exists() {
+            Ok(false) => Ok(()),
+            Ok(true) => Err(std::io::Error::other(
+                "fixture directory remains after cleanup",
+            )),
+            Err(error) => Err(error),
+        }
+    } else {
+        Err(std::io::Error::other("child termination unconfirmed"))
+    };
+    assert!(
+        process_errors.is_empty(),
+        "child process errors: {process_errors:?}\n{stdout}\n{stderr}"
+    );
+    assert!(
+        cleanup.is_ok(),
+        "fixture cleanup: {cleanup:?}\n{stdout}\n{stderr}"
+    );
+    assert!(
+        !timed_out,
+        "child timeout killed/reaped\n{stdout}\n{stderr}"
+    );
+    assert!(status.unwrap().success(), "{stdout}\n{stderr}");
+    assert!(
+        stdout.contains("running 1 test")
+            && stdout.contains("1 passed; 0 failed; 0 ignored")
+            && stdout
+                .lines()
+                .any(|line| line == format!("WW5_LJ03_DEADLINE_CHILD_OK:{case}")),
+        "child must execute exactly the requested body\n{stdout}\n{stderr}"
+    );
+}
+
+#[test]
+fn lj03_running_and_measure_share_the_original_absolute_deadline() {
+    const CASE: &str = "audio_history::jobs::local_tests::lj03_running_and_measure_share_the_original_absolute_deadline";
+    isolated_deadline_case(CASE, || {
+        let (_t, store, saved, _, _) = setup(8192, 8000);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let (_, h) = hooked(
+            Hooks {
+                deadline: Some(deadline),
+                backend: Some(Backend::Voiced),
+                ..Default::default()
+            },
+            || {
+                let mut w = HistoryWorker::for_store(&store).unwrap();
+                let c = JobControl::new(1, 0);
+                let started = prepare(&mut w, &saved, &c);
+                assert_eq!(started.deadline(), deadline);
+                let result = measure_local(started, None, &c);
+                assert!(result.report().is_some());
+            },
+        );
+        for e in h.events {
+            match e {
+                LocalEvent::DecodeStart { deadline: d, .. }
+                | LocalEvent::BackendInit { deadline: d }
+                | LocalEvent::Analyze { deadline: d } => assert!(d <= deadline),
+                _ => {}
+            }
+        }
+    });
 }
 
 #[test]
 fn lj03_expiry_after_running_does_not_restart_a_sixty_second_budget() {
-    let (_t, store, saved, _, _) = setup(8192, 8000);
-    let deadline = Instant::now() + Duration::from_secs(2);
-    let (_, h) = hooked(
-        Hooks {
-            deadline: Some(deadline),
-            backend: Some(Backend::Voiced),
-            ..Default::default()
-        },
-        || {
-            let mut w = HistoryWorker::for_store(&store).unwrap();
-            let c = JobControl::new(1, 0);
-            let started = prepare(&mut w, &saved, &c);
-            assert!(Instant::now() < deadline, "fixture reached Running in time");
-            std::thread::sleep(deadline.saturating_duration_since(Instant::now()));
-            let completion = measure_local(started, None, &c);
-            assert_eq!(completion.run().state, AnalysisRunState::TimedOut);
-            assert!(completion.report().is_none());
-            assert!(completion.stopped());
-        },
-    );
-    assert_eq!(counts(&h), (1, 0, 0));
+    const CASE: &str = "audio_history::jobs::local_tests::lj03_expiry_after_running_does_not_restart_a_sixty_second_budget";
+    isolated_deadline_case(CASE, || {
+        let (_t, store, saved, _, _) = setup(8192, 8000);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let (_, h) = hooked(
+            Hooks {
+                deadline: Some(deadline),
+                backend: Some(Backend::Voiced),
+                ..Default::default()
+            },
+            || {
+                let mut w = HistoryWorker::for_store(&store).unwrap();
+                let c = JobControl::new(1, 0);
+                let started = prepare(&mut w, &saved, &c);
+                assert!(Instant::now() < deadline, "fixture reached Running in time");
+                std::thread::sleep(deadline.saturating_duration_since(Instant::now()));
+                let completion = measure_local(started, None, &c);
+                assert_eq!(completion.run().state, AnalysisRunState::TimedOut);
+                assert!(completion.report().is_none());
+                assert!(completion.stopped());
+            },
+        );
+        assert_eq!(counts(&h), (1, 0, 0));
+    });
 }
 
 #[test]
