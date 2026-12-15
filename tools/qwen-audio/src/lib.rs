@@ -18,7 +18,10 @@ mod provider;
 mod session;
 pub use audio::{read_audio, read_wav, AudioInfo, AudioInput, ReferenceText};
 pub use audio_backend::take_audio_cleanup_warning;
-pub use audio_jobs::{shutdown_audio_jobs, AudioLoadJob};
+pub use audio_jobs::{
+    shutdown_audio_jobs, AudioLoadIdentity, AudioLoadJob, AudioLoadReceiverState,
+    AudioLoadSnapshot, AudioLoadThreadState, AudioLoadWitness,
+};
 #[cfg(all(windows, feature = "windows-credentials"))]
 pub use credentials::WindowsCredentialStore;
 pub use credentials::{ApiHost, ApiKey, Connection, CredentialStore, Region, TokyoHost};

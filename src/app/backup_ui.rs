@@ -1,10 +1,13 @@
 use super::*;
+use qwen_audio::{
+    AudioLoadIdentity, AudioLoadReceiverState, AudioLoadThreadState, AudioLoadWitness,
+};
 use wordweave5::backup;
 
 use super::qwen_reading_ui::{QwenRetirementObservation, QwenRuntimeSnapshot};
 use std::{
     cell::{Cell, RefCell},
-    collections::BTreeMap,
+    collections::{BTreeMap, HashMap},
     rc::Rc,
 };
 use wordweave5::qwen_reading::{
@@ -58,6 +61,92 @@ struct RuntimeEvidenceState {
     // Actual custody awaiting collection. Completed owner history remains in
     // owners, but does not participate in the per-frame collection scan.
     witnesses: BTreeMap<u64, ReadingRuntimeWitness>,
+    audio_loads: HashMap<AudioLoadIdentity, AudioLoadRecord>,
+    audio_load_witnesses: HashMap<qwen_audio::AudioLoadIdentity, qwen_audio::AudioLoadWitness>,
+}
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum AudioLoadDisposition {
+    Awaiting,
+    Handling,
+    Adopted,
+    Discarded,
+}
+#[derive(Clone)]
+struct AudioLoadRecord {
+    owner: u64,
+    // Historical start generation; adoption may legitimately advance the controller.
+    start_generation: u64,
+    disposition: AudioLoadDisposition,
+    thread_state: qwen_audio::AudioLoadThreadState,
+    quiesced: bool,
+    decoder_stop_unobserved: bool,
+    // Retained for later receiver/adoption validation, not per-frame completion polling.
+    witness: Option<AudioLoadWitness>,
+    receiver_state: AudioLoadReceiverState,
+    cancel_requested: bool,
+    thread_collected: bool,
+    lost: bool,
+}
+// A frozen projection contains values only, never live read capabilities.
+#[derive(Clone)]
+struct AudioLoadObservation {
+    owner: u64,
+    start_generation: u64,
+    disposition: AudioLoadDisposition,
+    thread_state: AudioLoadThreadState,
+    thread_collected: bool,
+    receiver_state: AudioLoadReceiverState,
+    // Last observed value for finalized history, not a claim about later token changes.
+    cancel_requested: bool,
+    quiesced: bool,
+    decoder_stop_unobserved: bool,
+    lost: bool,
+}
+impl AudioLoadDisposition {
+    fn terminal(self) -> bool {
+        matches!(self, Self::Adopted | Self::Discarded)
+    }
+    fn accepts_receiver(self, receiver: AudioLoadReceiverState) -> bool {
+        match self {
+            Self::Adopted => receiver == AudioLoadReceiverState::Consumed,
+            Self::Discarded => receiver != AudioLoadReceiverState::Open,
+            _ => false,
+        }
+    }
+}
+impl AudioLoadRecord {
+    fn observe(&self) -> AudioLoadObservation {
+        let live = self.witness.as_ref().map(|w| w.snapshot());
+        let thread_state = live
+            .as_ref()
+            .map_or(self.thread_state, |s| s.thread_state());
+        let receiver_state = live
+            .as_ref()
+            .map_or(self.receiver_state, |s| s.receiver_state());
+        AudioLoadObservation {
+            owner: self.owner,
+            start_generation: self.start_generation,
+            disposition: self.disposition,
+            thread_state,
+            thread_collected: self.thread_collected,
+            receiver_state,
+            cancel_requested: live
+                .as_ref()
+                .map_or(self.cancel_requested, |s| s.cancel_requested()),
+            quiesced: self.quiesced && thread_state == AudioLoadThreadState::Finished,
+            decoder_stop_unobserved: self.decoder_stop_unobserved,
+            lost: self.lost,
+        }
+    }
+    fn finalize(&mut self) {
+        let complete =
+            self.thread_collected && self.disposition.accepts_receiver(self.receiver_state);
+        self.quiesced = complete && !self.lost;
+        if complete {
+            // Receiver terminal states cannot change; the frozen evidence suffices now.
+            self.witness = None;
+        }
+    }
 }
 pub(super) struct RestoreRuntimeEvidence {
     scope: Rc<()>,
@@ -72,6 +161,7 @@ pub(super) struct RuntimeEvidenceSnapshot {
     coverage_lost: bool,
     qwen_never_started: bool,
     owners: BTreeMap<u64, RuntimeOwnerSnapshot>,
+    audio_loads: HashMap<qwen_audio::AudioLoadIdentity, AudioLoadObservation>,
 }
 pub(super) enum RuntimeTransition {
     ControllerChanged,
@@ -113,6 +203,8 @@ impl RestoreRuntimeEvidence {
                 epoch: 0,
                 owners: BTreeMap::new(),
                 witnesses: BTreeMap::new(),
+                audio_load_witnesses: HashMap::new(),
+                audio_loads: HashMap::new(),
             }),
             coverage_lost: Cell::new(false),
             last_epoch: Cell::new(0),
@@ -120,6 +212,133 @@ impl RestoreRuntimeEvidence {
     }
     pub(super) fn mark_lost(&self) {
         self.coverage_lost.set(true);
+    }
+    pub(super) fn register_audio_load(
+        &self,
+        owner: u64,
+        generation: u64,
+        witness: AudioLoadWitness,
+    ) {
+        let Ok(mut state) = self.state.try_borrow_mut() else {
+            self.mark_lost();
+            return;
+        };
+        let id = witness.identity();
+        let valid = state.owners.get(&owner).is_some_and(|r| {
+            r.observation.retirement.is_none() && r.observation.generation == generation
+        }) && generation != u64::MAX
+            && !state.audio_loads.contains_key(&id)
+            && !state
+                .audio_loads
+                .values()
+                .any(|r| r.owner == owner && r.disposition == AudioLoadDisposition::Awaiting);
+        if !valid {
+            self.mark_lost();
+            if let Some(r) = state.audio_loads.get_mut(&id) {
+                r.lost = true;
+                r.quiesced = false;
+            }
+            return;
+        }
+        if !self.advance(&mut state) {
+            return;
+        }
+        let initial = witness.snapshot();
+        state.audio_loads.insert(
+            id.clone(),
+            AudioLoadRecord {
+                owner,
+                start_generation: generation,
+                disposition: AudioLoadDisposition::Awaiting,
+                thread_state: AudioLoadThreadState::Running,
+                quiesced: false,
+                decoder_stop_unobserved: true,
+                witness: Some(witness.clone()),
+                receiver_state: initial.receiver_state(),
+                cancel_requested: initial.cancel_requested(),
+                thread_collected: false,
+                lost: false,
+            },
+        );
+        state.audio_load_witnesses.insert(id, witness);
+        state
+            .owners
+            .get_mut(&owner)
+            .unwrap()
+            .observation
+            .media_present[1] = true;
+    }
+    pub(super) fn note_audio_load(
+        &self,
+        owner: u64,
+        id: &AudioLoadIdentity,
+        next: AudioLoadDisposition,
+    ) {
+        let Ok(mut state) = self.state.try_borrow_mut() else {
+            self.mark_lost();
+            return;
+        };
+        let Some(r) = state.audio_loads.get(id) else {
+            self.mark_lost();
+            return;
+        };
+        let observed = r.observe();
+        let receiver = observed.receiver_state;
+        let valid = r.owner == owner
+            && (r.disposition == next
+                || matches!(
+                    (r.disposition, next),
+                    (
+                        AudioLoadDisposition::Awaiting,
+                        AudioLoadDisposition::Handling | AudioLoadDisposition::Discarded
+                    ) | (
+                        AudioLoadDisposition::Handling,
+                        AudioLoadDisposition::Adopted | AudioLoadDisposition::Discarded
+                    )
+                ))
+            && (!next.terminal() || next.accepts_receiver(receiver));
+        if !valid {
+            self.mark_lost();
+            let r = state.audio_loads.get_mut(id).unwrap();
+            r.lost = true;
+            r.quiesced = false;
+            return;
+        }
+        if r.disposition == next {
+            return;
+        }
+        if !self.advance(&mut state) {
+            return;
+        }
+        let r = state.audio_loads.get_mut(id).unwrap();
+        r.disposition = next;
+        r.receiver_state = receiver;
+        r.cancel_requested = observed.cancel_requested;
+        r.finalize();
+        // Only actual Awaiting jobs contribute to present. A late old event cannot
+        // clear a newer job belonging to the same owner.
+        let present = state
+            .audio_loads
+            .values()
+            .any(|r| r.owner == owner && r.disposition == AudioLoadDisposition::Awaiting);
+        if let Some(r) = state.owners.get_mut(&owner) {
+            r.observation.media_present[1] = present;
+        }
+    }
+    pub(super) fn note_audio_start_failed(&self, owner: u64) {
+        let Ok(mut state) = self.state.try_borrow_mut() else {
+            self.mark_lost();
+            return;
+        };
+        if !state
+            .owners
+            .get(&owner)
+            .is_some_and(|r| r.observation.retirement.is_none())
+        {
+            self.mark_lost();
+            return;
+        }
+        self.advance(&mut state);
     }
     fn advance(&self, state: &mut RuntimeEvidenceState) -> bool {
         let Some(next) = state.epoch.checked_add(1) else {
@@ -257,6 +476,31 @@ impl RestoreRuntimeEvidence {
             self.mark_lost();
             return RetirementRecordOutcome::Lost;
         }
+        let active: Vec<_> = state
+            .audio_loads
+            .iter()
+            .filter(|(_, r)| {
+                r.owner == owner
+                    && matches!(
+                        r.disposition,
+                        AudioLoadDisposition::Awaiting | AudioLoadDisposition::Handling
+                    )
+            })
+            .collect();
+        let present = state.owners[&owner].observation.media_present[1];
+        let tracked = match observation.audio_load_identity.as_ref() {
+            Some(id) => {
+                observation.audio_job_present
+                    && present
+                    && active.len() == 1
+                    && active[0].0 == id
+                    && active[0].1.disposition == AudioLoadDisposition::Awaiting
+            }
+            None => !observation.audio_job_present && !present && active.is_empty(),
+        };
+        if !tracked {
+            self.mark_lost();
+        }
         let record = state.owners.get_mut(&owner).expect("owner checked above");
         let saved = &mut record.observation;
         saved.generation = observation.controller.generation();
@@ -264,6 +508,7 @@ impl RestoreRuntimeEvidence {
         saved.retirement = Some(observation.clone());
         saved.runtime_shutdown_unobserved |= saved.runtime_created || observation.runtime_present;
         saved.runtime_created |= observation.runtime_present;
+        saved.media_owner_lost[1] |= !tracked;
         for (index, present) in [
             observation.recorder_present,
             observation.audio_job_present,
@@ -272,7 +517,9 @@ impl RestoreRuntimeEvidence {
         .into_iter()
         .enumerate()
         {
-            saved.media_owner_lost[index] |= present || saved.media_present[index];
+            if index != 1 || !tracked {
+                saved.media_owner_lost[index] |= present || saved.media_present[index];
+            }
         }
         RetirementRecordOutcome::Recorded
     }
@@ -281,6 +528,27 @@ impl RestoreRuntimeEvidence {
         let Ok(mut state) = self.state.try_borrow_mut() else {
             return;
         };
+        let finished_loads: Vec<_> = state
+            .audio_load_witnesses
+            .iter()
+            .filter_map(|(id, w)| {
+                let snapshot = w.snapshot();
+                (snapshot.thread_state() == AudioLoadThreadState::Finished)
+                    .then_some((id.clone(), snapshot))
+            })
+            .collect();
+        for (id, snapshot) in finished_loads {
+            if !self.advance(&mut state) {
+                return;
+            }
+            let r = state.audio_loads.get_mut(&id).expect("registered load");
+            r.thread_state = AudioLoadThreadState::Finished;
+            r.thread_collected = true;
+            r.receiver_state = snapshot.receiver_state();
+            r.cancel_requested = snapshot.cancel_requested();
+            r.finalize();
+            state.audio_load_witnesses.remove(&id);
+        }
         let finished: Vec<_> = state
             .witnesses
             .iter()
@@ -332,9 +600,21 @@ impl RestoreRuntimeEvidence {
                 coverage_lost: true,
                 qwen_never_started: false,
                 owners: BTreeMap::new(),
+                audio_loads: HashMap::new(),
             };
         };
         let mut lost = self.coverage_lost.get() || state.epoch == u64::MAX;
+        let mut owner_loads: HashMap<u64, bool> = HashMap::new();
+        let audio_loads: HashMap<_, _> = state
+            .audio_loads
+            .iter()
+            .map(|(id, record)| {
+                let mut observed = record.observe();
+                observed.quiesced &= !lost;
+                *owner_loads.entry(observed.owner).or_default() |= !observed.quiesced;
+                (id.clone(), observed)
+            })
+            .collect();
         let owners = state
             .owners
             .iter()
@@ -351,6 +631,14 @@ impl RestoreRuntimeEvidence {
                 } else if !observed.adoption_revoked {
                     lost = true;
                 }
+                if let Some(pending) = owner_loads.get(owner).filter(|_| observed.adoption_revoked)
+                {
+                    observed.lifecycle = if *pending {
+                        RuntimeOwnerState::Retiring
+                    } else {
+                        RuntimeOwnerState::Unknown
+                    };
+                }
                 (*owner, observed)
             })
             .collect();
@@ -360,6 +648,7 @@ impl RestoreRuntimeEvidence {
             coverage_lost: lost,
             qwen_never_started: state.owners.is_empty() && !lost,
             owners,
+            audio_loads,
         }
     }
 }
@@ -408,6 +697,17 @@ impl WordApp {
         }
         if evidence.coverage_lost {
             unknown.push("Qwen owner evidence is unavailable or lost");
+        }
+        for load in evidence.audio_loads.values() {
+            if !load.quiesced {
+                busy.push("Audio load completion or adoption pending");
+            }
+            if load.decoder_stop_unobserved {
+                unknown.push("Audio decoder stop is unobserved");
+            }
+            if load.lost || load.thread_state == AudioLoadThreadState::Unknown {
+                unknown.push("Audio load evidence is unavailable or lost");
+            }
         }
         let qwen = self
             .qwen_dialog
@@ -463,6 +763,26 @@ impl WordApp {
                 })
             {
                 unknown.push("Current Qwen generation has no matching transition record");
+            }
+            let active_loads: Vec<_> = evidence
+                .audio_loads
+                .iter()
+                .filter(|(_, r)| {
+                    r.owner == controller.owner()
+                        && matches!(
+                            r.disposition,
+                            AudioLoadDisposition::Awaiting | AudioLoadDisposition::Handling
+                        )
+                })
+                .collect();
+            let load_matches = match snapshot.audio_load_identity.as_ref() {
+                Some(id) => {
+                    snapshot.audio_job_present && active_loads.len() == 1 && active_loads[0].0 == id
+                }
+                None => !snapshot.audio_job_present && active_loads.is_empty(),
+            };
+            if !load_matches {
+                unknown.push("Current Qwen audio load has no matching registration");
             }
             if controller.worker_present() {
                 busy.push(if controller.worker_finished() == Some(true) {
@@ -1099,5 +1419,394 @@ pub(super) mod c0_evidence_tests {
         drop(next);
         evidence.collect_finished();
         assert_eq!(owner(&evidence, next_owner).media_lost, [true; 3]);
+    }
+}
+
+// I3-C0-D: author-owned adapter is the only dependency on new private layout.
+#[cfg(test)]
+pub(super) mod c0_audio_load_evidence_tests {
+    use super::super::qwen_reading_ui::{
+        c0_audio_load_owner_tests::{wait, Files},
+        c0_qwen_owner_tests as qwen,
+    };
+    use super::*;
+    use qwen_audio::{AudioLoadIdentity, AudioLoadReceiverState, AudioLoadThreadState};
+
+    pub(crate) struct LoadProbe {
+        pub owner: u64,
+        pub disposition: &'static str,
+        pub finished: bool,
+        pub quiesced: bool,
+        pub decoder_unknown: bool,
+    }
+    pub(crate) fn load(e: &RestoreRuntimeEvidence, id: &AudioLoadIdentity) -> LoadProbe {
+        let s = e.snapshot();
+        let r = s
+            .audio_loads
+            .get(id)
+            .expect("same real identity must be retained by production registration");
+        LoadProbe {
+            owner: r.owner,
+            disposition: match r.disposition {
+                AudioLoadDisposition::Awaiting => "Awaiting",
+                AudioLoadDisposition::Handling => "Handling",
+                AudioLoadDisposition::Adopted => "Adopted",
+                AudioLoadDisposition::Discarded => "Discarded",
+            },
+            finished: r.thread_state == AudioLoadThreadState::Finished,
+            quiesced: r.quiesced,
+            decoder_unknown: r.decoder_stop_unobserved,
+        }
+    }
+    pub(crate) fn pending_count(e: &RestoreRuntimeEvidence) -> usize {
+        e.state.borrow().audio_load_witnesses.len()
+    }
+    pub(crate) fn retirement(e: &RestoreRuntimeEvidence, owner: u64) -> QwenRetirementObservation {
+        e.snapshot().owners[&owner].retirement.clone().unwrap()
+    }
+    fn register(
+        e: &RestoreRuntimeEvidence,
+        d: &super::super::qwen_reading_ui::QwenDialog,
+        job: &qwen_audio::AudioLoadJob,
+    ) -> u64 {
+        let c = d.restore_runtime_snapshot().controller;
+        e.register_audio_load(c.owner(), c.generation(), job.runtime_witness());
+        c.owner()
+    }
+    fn lost(e: &RestoreRuntimeEvidence) {
+        assert!(e.snapshot().coverage_lost);
+    }
+
+    #[test]
+    fn d04_receiver_terminal_matrix_rejects_open_and_adopted_dropped() {
+        // Real receiver transitions; only the host disposition is deliberately inconsistent.
+        for (handling, discard_job, adopt) in [
+            (true, false, true),
+            (true, false, false),
+            (true, true, true),
+            (false, false, false),
+        ] {
+            let mut files = Files::new();
+            let e = Rc::new(RestoreRuntimeEvidence::new_qwen_scope());
+            let d = qwen::bound(e.clone());
+            let mut job = Some(files.job());
+            let w = job.as_ref().unwrap().runtime_witness();
+            let owner = register(&e, &d, job.as_ref().unwrap());
+            wait(&w);
+            e.collect_finished();
+            assert_eq!(pending_count(&e), 0);
+            if discard_job {
+                drop(job.take());
+            }
+            if handling {
+                e.note_audio_load(owner, &w.identity(), AudioLoadDisposition::Handling);
+            }
+            e.note_audio_load(
+                owner,
+                &w.identity(),
+                if adopt {
+                    AudioLoadDisposition::Adopted
+                } else {
+                    AudioLoadDisposition::Discarded
+                },
+            );
+            for _ in 0..2 {
+                lost(&e);
+                assert!(!load(&e, &w.identity()).quiesced);
+                e.collect_finished();
+            }
+            drop(job.take());
+            e.collect_finished();
+            lost(&e);
+            assert!(
+                !load(&e, &w.identity()).quiesced,
+                "later receiver change must not erase contradictory evidence"
+            );
+        }
+    }
+
+    #[test]
+    fn d04_consumed_handling_is_not_quiesced_then_terminal_is_idempotent() {
+        for adopt in [true, false] {
+            let mut files = Files::new();
+            let e = Rc::new(RestoreRuntimeEvidence::new_qwen_scope());
+            let d = qwen::bound(e.clone());
+            let mut job = files.job();
+            let w = job.runtime_witness();
+            let owner = register(&e, &d, &job);
+            wait(&w);
+            e.collect_finished();
+            assert_eq!(pending_count(&e), 0);
+            assert!(job.try_take().unwrap().is_ok());
+            assert!(w.snapshot().receiver_state() == AudioLoadReceiverState::Consumed);
+            assert!(
+                !load(&e, &w.identity()).quiesced,
+                "Consumed plus Awaiting is not adoption"
+            );
+            e.note_audio_load(owner, &w.identity(), AudioLoadDisposition::Handling);
+            assert!(!load(&e, &w.identity()).quiesced);
+            e.note_audio_load(
+                owner,
+                &w.identity(),
+                if adopt {
+                    AudioLoadDisposition::Adopted
+                } else {
+                    AudioLoadDisposition::Discarded
+                },
+            );
+            assert!(load(&e, &w.identity()).quiesced);
+            let epoch = e.snapshot().epoch;
+            e.note_audio_load(
+                owner,
+                &w.identity(),
+                if adopt {
+                    AudioLoadDisposition::Adopted
+                } else {
+                    AudioLoadDisposition::Discarded
+                },
+            );
+            e.collect_finished();
+            assert_eq!(e.snapshot().epoch, epoch);
+            assert!(load(&e, &w.identity()).quiesced);
+            e.note_audio_load(
+                owner,
+                &w.identity(),
+                if adopt {
+                    AudioLoadDisposition::Discarded
+                } else {
+                    AudioLoadDisposition::Adopted
+                },
+            );
+            lost(&e);
+            assert!(!load(&e, &w.identity()).quiesced);
+        }
+    }
+
+    #[test]
+    fn d04_duplicate_wrong_owner_and_unregistered_identity_fail_closed() {
+        for fault in 0..3 {
+            let mut files = Files::new();
+            let e = Rc::new(RestoreRuntimeEvidence::new_qwen_scope());
+            let a = qwen::bound(e.clone());
+            let b = qwen::bound(e.clone());
+            let job = files.job();
+            let w = job.runtime_witness();
+            let owner = register(&e, &a, &job);
+            match fault {
+                0 => e.register_audio_load(
+                    owner,
+                    a.restore_runtime_snapshot().controller.generation(),
+                    w.clone(),
+                ),
+                1 => e.register_audio_load(
+                    b.restore_runtime_snapshot().controller.owner(),
+                    b.restore_runtime_snapshot().controller.generation(),
+                    w.clone(),
+                ),
+                _ => {
+                    let other = files.job();
+                    e.note_audio_load(
+                        owner,
+                        &other.runtime_witness().identity(),
+                        AudioLoadDisposition::Discarded,
+                    );
+                }
+            }
+            lost(&e);
+            drop(job);
+            wait(&w);
+            e.collect_finished();
+            lost(&e);
+        }
+    }
+
+    #[test]
+    fn d04_borrow_retry_preserves_witness_but_event_loss_and_overflow_are_sticky() {
+        for fault in 0..3 {
+            let mut files = Files::new();
+            let e = Rc::new(RestoreRuntimeEvidence::new_qwen_scope());
+            let d = qwen::bound(e.clone());
+            let job = files.job();
+            let w = job.runtime_witness();
+            let owner = register(&e, &d, &job);
+            wait(&w);
+            if fault == 2 {
+                e.state.borrow_mut().epoch = u64::MAX;
+            } else {
+                let guard = e.state.borrow_mut();
+                e.collect_finished();
+                assert!(e.snapshot().coverage_lost);
+                if fault == 1 {
+                    e.note_audio_load(owner, &w.identity(), AudioLoadDisposition::Discarded);
+                }
+                drop(guard);
+                assert_eq!(
+                    pending_count(&e),
+                    1,
+                    "contended collector cannot discard custody"
+                );
+            }
+            e.collect_finished();
+            if fault == 0 {
+                assert!(!e.snapshot().coverage_lost);
+                assert_eq!(pending_count(&e), 0);
+            } else {
+                lost(&e);
+                if fault == 2 {
+                    assert_eq!(pending_count(&e), 1);
+                }
+            }
+            assert!(!load(&e, &w.identity()).quiesced);
+        }
+    }
+
+    #[test]
+    fn d04_registered_completion_preserves_legacy_media_runtime_and_decoder_unknown() {
+        for kind in [
+            MediaOwnerKind::Recorder,
+            MediaOwnerKind::AudioLoad,
+            MediaOwnerKind::Speaker,
+        ] {
+            let mut files = Files::new();
+            let e = Rc::new(RestoreRuntimeEvidence::new_qwen_scope());
+            let mut d = qwen::bound(e.clone());
+            let job = files.job();
+            let w = job.runtime_witness();
+            let owner = register(&e, &d, &job);
+            e.note_qwen_transition(
+                owner,
+                RuntimeTransition::MediaOwnerChanged {
+                    kind,
+                    present: false,
+                    lost: true,
+                },
+            );
+            e.note_qwen_transition(owner, RuntimeTransition::RuntimeCreated);
+            drop(job);
+            e.note_audio_load(owner, &w.identity(), AudioLoadDisposition::Discarded);
+            wait(&w);
+            d.close();
+            drop(d);
+            e.collect_finished();
+            let p = load(&e, &w.identity());
+            assert!(p.finished && p.quiesced && p.decoder_unknown);
+            let s = e.snapshot();
+            let o = &s.owners[&owner];
+            assert!(o.media_owner_lost[kind.index()] && o.runtime_shutdown_unobserved);
+            assert!(o.lifecycle != RuntimeOwnerState::Quiesced);
+        }
+    }
+
+    #[test]
+    fn d04_registration_loss_boundaries_and_failed_start_never_repair_loss() {
+        for fault in 0..4 {
+            let mut files = Files::new();
+            let e = Rc::new(RestoreRuntimeEvidence::new_qwen_scope());
+            let mut d = qwen::bound(e.clone());
+            let c = d.restore_runtime_snapshot().controller;
+            let job = files.job();
+            let w = job.runtime_witness();
+            match fault {
+                0 => {
+                    let _guard = e.state.borrow_mut();
+                    e.register_audio_load(c.owner(), c.generation(), w.clone());
+                }
+                1 => e.register_audio_load(c.owner(), u64::MAX, w.clone()),
+                2 => {
+                    d.close();
+                    e.register_audio_load(c.owner(), c.generation(), w.clone());
+                }
+                _ => e.register_audio_load(u64::MAX, c.generation(), w.clone()),
+            }
+            lost(&e);
+            e.note_audio_start_failed(c.owner());
+            drop(job);
+            wait(&w);
+            e.collect_finished();
+            lost(&e);
+        }
+    }
+
+    #[test]
+    fn d04_finished_snapshot_does_not_commit_quiescence_before_collection() {
+        let mut files = Files::new();
+        let e = Rc::new(RestoreRuntimeEvidence::new_qwen_scope());
+        let d = qwen::bound(e.clone());
+        let job = files.job();
+        let w = job.runtime_witness();
+        let id = w.identity();
+        let owner = register(&e, &d, &job);
+        drop(job);
+        assert!(w.snapshot().receiver_state() == AudioLoadReceiverState::Dropped);
+        e.note_audio_load(owner, &id, AudioLoadDisposition::Discarded);
+        wait(&w);
+        let epoch = e.state.borrow().epoch;
+        for _ in 0..2 {
+            let snapshot = e.snapshot();
+            assert!(!snapshot.coverage_lost);
+            let observed = snapshot
+                .audio_loads
+                .get(&id)
+                .expect("registered real identity");
+            assert_eq!(observed.owner, owner);
+            assert!(matches!(
+                observed.disposition,
+                AudioLoadDisposition::Discarded
+            ));
+            assert!(observed.thread_state == AudioLoadThreadState::Finished);
+            assert!(
+                !observed.quiesced,
+                "read-only Finished is not collector confirmation"
+            );
+            assert_eq!(snapshot.epoch, epoch);
+            let retained = e.state.borrow();
+            assert!(retained.audio_load_witnesses.contains_key(&id));
+            assert_eq!(retained.epoch, epoch, "snapshot must not mutate the ledger");
+        }
+        e.collect_finished();
+        let collected = load(&e, &id);
+        assert!(collected.finished && collected.quiesced);
+        assert_eq!(collected.disposition, "Discarded");
+        assert!(!e.state.borrow().audio_load_witnesses.contains_key(&id));
+        assert_eq!(e.snapshot().epoch, epoch + 1);
+    }
+
+    #[test]
+    fn d04_untracked_audio_presence_retirement_keeps_coverage_and_legacy_loss() {
+        let e = Rc::new(RestoreRuntimeEvidence::new_qwen_scope());
+        let mut d = qwen::bound(e.clone());
+        let dialog = d.restore_runtime_snapshot();
+        let owner = dialog.controller.owner();
+        assert!(!dialog.audio_job_present);
+        assert!(dialog.audio_load_identity.is_none());
+        e.note_qwen_transition(
+            owner,
+            RuntimeTransition::MediaOwnerChanged {
+                kind: MediaOwnerKind::AudioLoad,
+                present: true,
+                lost: false,
+            },
+        );
+        assert!(e.snapshot().owners[&owner].media_present[1]);
+        assert!(
+            e.snapshot().audio_loads.is_empty(),
+            "generic presence supplies no load identity"
+        );
+        d.close();
+        drop(d);
+        for _ in 0..2 {
+            e.collect_finished();
+            let snapshot = e.snapshot();
+            assert!(
+                snapshot.coverage_lost,
+                "unmatched presence must fail closed"
+            );
+            let owner = &snapshot.owners[&owner];
+            assert!(
+                owner.media_owner_lost[1],
+                "untracked AudioLoad keeps legacy loss"
+            );
+            assert!(owner.lifecycle != RuntimeOwnerState::Quiesced);
+        }
     }
 }

@@ -127,7 +127,7 @@ mod trial_egress_tests {
 }
 // END ET2-P01 AUTHOR TESTS
 use super::{
-    backup_ui::{MediaOwnerKind, RetirementRecordOutcome, RuntimeTransition},
+    backup_ui::{AudioLoadDisposition, MediaOwnerKind, RetirementRecordOutcome, RuntimeTransition},
     controls::{Button, UiControls},
     WordApp,
 };
@@ -170,6 +170,7 @@ pub(super) struct QwenRuntimeSnapshot {
     pub(super) runtime_present: bool,
     pub(super) recorder_present: bool,
     pub(super) audio_job_present: bool,
+    pub(super) audio_load_identity: Option<qwen_audio::AudioLoadIdentity>,
     pub(super) speaker_present: bool,
 }
 #[derive(Clone, PartialEq, Eq)]
@@ -180,6 +181,7 @@ pub(super) struct QwenRetirementObservation {
     pub(super) runtime_present: bool,
     pub(super) recorder_present: bool,
     pub(super) audio_job_present: bool,
+    pub(super) audio_load_identity: Option<qwen_audio::AudioLoadIdentity>,
     pub(super) speaker_present: bool,
 }
 impl QwenDialog {
@@ -191,6 +193,10 @@ impl QwenDialog {
             runtime_present: self.runtime.is_some(),
             recorder_present: self.recorder.is_some(),
             audio_job_present: self.audio_job.is_some(),
+            audio_load_identity: self
+                .audio_job
+                .as_ref()
+                .map(|job| job.runtime_witness().identity()),
             speaker_present: self.speaker.is_some(),
         }
     }
@@ -203,6 +209,7 @@ impl QwenDialog {
             runtime_present: snapshot.runtime_present,
             recorder_present: snapshot.recorder_present,
             audio_job_present: snapshot.audio_job_present,
+            audio_load_identity: snapshot.audio_load_identity,
             speaker_present: snapshot.speaker_present,
         }
     }
@@ -463,10 +470,7 @@ impl QwenDialog {
             return;
         }
         self.raw_audio = None;
-        if self.audio_job.is_some() {
-            self.note_media_transition(MediaOwnerKind::AudioLoad, false, true);
-        }
-        self.audio_job = None;
+        self.discard_audio_job();
         if !self.stop_playback() {
             return;
         }
@@ -476,13 +480,22 @@ impl QwenDialog {
             .unwrap_or_else(|| "選択した音声".into());
         match AudioLoadJob::start(path) {
             Ok(job) => {
+                if let Some(evidence) = &self.runtime_evidence {
+                    let c = self.controller.runtime_snapshot();
+                    evidence.register_audio_load(c.owner(), c.generation(), job.runtime_witness());
+                } else {
+                    self.runtime_unbound_activity = true;
+                }
                 self.audio_job = Some(job);
-                self.note_media_transition(MediaOwnerKind::AudioLoad, true, false);
                 self.notice = None;
             }
             Err(e) => {
-                // Failed construction supplies no media stop acknowledgement.
-                self.note_media_transition(MediaOwnerKind::AudioLoad, false, true);
+                // start only returns Err before a worker has been spawned.
+                if let Some(evidence) = &self.runtime_evidence {
+                    evidence.note_audio_start_failed(self.controller.runtime_snapshot().owner());
+                } else {
+                    self.runtime_unbound_activity = true;
+                }
                 self.notice = Some(user_error(&e).into());
             }
         }
@@ -491,15 +504,23 @@ impl QwenDialog {
         let Some(result) = self.audio_job.as_mut().and_then(|job| job.try_take()) else {
             return;
         };
-        self.note_media_transition(MediaOwnerKind::AudioLoad, false, true);
+        let identity = self
+            .audio_job
+            .as_ref()
+            .expect("received job")
+            .runtime_witness()
+            .identity();
+        self.note_audio_disposition(&identity, AudioLoadDisposition::Handling);
         self.audio_job = None;
         if !matches!(
             self.controller.view().phase,
             ReadingPhase::Input | ReadingPhase::Confirming
         ) {
+            self.note_audio_disposition(&identity, AudioLoadDisposition::Discarded);
             return;
         }
         let before = self.controller.runtime_snapshot();
+        let mut disposition = AudioLoadDisposition::Discarded;
         match result {
             Ok(audio) => {
                 let playback = audio.playback_wav().to_vec();
@@ -510,6 +531,7 @@ impl QwenDialog {
                     Ok(()) => {
                         self.raw_audio = Some(playback);
                         self.notice = None;
+                        disposition = AudioLoadDisposition::Adopted;
                     }
                     Err(e) => self.notice = Some(user_error(&e).into()),
                 }
@@ -517,6 +539,28 @@ impl QwenDialog {
             Err(e) => self.notice = Some(user_error(&e).into()),
         }
         self.note_controller_change(&before);
+        self.note_audio_disposition(&identity, disposition);
+    }
+    fn note_audio_disposition(
+        &mut self,
+        id: &qwen_audio::AudioLoadIdentity,
+        disposition: AudioLoadDisposition,
+    ) {
+        if let Some(evidence) = &self.runtime_evidence {
+            evidence.note_audio_load(self.controller.runtime_snapshot().owner(), id, disposition);
+        } else {
+            self.runtime_unbound_activity = true;
+        }
+    }
+    fn discard_audio_job(&mut self) {
+        let id = self
+            .audio_job
+            .as_ref()
+            .map(|job| job.runtime_witness().identity());
+        self.audio_job = None;
+        if let Some(id) = id {
+            self.note_audio_disposition(&id, AudioLoadDisposition::Discarded);
+        }
     }
     fn stop_playback(&mut self) -> bool {
         if let Some(mut speaker) = self.speaker.take() {
@@ -530,10 +574,7 @@ impl QwenDialog {
         true
     }
     fn stop_media(&mut self) {
-        if self.audio_job.is_some() {
-            self.note_media_transition(MediaOwnerKind::AudioLoad, false, true);
-        }
-        self.audio_job = None;
+        self.discard_audio_job();
         if let Some(recorder) = self.recorder.take() {
             self.note_media_transition(MediaOwnerKind::Recorder, false, true);
             recorder.cancel();
@@ -1822,7 +1863,7 @@ pub(super) mod c0_qwen_owner_tests {
     }
 
     #[test]
-    fn c003_real_decoder_start_then_close_keeps_media_loss_even_with_empty_task_set() {
+    fn c003_real_decoder_close_retains_same_load_completion_without_legacy_loss() {
         let evidence = Rc::new(RestoreRuntimeEvidence::new_qwen_scope());
         let mut d = bound(evidence.clone());
         let id = d.controller.runtime_snapshot().owner();
@@ -1839,15 +1880,25 @@ pub(super) mod c0_qwen_owner_tests {
             "actual job owner exists even if error completion is queued"
         );
         assert!(evidence_test::probe(&evidence).epoch > epoch);
+        let witness = d.audio_job.as_ref().unwrap().runtime_witness();
+        assert!(
+            d.restore_runtime_snapshot().audio_load_identity.as_ref() == Some(&witness.identity())
+        );
+        let initial = d.retirement_observation();
         let first = evidence_test::retirement(&dto(&d));
         assert!(first.owners[2]);
         d.close();
         drop(d);
+        super::c0_audio_load_owner_tests::assert_discarded(&evidence, id, &witness);
         evidence.collect_finished();
         let record = evidence_test::owner(&evidence, id);
-        assert!(record.media_lost[1]);
+        assert!(!record.media_lost[1]);
         assert_ne!(record.lifecycle, "Quiesced");
         assert_eq!(record.retirement, Some(first));
+        assert!(
+            super::super::backup_ui::c0_audio_load_evidence_tests::retirement(&evidence, id)
+                == initial
+        );
     }
 
     #[test]
@@ -1877,5 +1928,228 @@ pub(super) mod c0_qwen_owner_tests {
         drop(d);
         evidence.collect_finished();
         assert!(evidence_test::owner(&evidence, id).runtime_unknown);
+    }
+}
+
+// I3-C0-D: independent author-owned real-load fixtures and host-path tests.
+#[cfg(test)]
+pub(super) mod c0_audio_load_owner_tests {
+    use super::super::backup_ui::{
+        c0_audio_load_evidence_tests as load_test, c0_evidence_tests as old, RestoreRuntimeEvidence,
+    };
+    use super::*;
+    use qwen_audio::{AudioLoadReceiverState, AudioLoadThreadState, AudioLoadWitness};
+    use std::{
+        rc::Rc,
+        time::{Duration, Instant},
+    };
+
+    pub(crate) struct Files {
+        root: PathBuf,
+        witnesses: Vec<AudioLoadWitness>,
+    }
+    impl Files {
+        pub(crate) fn new() -> Self {
+            static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let root = std::env::temp_dir().join(format!(
+                "ww-c0-d-{}-{}-{}",
+                std::process::id(),
+                chrono::Utc::now().timestamp_nanos_opt().unwrap(),
+                NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            ));
+            std::fs::create_dir(&root).unwrap();
+            std::fs::write(root.join("synthetic.wav"), c0_fixture::audio()).unwrap();
+            Self {
+                root,
+                witnesses: Vec::new(),
+            }
+        }
+        pub(crate) fn path(&self, valid: bool) -> PathBuf {
+            let path = self.root.join(if valid {
+                "synthetic.wav"
+            } else {
+                "never-created.wav"
+            });
+            if !valid {
+                assert!(!path.exists());
+            }
+            path
+        }
+        pub(crate) fn track(&mut self, w: AudioLoadWitness) {
+            self.witnesses.push(w);
+        }
+        pub(crate) fn job(&mut self) -> AudioLoadJob {
+            let job = AudioLoadJob::start(self.path(true)).unwrap();
+            self.track(job.runtime_witness());
+            job
+        }
+    }
+    impl Drop for Files {
+        fn drop(&mut self) {
+            if std::thread::panicking() {
+                // Minimal API may panic in snapshot. Preserve diagnostics instead
+                // of a second panic aborting the independent RED process.
+                eprintln!(
+                    "fixture retained after failed test: {}",
+                    self.root.display()
+                );
+                return;
+            }
+            // A timeout preserves the isolated directory for diagnosis, never counts as stopped.
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while self
+                .witnesses
+                .iter()
+                .any(|w| w.snapshot().thread_state() != AudioLoadThreadState::Finished)
+            {
+                if Instant::now() >= deadline {
+                    if !std::thread::panicking() {
+                        panic!(
+                            "fixture: unfinished worker; retained {}",
+                            self.root.display()
+                        );
+                    }
+                    return;
+                }
+                std::thread::yield_now();
+            }
+            std::fs::remove_dir_all(&self.root).unwrap();
+        }
+    }
+    pub(crate) fn wait(w: &AudioLoadWitness) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while w.snapshot().thread_state() != AudioLoadThreadState::Finished {
+            assert!(
+                Instant::now() < deadline,
+                "fixture: real load did not finish"
+            );
+            std::thread::yield_now();
+        }
+    }
+    pub(crate) fn assert_discarded(e: &RestoreRuntimeEvidence, owner: u64, w: &AudioLoadWitness) {
+        wait(w);
+        e.collect_finished();
+        let p = load_test::load(e, &w.identity());
+        assert_eq!(p.owner, owner);
+        assert_eq!(p.disposition, "Discarded");
+        assert!(p.finished && p.quiesced && p.decoder_unknown);
+        assert!(w.snapshot().receiver_state() == AudioLoadReceiverState::Dropped);
+        assert!(!old::owner(e, owner).media_lost[1]);
+        assert_ne!(old::owner(e, owner).lifecycle, "Quiesced");
+    }
+
+    #[test]
+    fn d03_real_wav_adoption_after_finished_collection_preserves_content_on_observation() {
+        let mut files = Files::new();
+        let e = Rc::new(RestoreRuntimeEvidence::new_qwen_scope());
+        let mut d = c0_qwen_owner_tests::bound(e.clone());
+        d.reference = "合成英文を確認する".into();
+        d.select_audio(Some(files.path(true)));
+        let w = d
+            .audio_job
+            .as_ref()
+            .expect("production start")
+            .runtime_witness();
+        files.track(w.clone());
+        assert!(d.restore_runtime_snapshot().audio_load_identity.as_ref() == Some(&w.identity()));
+        let before_none = old::probe(&e).epoch;
+        d.select_audio(None);
+        assert!(d.audio_job.as_ref().unwrap().runtime_witness().identity() == w.identity());
+        assert_eq!(old::probe(&e).epoch, before_none);
+        wait(&w);
+        e.collect_finished();
+        let pending = load_test::load(&e, &w.identity());
+        assert_eq!(pending.disposition, "Awaiting");
+        assert!(!pending.quiesced);
+        assert_eq!(load_test::pending_count(&e), 0);
+        d.poll_audio();
+        assert!(d.audio_job.is_none());
+        assert!(d.raw_audio.is_some());
+        let adopted = load_test::load(&e, &w.identity());
+        assert_eq!(adopted.disposition, "Adopted");
+        assert!(adopted.quiesced);
+        assert!(w.snapshot().receiver_state() == AudioLoadReceiverState::Consumed);
+        let raw = d.raw_audio.clone();
+        let reference = d.reference.clone();
+        let controller = d.controller.runtime_snapshot();
+        let epoch = old::probe(&e).epoch;
+        for _ in 0..3 {
+            e.snapshot();
+            d.restore_runtime_snapshot();
+            d.select_audio(None);
+        }
+        assert_eq!(d.raw_audio, raw);
+        assert_eq!(d.reference, reference);
+        assert!(d.controller.runtime_snapshot() == controller);
+        assert_eq!(old::probe(&e).epoch, epoch);
+        assert!(
+            w.snapshot().cancel_requested(),
+            "completed job Drop still requests cancellation"
+        );
+        d.close();
+    }
+
+    #[test]
+    fn d03_replacement_and_other_owner_keep_distinct_real_identities() {
+        let mut files = Files::new();
+        let e = Rc::new(RestoreRuntimeEvidence::new_qwen_scope());
+        let mut a = c0_qwen_owner_tests::bound(e.clone());
+        let mut b = c0_qwen_owner_tests::bound(e.clone());
+        a.select_audio(Some(files.path(true)));
+        let first = a.audio_job.as_ref().unwrap().runtime_witness();
+        files.track(first.clone());
+        a.select_audio(Some(files.path(true)));
+        let next = a.audio_job.as_ref().unwrap().runtime_witness();
+        files.track(next.clone());
+        b.select_audio(Some(files.path(false)));
+        let other = b.audio_job.as_ref().unwrap().runtime_witness();
+        files.track(other.clone());
+        assert!(first.identity() != next.identity() && next.identity() != other.identity());
+        wait(&first);
+        wait(&next);
+        wait(&other);
+        e.collect_finished();
+        assert_eq!(
+            load_test::load(&e, &first.identity()).disposition,
+            "Discarded"
+        );
+        for w in [&next, &other] {
+            let p = load_test::load(&e, &w.identity());
+            assert_eq!(p.disposition, "Awaiting");
+            assert!(!p.quiesced);
+        }
+        b.poll_audio();
+        let failed = load_test::load(&e, &other.identity());
+        assert_eq!(failed.disposition, "Discarded");
+        assert!(failed.quiesced);
+        assert!(other.snapshot().receiver_state() == AudioLoadReceiverState::Consumed);
+        assert_eq!(
+            load_test::load(&e, &next.identity()).disposition,
+            "Awaiting"
+        );
+        let owner = a.controller.runtime_snapshot().owner();
+        let first_dto = a.retirement_observation();
+        a.close();
+        a.close();
+        drop(a);
+        assert_discarded(&e, owner, &next);
+        assert!(load_test::retirement(&e, owner) == first_dto);
+        b.close();
+    }
+
+    #[test]
+    fn d03_unbound_real_start_cannot_be_repaired_by_late_binding() {
+        let mut files = Files::new();
+        let e = Rc::new(RestoreRuntimeEvidence::new_qwen_scope());
+        let mut d = c0_qwen_owner_tests::unbound();
+        d.select_audio(Some(files.path(false)));
+        let w = d.audio_job.as_ref().unwrap().runtime_witness();
+        files.track(w.clone());
+        d.bind_runtime_evidence(e.clone());
+        d.close();
+        drop(d);
+        wait(&w);
+        e.collect_finished();
+        assert!(old::probe(&e).lost);
     }
 }
