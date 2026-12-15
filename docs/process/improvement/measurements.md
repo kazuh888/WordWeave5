@@ -1,5 +1,9 @@
 # 開発タスクの使用量記録
 
+- 2026-12-15 20:53〜2026-12-16 07:31 JST、ACOUSTIC-HISTORY-001 [第1〜5段階](../../../tasks/ACOUSTIC-HISTORY-001/stages-1-5-results.md)。現行方式、基点 `d46153c`、最終検証対象 `626c4e0`。復元前の停止確認、バックアップ、原音・解析と送信確認、比較と再生までの実装・独立検証・Windowsリリース。10時間38分は集計時点までの経過で、最終記録の保存・push・応答を含まない。実機・実サービス・権限依存の確認は別途必要である。
+  - 親 /root の設定を維持。役割の指定モデルと強度は[計画](../../../tasks/ACOUSTIC-HISTORY-001/stages-1-5.md)に記録した。検証 st15_run、独立レビュー st15_review、後半の試験 j5u_tests、j5b_tests、lj_deadlines など。実行値・全IDの対応・親子の包含と入力・キャッシュ・出力・推論の各始終値・差は欠測。共通週枠の使用率は開始時6%、終了側93%（リセット予定時刻の取得値に1秒差あり）。当工程の専有量や旧方式からの削減率は不明である。
+  - 全対象は試験の初期条件と同期を修正して4回実施した。最終の30対象はCargo判定2,040件成功、失敗0件、通常除外4件、環境未成立3件。専用Praat 2件成功。整形、releaseと入力・実行ファイルの照合に成功。工程別試験と全体試験の重複を合計していない。実行器の整備・運用時間は別計測なし。全体ログには子の結果行が203件あり、実行ファイルごとの集計と照合で重複を防いだ。次回も起動時の自動保存を先に確定し、操作前の実画面と実処理の終了を確認する。
+
 - 2026-10-14 ACOUSTIC-HISTORY-001 ET3は承認待ち・未完了である。[使用量記録](../../../tasks/ACOUSTIC-HISTORY-001/usage-observation-20261014-et3.md)に開始/区切りcounterと取得範囲を保存した。FX1のintegration compile blockerはtest補助3fileの同体抽出で是正、独立84PASS/最終Post PASS、cb88203 push済み。全体Cargoの再compileでは旧EXE解除を失効して停止し、U+3000を含むprofile pathのCargo dep-info誤分割という局所原因を診断した。未影響のrelease3buildだけ成功、full/関連test/native/提供は未了。一時runnerとDPI確認移管は利用者未回答・未導入で、品質基準を変更していない。共有週枠58→65%は当工程専有ではなく、親counter差は内数を重複加算せず子と別記、旧方式比は未判定である。常時再buildでもbuild後・実行前のEXE照合を可能にする案を効率化候補にし、未承認のharness変更や効果の推定は行っていない。
 
 - 2026-10-14 ACOUSTIC-HISTORY-001 ET2は[独立最終Post PASS/Closed](../../../tasks/ACOUSTIC-HISTORY-001/early-trial-egress-review.md)。独立252PASS、感度25目的FAIL、完全逆復元後36PASSを確認し、重複/目的FAILをunique製品PASSへ合算しない。A09試験のpanic混同を作者が是正し、実装者の重複V2自己検証は省略、既定3snapshotへ感度をまとめた。[使用量記録](../../../tasks/ACOUSTIC-HISTORY-001/usage-observation-20261014-et2.md)に親/子別の取得値・欠測・手戻りを保存した。共通週枠22→終了側58%は当工程専有量ではなく、親子包含/runner token欠測/長い親文脈/検証密度差のため旧方式比未判定。終了側counterは最終応答/記録push前まで。利用者指定のET2完了境界で停止、ET3/release/製品EXE/nativeは次回である。

@@ -57,13 +57,13 @@ Rは全行で固定対象・実在一覧・件数・欠測を変更せず記録�
 
 ## 検証とチェックポイント
 
-- [ ] 各単位：既存設計の適用範囲と限定deltaを確認→必要な独立設計Pre→独立作者の期待/fixture→本体→固定差分の独立runner/Post。新挙動は可能な範囲で実経路のRED/GREENを残す。既存完成機能の補完試験に偽REDを要求しない。0件・compile失敗・fixture不成立を行動REDに数えない。
+- [x] 各単位：既存設計の適用範囲と限定deltaを確認→必要な独立設計Pre→独立作者の期待/fixture→本体→固定差分の独立runner/Post。新挙動は可能な範囲で実経路のRED/GREENを残す。既存完成機能の補完試験に偽REDを要求しない。0件・compile失敗・fixture不成立を行動REDに数えない。
 - [x] 第2〜3段階後C1：I3の原音/metadata保全・復元・旧形式とI5の上限/取消し/回収を独立横断reviewする。保存backendの全再レビューではなく、新境界と既存証拠の接合を確認する。
-- [ ] 第4段階後：保存→解析→Qwen mock→保存再試行→再表示とI3 Readyの縦断回帰を実施する。第5段階後はその保存結果→同条件系列→表/グラフ/再生を同じ隔離fixtureで確認する。
-- [ ] 最終対象を固定し `cargo test --all-targets --locked` と `cargo build --release --locked --bin wordweave5` を新規実行する。root/変更crateのfmt、`git diff --check`、release EXE hash、source/test/EXE対応、失敗/ignored/filteredを記録する。中間ではfocused検証を基本とし、変更がない合格suiteを単位ごとに反復しない。
-- [ ] 独立crateはroot試験に含まれない。既存I10の `tools/acoustic-analysis`、`tools/practice-history`、`tools/qwen-audio` の対象検証・core-only・release要件を接合し、Praat有効構成、通常/early-trialの影響回帰を保持する。具体コマンド/filterは現manifestと一覧で固定する。共有媒体consumerを変えるため単独hostの回帰は第6以降の機能開発とは別に必要である。
-- [ ] 既存の権限依存symlink試験の別実行条件、通常並列、復元fixture720秒/子90秒等を維持する。旧ログの成功転用、timeout延長、retry成功だけの採用はしない。実機マイク/再生/IME/pen/TTS/Codex/Qwenと支援技術は自動試験と別の受入欄に残す。
-- [ ] 親が最終独立review・検証証拠を統合し、今回範囲の未完と実機未確認を区別して現況/結果/KPIを更新する。commit/push対象へ無関係なdirty文書・未追跡PSSA資料・既存build.logを混入させない。
+- [x] 第4段階後：保存→解析→Qwen mock→保存再試行→再表示とI3 Readyの縦断回帰を実施する。第5段階後はその保存結果→同条件系列→表/グラフ/再生を同じ隔離fixtureで確認する。
+- [x] 最終対象を固定し `cargo test --all-targets --locked` と `cargo build --release --locked --bin wordweave5` を新規実行する。root/変更crateのfmt、`git diff --check`、release EXE hash、source/test/EXE対応、失敗/ignored/filteredを記録する。中間ではfocused検証を基本とし、変更がない合格suiteを単位ごとに反復しない。
+- [x] 独立crateはroot試験に含まれない。既存I10の `tools/acoustic-analysis`、`tools/practice-history`、`tools/qwen-audio` の対象検証・core-only・release要件を接合し、Praat有効構成、通常/early-trialの影響回帰を保持する。具体コマンド/filterは現manifestと一覧で固定する。共有媒体consumerを変えるため単独hostの回帰は第6以降の機能開発とは別に必要である。
+- [x] 既存の権限依存symlink試験の別実行条件、通常並列、復元fixture720秒/子90秒等を維持する。旧ログの成功転用、timeout延長、retry成功だけの採用はしない。実機マイク/再生/IME/pen/TTS/Codex/Qwenと支援技術は自動試験と別の受入欄に残す。
+- [x] 親が最終独立review・検証証拠を統合し、今回範囲の未完と実機未確認を区別して現況/結果/KPIを更新する。commit/push対象へ無関係なdirty文書・未追跡PSSA資料・既存build.logを混入させない。
 
 ## リスク・未決・次handoff
 
