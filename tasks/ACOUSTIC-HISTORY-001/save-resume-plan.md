@@ -475,3 +475,87 @@ thread Finishedを先に回収した後でも、後続の実receiver終端とdis
 本D/D-Tの7役はplanner/external-spec author/designer/implementer/test author/reviewerが各 `gpt-6-astra/high`、test runnerが `gpt-6.1-sol/medium`。難易度/危険は高/高であり、停止と採用の独立証拠・過渡的期待の移譲をAstra、固定対象の実施をSolへ割り当てる既定理由を維持する。外部仕様新規執筆は非該当、親モデル・役別skill・独立性・fmt/diff・I10/Windows全体test/releaseは不変である。下位decoderはWAV/不存在pathでもUnknownを保持し、実worker終了を物理decoder停止へ拡張しない。I5c-2LのOS5、I6、host全Ready、後続C接続は未決のままである。
 
 次handoffは**親による旧証拠固定と所有確認後、独立作者 / `gpt-6-astra/high` へD設計§8・本追補・限定Pre勧告を渡すこと**である。本担当は計画末尾だけを精緻化し、文書/hash/現caseを静的照合した。後続試験/実装・試験実行・build・設定変更・委譲・git書込は行っていない。usage開始/終了counter、週枠、runtime model/effort metadataは未取得として親へ返す。
+
+#### I3-C0-R暫定追補：録音の解放証拠と採用状態（2026-12-15）
+
+基点 `c7c0dfa1c949efc7a263a691fde09a5f3e13ea14`。親よりD/D-Tの限定Post合格を受領し、[結果末尾](backup-v2-results.md)の通常70・早期71・独立8＝149件成功と前後照合を確認した。I5c-2Lの38件・独立Post合格（`df0739c`）も親から受領し、前節のOS5停止記録は過去状態となる。現在の全体test/releaseは親が実行中で、本追補では未判定である。Dはload threadに限定した合格であり、decoder/録音/再生/runtime/他coverage、host全Ready、C接続とI6は未完のままである。
+
+**次の一単位はI3-C0-R「QwenDialog由来Recorderの解放証拠とhost観測」とする。** 現物では `src/media.rs::finish_with_warning` がstream破棄後に音声・警告を読む一方、`cancel` はself破棄、Qwenのfinish/cancel/closeはすべてRecorder喪失を記録している。録音は評価用原音の生成経路であり、正常終了と音声採用を結ぶことで、常にUnknownを残す現状から一成分を実証可能な判定へ進められる。これは現物に基づく優先順位であり、利用頻度の実測比較ではない。Speakerはsnapshot内poll、非同期合成とMediaPlayerの別owner、stop/Close失敗を扱う必要があり、runtimeはshutdown_background後の別の終了契約、他coverageは多数の採用先を要する。いずれもRへまとめない。
+
+**暫定範囲と所有（本体3file、M、高リスク）。** designerは [境界設計](design-i3-runtime-boundary.md) 末尾のR追補だけを所有する。実装者は `src/media.rs` のRecorderと必要なprivate証拠、`src/app/qwen_reading_ui.rs` の録音開始/finish/cancel/置換/close/Dropへの登録・採用接合、`src/app/backup_ui.rs` のRecorder identity別証拠と既存collector/snapshotへの接合だけを所有する。独立作者はこの3file内のR専用cfg(test)だけを逐次所有する。既存試験の期待移譲が必要ならcaseを特定してplannerへ戻す。本体と試験は所有返却後に交代する。`src/app.rs` / `src/app/chat_media.rs` の共通Recorder consumerは読取依存・影響回帰対象であり編集しない。新file・第4file・依存/lock更新・backend差替えは自動許可しない。
+
+**設計で先に確定する事項。** Cargo.lockのcpal 0.15.3と実際のWindows backendを必要箇所だけ照合し、stream解放、callback終了、device解放のうち何をproduction証拠として主張できるかを分ける。コメント、drop呼出し直前、pause成功、録音時間停止だけをackにしない。開始途中のErr/構築済みstreamの解放、finishのencode失敗・警告付き部分音声、cancel/Drop/unwindを含むopaque identity/witnessの生成と終端を固定する。既存stream解放後にだけ証拠を確定できる形を選び、Drop追加による部分move制約や二重破棄を設計で解消する。観測はread-only、採用状態は音声受入/破棄の既存遷移側、epochは同identityの実遷移だけで更新する。Recorder APIの既存返値・警告・部分音声保持・pause/resume・上限と他consumerの動作を保つ。共通コード整合は高リスク審査対象である。
+
+未追跡/誤登録/借用不能/overflow/証拠喪失はfail-closedとし、過去のRecorder lossを一括clearしない。開始から追跡した同identityの解放と採用終端だけを照合する。Dのdecoder Unknown、Speaker/runtime/他owner、初回引退DTOと既存揮発内容理由を保持する。CPALの実終了根拠または独立試験経路が成立しなければ設計blockerとして親へ返し、fake ackや恒常Unknownの追加だけでR完成にしない。
+
+受入条件は3点である。
+
+1. **C0-01/03/05、AH-AC09/15**：開始・途中失敗・finish成功/失敗・cancel・置換・close/Dropを実所有経路へ接合し、解放前/後と音声採用/破棄を区別する。旧録音終了が新録音・他ownerを終了扱いにせず、未追跡/不整合はUnknownを残す。
+2. **C0-02/04、AH-AC16**：観測によるpause/stop/受信/採用/保存/破棄/送信は0。警告付き部分音声を含む既存返値、raw_audio/結果/確認、日本語draft/ink/ledger、初回DTOと非対象Unknownを保持する。既存ユーザー操作の順序・意味を変えない。
+3. **本体接合**：実Recorder境界の証拠がQwen登録→消失→既存collector→snapshotへ届く正例と、解放未完/証拠不一致の負例を持つ。private seamの合成試験と実Windows backendの根拠・実機受入を分け、mockから物理マイク停止やhost全Readyを主張しない。
+
+| 単位 | planner / external-spec author | designer | implementer | test author | test runner | reviewer |
+| --- | --- | --- | --- | --- | --- | --- |
+| I3-C0-R | 各 `gpt-6-astra/high` | `gpt-6.3-astra/high` | `gpt-6.3-astra/high` | `gpt-6-astra/high` | `gpt-6.1-sol/medium` | `gpt-6.3-astra/high` |
+
+親提供の利用可能exact ID/effortから選定した。設計/本体/独立レビューは共通Recorderの破棄順・callback寿命・複数consumer整合という高リスクを扱うためAstra/high、独立作者は既存C0と音声保全oracleの継続性から固定済みAstra/high、独立runnerは期待値を変えず固定証拠を実施するSol/mediumである。モデル名から実測品質を推定した選定ではない。新外部仕様は既存AH-AC09/15/16とC0の再利用により非該当であり、新待機・自動取消し・音声破棄/保存・操作変更が必要なら固定spec authorへ戻す。親モデル/effort・役別skill・独立性・品質gateは不変、利用不能はblockerである。実行metadataは起動指定と別記録する。
+
+- [ ] **designer→限定Pre→計画精緻化**：親受領後、上記3fileの契約・正確な署名・証拠寿命・独立seamと既存consumer影響をR設計へ固定する。reviewerがCPAL根拠、解放前ack不能、採用独立性、既存音声保全を確認する。設計/限定Pre受領後に本追補の所有・filter・未決を確定し、本体dispatchへ進む。
+- [ ] **作者→最小API→独立行動RED→本体**：親の進行中全体検証と使用中source/artifactの所有返却後だけ着手する。channel/latch等で解放前後を制御し、開始Errを未起動へ読み替えない。compile失敗・0件・fixture不成立をREDに数えず、未到達oracleを記録する。共有fixture/既存期待値は実装者が変更しない。
+- [ ] **独立runner→Post**：新Rの実在filterを `cargo test --locked --bin wordweave5 <確定filter> -- --list` で非0件固定し、通常/`--features early-trial`双方で実行する。既存 `media::controls_tests`、C0-O/D、変更が影響する録音consumer/early-trial録音禁止の実在caseを設計/作者が確定して回帰へ含める。source/test/EXE hash、前後一覧、RED→GREEN、失敗/除外/未実行/残留を固定し、作者/実装者と別runner・read-only reviewerが判定する。
+
+required verificationは上記focusedに加え、既定fmt/diff、I10、Windows全体 `cargo test --all-targets --locked` / `cargo build --release --locked --bin wordweave5` を維持する。親の現在の全体検証を将来R差分の証拠へ流用しない。実学習データ・実音声の無断収録、外部送信、実機受入のmock代用、restore/export/UI接続、I6、設定/権限/harness変更・公開は対象外である。
+
+**次handoffはdesigner / `gpt-6.3-astra/high` へのR限定設計である。** 未決はCPAL終了保証の到達範囲、opaque証拠/失敗経路と独立seam、既存試験移譲の要否、親の全体gate結果である。設計/Pre後の精緻化まで実装を開始しない。本plannerは本追補と参照/差分検査だけを担当し、未完のplan/todo・共有編集を保持した。コード/試験実行・build・再委任・git書込はない。KPIの開始/終了counter・週枠・runtime metadataは未取得であり、親へ欠測として返す。
+
+**R設計Pre後の確定（2026-12-15）。** [設計§9](design-i3-runtime-boundary.md) のSHA-256 `3003B081001F51440B1CA23050F31056FB02669A506809C25C3F6615E7F98537` を照合し、限定独立Pre PASSを親から受領した。前記の設計/Pre待ちは解消し、3file所有、RecorderAttempt/RecorderStream/両CallbackGuard、identity別host証拠、private TestInput seamを§9どおり確定する。**既存期待の移譲は不要**であり、作者はR専用cfg(test)/fixtureだけを所有する。`app/audio_controls.rs` も共通consumerの読取依存・影響回帰対象であり編集所有へ加えない。新規仕様は非該当、親のWindows全体試験は進行中である。
+
+CPALのTerminate送信失敗時にはjoinへ進まない。ローカル解放の確定は同streamのDrop正常復帰と入力・障害両closureの呼出し不能証拠の積に限定し、片方のguard残留、panic/証拠欠落は未完/Unknownを保持する。両guard消失から無条件thread join・全handle解放・物理マイク停止を推定しない。これらの未確認範囲、他client、D/再生/runtime/他coverageとhost全Ready未成立は残す。正常build拒否とplay後失敗、部分音声・警告、finish失敗、直接Drop/unwindの境界は§9のまま、Recorder本体にDropを追加して部分moveや既存consumerを壊さない。
+
+**Pre勧告をR01の必須oracleへ追加する。** TestInputを通す実Recorderのpause失敗では入力ゲートが再開し、resume失敗では停止ゲートを維持して再試行できること、成功時に既存試料を保持して停止中の試料を追加しないことを確認する。play/pause呼出し数と試料を独立fixtureで照合し、witness/snapshot/host観測の繰返しによる追加呼出しは0とする。TestInputだけの直接呼出しで実Recorder経路を代替しない。既存部分音声/警告・30秒上限・開始watchの回帰も維持する。
+
+- [x] R設計・限定Pre・本計画の精緻化。**次は独立作者 / `gpt-6-astra/high`**へ§9と上記追加oracleを渡す。親が使用中source/artifactの返却を確認してから、作者→最小API→非0件の独立行動RED→本体の既定順で進める。
+- [ ] runnerは `media::c0_recorder_tests`、`app::qwen_reading_ui::c0_recorder_owner_tests`、`app::backup_ui::c0_recorder_evidence_tests` の実在一覧を固定し、通常/early-trial両方を検証する。既存C0-O/D、`media::controls_tests`、`media::early_trial_startup_tests`、`app::qwen_reading_tests`、`app::audio_controls::tests::speech_start_is_rejected_while_recording`、`app::chat_media::i2_history_chat::t02_recording_`、early-trialの `app::early_trial_startup_tests` を§9の影響回帰として実在名/非0件で固定する。
+- [ ] 独立Postでは **F32/I16/U16の全3形式それぞれで入力・障害の両callbackがguard全体を実captureすること**を本体ソースで確認する。closure本体の借用と所有寿命を追い、未使用変数/部分captureによる早期Dropがないことを検証する。合成fixtureの成功だけでこのproduction接合を合格にしない。
+
+割当はR表のまま、designer/implementer/reviewer=`gpt-6.3-astra/high`、独立作者と固定2役=`gpt-6-astra/high`、独立runner=`gpt-6.1-sol/medium`である。共通Recorder破棄・callback所有・他consumer整合を高リスクとして扱う理由、3file上限、外部仕様の戻り条件、独立RED/runner/Post、全体gate・停止条件は変更しない。残る未決は実在試験とRED/GREEN、production captureのPost確認、親の全体検証結果、別枠の実機受入である。本追補は文書/hash/差分検査のみで、実装・試験実行・build・git書込はない。usage/runtime metadataは引き続き未取得である。
+
+#### I3-P-A-F：fixture取得の公平性に関する障害追補（2026-12-15、暫定）
+
+**Rを保留し、P-A内の取得順だけを優先して修正する計画である。** `c7c0dfa` の [今回ログ](logs/i3-c0d-host1-parent/host.log) は通常lib 722成功/10失敗、803.67秒。P-Aは33成功/10失敗で、失敗はすべて `restore_prepare.rs:2186` の親fixture取得前720秒超過、子90秒超過は0である。[旧ログ](logs/i3-c0o-host1-parent/host.log) はlib 732成功/0失敗、413.02秒、P-A43件成功である。旧全体は `d4d968a`、通常並列・同一条件の記録であり、今回の成功へ流用しない。
+
+**根拠と未確定を分ける。** 現 `FixtureLease` はAtomicBoolのCASと20ms sleepだけで待機列がなく、長く待つcaseを後から来たcaseが追い越せる。ログにも先行caseの60秒超過中に後続caseが成功する順序がある。公平性を保証しない実装は確認済みだが、成功caseの取得/保持時刻はlibtestに捕捉されてログに残らず、10件すべての超過を割込みだけへ帰因できない。20論理CPUは親からの観測値である。FIFO化しても先行caseの合計負荷が720秒を超えれば失敗し得る。全lib時間の差からCPU/ディスク/別処理の原因や各子時間を推定しない。
+
+**一単位・1fileの候補対策。** `src/backup/restore_prepare.rs` の `#[cfg(test)] pa_tests` 内の既存FixtureLease/親取得箇所と、その専用回帰だけを対象に、登録順FIFOの待機列と期限付き取得へ改める。単なるMutexへの置換はFIFO保証にならない。既定の親だけの1組、子/入れ子復旧の非取得、child/fixture生成前取得、fixture終了まで保持、通常並列、開始時からの絶対720秒、子90秒、43caseの全条件・assert・隔離を維持する。通知/割込みで期限を延長せず、timeout/unwindした待機者を除去し、所有者の正常/panic解放後に次の有効待機者が進める。欠番ticket、poison、overflowや診断失敗で永久待機・二重所有を作らない。新しいglobal設定/runner/子起動方式、直列全体実行、timeout延長、条件削減・fixture縮小・成功するまでのretryは対象外である。
+
+受入は (1) 登録済み先行者を後着者が追い越さず同時所有最大1、(2) timeout/先頭・中間待機者の脱落/所有者panic後にも次の有効者が進み期限は不変、(3) 従来43caseが同条件の通常並列で全成功し全体gateも成立、の3点である。専用local-instanceのchannel/latch回帰で順序を制御し、sleep競争や720秒待つ試験を公平性のoracleにしない。短い試験用deadlineを用いる場合も同じ取得ロジックの注入引数に限定し、production試験入口の720秒固定を別に照合する。待機/取得/解放に単調順序・case・待機/保持時間の小さな診断を残し、次runnerで取得順と実負荷を区別する。本文や実学習データは記録しない。
+
+**役割と承認境界。** planner/external-spec author=`gpt-6-astra/high`、designer/implementer/reviewer=`gpt-6.3-astra/high`、test author=`gpt-6-astra/high`、独立test runner=`gpt-6.1-sol/medium`。難易度中/危険高であり、待機者の脱落・破棄順と検証の偽成功防止を設計/レビューAstra high、独立期待と既存P-A条件保全を作者Astra high、固定実施をSol mediumへ分担する。全変更が試験側であるためproduction implementerは非該当・未dispatch、fixture helperの修正も作者所有である。外部仕様は再利用。designerはFIFO/期限/失敗解放の短い設計を親へ返し、独立Pre後にplannerが不足だけ精緻化する。新設計文書の作成は本追補で要求しない。
+
+本候補は**既承認のP-A限定fixture制御の実装欠陥を同じ制約内で修正する範囲**であり、repository実行harness/設定・検証基準の変更とは分ける。この範囲を親が受領してdispatchする場合、追加の利用者承認は不要と判断する。本調査自体は修正開始許可ではない。取得数・deadline・全体並列・子監視・試験条件の変更へ広がる案はAGENTSのharness/検証標準変更に当たり、具体案と影響を示して利用者承認へ戻す。権限変更・負荷原因の未確認な決め付け・合格扱いでの通過は認めない。
+
+- [ ] 親が現在の全体実行の終了・証拠保全・source/artifact所有返却を確認し、designerへ限定FIFO案を渡す。Rの本体/試験着手は保留する。
+- [ ] 設計限定Pre→作者の独立期待/制御された行動RED→試験内helper修正→独立runner/Post。現10失敗は実障害証拠として保持するが、FIFO回帰の行動REDとは別に記録する。
+- [ ] `cargo test --locked --lib backup::restore_prepare::pa_tests` と新専用filterを非0件一覧・通常並列で実施し、source/EXE/list、全43caseと新回帰の件数を分けて固定する。成功出力を取得する既存libtest表示オプションは診断用に限り、通常全体gateの代替にしない。fmt/diff、独立Post、Windows全体test/releaseは維持する。公平化後も720秒超過なら負荷と保持時間を根拠に停止し、この単位のまま制限を緩めない。
+
+次handoffは親受領後のdesigner / `gpt-6.3-astra/high`である。未決はFIFOと期限失効の詳細、実保持負荷、現在の全体終了結果である。本plannerは本追補と静的照合のみで、実行・build・再委任・git書込はなく、他者の変更を保持した。usage/runtime metadataは未取得である。
+
+**P-A-F限定Pre後の確定。** 親から実行所有返却・旧証拠固定と全体1584成功/10失敗/2除外を受領した。限定Preは阻害なしであり、親だけの1組をMutex＋VecDeque登録順で管理し、TicketのRAIIで待機脱落/所有解放を行う案を採用する。絶対720秒・子90秒・通常並列・既存43caseの全条件、1fileの試験内所有と前記割当は不変である。R保留を維持する。
+
+取得の証拠には**登録番号と独立した取得通番**を必須とし、owner設定と同じロック内で発行する。lock外の出力順から取得順を推定しない。runnerはcase/登録番号/取得通番と各待機・保持時間を照合し、43件の登録順対取得順を復元する。期限以上ではqueue先頭に限らず本人を除去して失敗させる。他者に除去済みでも同Ticketは再登録できず、遅いDropはidentity一致時だけ所有を解除する。期限切れ/脱落済みTicketの再試行・Dropが現在の別ownerを解除しない負例を含める。
+
+独立行動REDは**同じ旧CAS個体**でH所有→A登録/取得失敗→B登録/取得失敗→H解放→Bだけ取得試行の順を制御し、先行Aを差し置く取得でFIFO期待が失敗することを示す。修正後は同じ順序でBが拒否され、A取得→A所有中B拒否→A解放後B成功を求める。別ロック個体、sleep競争、compile失敗、0件を代用しない。現実負荷の10失敗とこの順序違反のREDを別証拠として保全する。
+
+- [x] 親の実行所有返却・証拠固定、限定設計/Pre、本精緻化。
+- [ ] **次handoffは独立作者 / `gpt-6-astra/high`**。試験内helperと専用回帰だけを所有し、固定した独立期待→制御RED→FIFO修正の順で進める。production implementerは非該当・未dispatchである。
+- [ ] **独立runner / `gpt-6.1-sol/medium` →read-only reviewer / `gpt-6.3-astra/high`** が登録/取得順・脱落・遅いDrop・待機/保持・43case全条件と既定gateを確認する。designerは `gpt-6.3-astra/high`、固定2役は `gpt-6-astra/high`を維持する。実保持負荷と修正後の全体gateは未検証であり、720秒超過継続時は制約を変えず停止する。
+
+本追補のみ変更し、文書差分検査を行った。harness/設定/権限・検証基準、他の編集には変更がなく、試験実行・build・再委任・git書込はない。usage/runtime metadataは未取得である。
+
+**P-A-F順序制御の文言確認。** 暫定案のchannel/latchは順序を決定的に制御する手段の例示であり、使用自体を受入条件とはしない。限定Pre後に確定した同一個体のH→A→B登録/失敗→H解放後Bだけ再試行と、その後のA先行・A所有中B拒否・A解放後B成功が必須である。現 `paf01_registered_waiter_cannot_be_overtaken_on_retry` は単一スレッドで同じQueue/取得ロジックにこの順を直接通すことをソースで確認した。この制御回帰と旧CASの行動REDは順序規則の証拠であり、並列実証の代替ではない。従来43件の通常並列で登録順対取得通番・待機/保持時間・全条件を独立runnerが照合する要件は不変である。期待値・期限・所有・割当・品質gateの変更や合格判定は行わない。本確認は末尾追記と差分検査のみである。
+
+#### 2026-12-15　検証終了後の状態
+
+- [x] I3-C0-D／D-T と I5c-2L の限定受入を完了した。既存キャッシュの展開による停止は解消した。
+- [x] I3-P-A-F の専用回帰、復元試験43件、独立レビュー、Windows 全体試験とリリースビルドを完了した。初回の待機超過と再検証の[結果](backup-v2-results.md)は別々に記録した。
+- [ ] I3-C0-R の作業保留を解除する。次は上記の独立作者による録音試験の作成である。上限や検査条件の変更はない。

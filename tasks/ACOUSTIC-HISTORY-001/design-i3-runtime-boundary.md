@@ -356,3 +356,89 @@ core試験のlatchは失敗時もrelease/joinするRAII cleanupを所有し、�
 runnerは既定qwen-audio `--no-default-features --features windows-credentials --lib audio_jobs::`、hostのD03/D04 filterを通常/early-trial、既存audio_jobs/C0-O/controller/closeの影響回帰で実施し、実在一覧・非0件・source/test/EXE hash・RED→GREEN・未到達/残留を固定する。全gate/モデルは計画のまま、Windows全体test/releaseと独立Postを省略しない。D01/D02の環境不足はhost試験で代替合格にしない。下位decoder終了保証、Recorder/Speaker、runtime、全host Ready、I6、C UI/applyは未完のままである。
 
 本担当の完了境界は本節だけの追加と参照/差分の静的確認である。ビルド・試験・本体/テスト編集・委譲・git書込・公開は行わない。usage開始/終了counter・週枠・実行model/effort metadataは取得できず、親へのKPI引継ぎは欠測とする。
+
+## 9. I3-C0-R 限定追補　Qwen録音の解放と音声採用
+
+2026-12-15、基点 `c7c0dfa`。[計画末尾R](save-resume-plan.md)（入力SHA-256 `3061D810E934AD1BE309B0C94C18830F62B0A1E77199036623BE470A944563FB`）と[承認済み範囲](spec.md) AH-AC09/15/16を再利用する。designer指定 `gpt-6.3-astra/high`、API/interface Skill適用。対象は `src/media.rs`、`src/app/qwen_reading_ui.rs`、`src/app/backup_ui.rs` の録音経路である。描画・操作・設定・依存・保存形式は変えない。
+
+### 9.1 Windowsで証明できる範囲（C0-01/03）
+
+Cargo.tomlとCargo.lockはcpal 0.15.3。ローカルの同版crateのSHA-256はlockの `873dab07c8f743075e57f524c583985fbaf745602acbe916a01539364369a779` と一致し、以下3ソースもarchive内と展開先のhash一致を確認した。
+
+- `src/platform/mod.rs:671–677` のWindows既定hostはWASAPI。`src/host/wasapi/device.rs:81–100` では通常のbuild Errは `Stream::new_input` より前である。`src/host/wasapi/stream.rs:83–114,267–294,341–372` では入力専用threadが両closureを所有し、同thread上で入力・障害を通知する。play成功は命令送信であり、後続のStart失敗はerror callbackにも来る。
+- 同 `stream.rs:150–193,195–224` のStream DropはTerminate送信成功時だけjoinする。受信側切断時はjoinもpending eventのCloseHandleも通らない。SetEvent・joinのunwrapはpanicし得る。Terminateはループを抜け、明示のStopはPause側である。従って **同じstreamのDrop正常復帰と入力・障害の両closureが呼出し不能になった証拠** までをRecorderのローカル解放とする。切断時にも片方のclosureが残る間は未完である。無条件のthread join、全handle解放、物理マイクや他clientの停止は不明であり、これを必要とする後続判定には別証拠が要る。実機未確認である。
+
+### 9.2 media.rs の使い切り開始と読取契約
+
+```rust
+// bin内限定。structのfieldはprivate。Identityは専用Arc<()>のptr_eqとas_ptrによるEq/Hash。
+pub(crate) struct RecorderAttempt { /* 非Clone */ }
+pub(crate) struct RecorderIdentity { /* Clone */ }
+pub(crate) struct RecorderWitness { /* Clone、読取専用 */ }
+pub(crate) enum RecorderRelease { Pending, NoStream, DropReturned, Unknown }
+pub(crate) enum RecorderOutcome { Starting, StartFailed, Open, Captured, Failed, Dropped, Unknown }
+pub(crate) struct RecorderSnapshot {
+    pub(crate) release: RecorderRelease, pub(crate) outcome: RecorderOutcome,
+    pub(crate) data_gone: bool, pub(crate) error_gone: bool,
+}
+impl RecorderAttempt {
+    pub(crate) fn new() -> Self;
+    pub(crate) fn witness(&self) -> RecorderWitness;
+    pub(crate) fn start(self) -> Result<Recorder, String>;
+    fn start_with(self, build: impl FnOnce([CallbackGuard; 2]) -> Result<PreparedInput, String>)
+        -> Result<Recorder, String>;
+}
+impl RecorderWitness {
+    pub(crate) fn identity(&self) -> RecorderIdentity;
+    pub(crate) fn snapshot(&self) -> RecorderSnapshot;
+}
+impl Recorder { pub(crate) fn identity(&self) -> RecorderIdentity; }
+```
+
+1. `Recorder::start() -> Result<Self, String>` 委譲先は `RecorderAttempt::new().start()`。実buildと合成buildは同じstart_withを通る。先頭で既存ET2 watch（poison含む）を判定し、拒否時のdevice探索は0。非Cloneの各CallbackGuardを生成し、片方ずつ既存stream!の両move closureへ渡す。全F32/I16/U16でclosure本体からguard全体を借りるメソッドを呼び、未使用変数や部分captureによる早期Dropを防ぐ。各guardのDrop末尾だけが専用のgoneを立てる。生成前拒否は両方未生成と確定できる。guardは音声を保持せず、同identityの小さなArc内のatomicにReleaseで発行、読取はAcquire。panic中の破棄は外側の成功で消せないlossとし、どちらか不明ならUnknownである。
+2. `PreparedInput` はbackend、既存samples/errorのArc、sample_rateを所有する。build前拒否・通常build ErrはStartFailed＋NoStream（未生成または両guard解放を要する）。build成功直後、playの前にbackendをprivate `RecorderStream` に格納する。play Errはこのwrapperの解放後にStartFailed、成功時だけOpenでRecorderに渡す。開始試行自体をNeverStartedへ戻さない。watch、形式拒否、playのエラー文は現行どおりである。
+3. `Recorder.stream` を先頭fieldのままRecorderStreamにする。Dropを持つのはwrapperであり、内部の `Option<InputBackend>` を一回takeし、実体の `drop` 正常復帰後だけDropReturnedにする。panic中、欠落、途中unwindはUnknownまたは未完のままである。先に成功を書くguardを置かない。Recorder本体にはDropを実装せず、finish_with_warningの `drop(self.stream)` →warning読取→samples読取→既存encodeの部分moveを維持する。finishは先に証拠への参照をcloneし、結果確定後だけCaptured/Failedを発行する。通常drop/cancelはDroppedとする（finishやplay Errの途中にDroppedを発行しないようwrapperで処理目的を区別する）。終了処理を跨ぐpanicでは終端を補わない。
+4. 両guardの解放待ちを追加しない。現行のpauseゲート・失敗復旧、resume、elapsed/level、30秒上限、通常最短長、警告時の全非空サンプル、finishのwav射影とcancel(self)を保つ。app.rsの学習用wavとchat_media.rsへの退避、audio_controls.rsの取消し、終了時の直接Dropは従来のままでQwen台帳に登録しない。
+
+実装は開始・finish・wrapper破棄の各入口で失敗側を既定にする。例えば正常復帰まで有効なprivate guardがunwind時だけsticky lossを立てる。panicをcatchして正常なErrへ置換しない。読取時は両goneと結果を取得した後にもlossを確認し、途中の組合せを成功確定しない。対象外backendにWindows固有の保証を拡張しない。
+
+### 9.3 Qwenとhostの接合（C0-01/02/03/05）
+
+```rust
+// qwen_reading_ui.rs。StartRecordingの既存前提確認から開始結果処理までを共通化。
+impl QwenDialog {
+    fn start_recording_with(&mut self, start: impl FnOnce(RecorderAttempt) -> Result<Recorder, String>);
+}
+// backup_ui.rs
+pub(super) enum RecorderDisposition { Starting, Active, Handling, Adopted, Discarded }
+impl RestoreRuntimeEvidence {
+    pub(super) fn register_recorder(&self, owner: u64, generation: u64, witness: RecorderWitness);
+    pub(super) fn note_recorder(&self, owner: u64, id: &RecorderIdentity, next: RecorderDisposition);
+}
+```
+
+台帳は `HashMap<RecorderIdentity, RecorderRecord>` にowner、開始generation、disposition、解放確定値、lostを残す。未回収分だけ別mapにwitnessを所有し、snapshotには同keyの値投影（両gone、release、outcome、disposition、collected、quiesced、lost）だけを渡す。実Recorder・buffer・warning本文は保持しない。登録は同scopeの生存中owner・開始時generation一致、未使用key、StartingかつPending、同ownerに他のStarting/Handlingなしが条件である。置換開始時だけ旧Activeと新Startingは併存する。開始後のcontroller世代変化で別録音へ振り替えない。
+
+| 既存経路 | 記録する順序 |
+| --- | --- |
+| StartRecording | loading拒否、stop_playback、clear_audioと世代通知、raw_audio clearの順を維持し、開始直前に新attemptを登録する。未bindでもruntime_unbound_activityを立てる。productionは `start_recording_with(RecorderAttempt::start)`。ErrはStartFailed照合後に新keyのみStarting→Discarded、旧録音と開始時刻は維持。成功は返却keyとOpenを照合し、旧録音があればtake→Handling→既存の通常Drop→Dropped照合→Discarded、新録音を格納してStarting→Active、時刻とnoticeを従来どおり更新する |
+| FinishRecording、30秒、機器障害 | takeした実keyだけActive→Handling。finish_with_warningがOkなら既存accept_recordingのset_audio、raw_audio保持、通知の完了後にCaptured照合→Adopted。set_audio拒否でも再生用wavを保持するためAdoptedであり、送信可否や保存済みを含意しない。警告付き部分音声も同じである。Errは既存clear・通知後にFailed照合→Discarded。直接accept_recordingする既存経路から架空の録音証拠を作らない |
+| CancelRecording、Cancel、stop_media、対象失効、close/Drop | take→Handling→既存cancel正常復帰→Dropped照合→Discarded。各経路のclear、初回DTO→controller.close/失効→stop_media、後続clearとshutdownの順序を維持する。二重closeでは消費済みkeyに再通知しない |
+
+QwenRuntimeSnapshotと初回QwenRetirementObservationへ `recorder_identity: Option<RecorderIdentity>` を追加し、実fieldから取得する。`media_present[0]` は当該ownerのActiveだけから更新する。retire_qwenではDTOのidentity/有無・台帳のpresent・唯一のActive（不在なら全てなし）を照合し、Starting/Handlingの取り残しも拒否する。追跡一致時だけ旧一律lossの新設を省き、不一致はcoverageと旧lossを残す。初回DTOや既存lossを後から変更しない。引退後は当該旧keyの解放・破棄だけを許し、新規開始や採用を認めない。現dialogの照合も同じ条件で行い、未bind・別scope・未追跡をUnknownにする。
+
+既存collect_finishedだけが同keyの両gone＋DropReturned（StartFailed時だけNoStreamも可）と終端outcomeを初回確定する。未生成の両guardはNoStream確定時に限り両goneに含める。先に解放できてもHandling中は非Quiescedである。解放が先なら確定値、採用が先ならwitnessを残し、終端同士が上表どおり対応したときだけ当該録音をQuiescedとする。未完・証拠欠落をownerのtask完了で打ち消さず、snapshotのowner投影でDとRの未完を合成し、busyとUnknown理由を独立に保持する。decoder、Speaker、runtime、他owner、未保存内容、host全Ready未成立は維持する。
+
+登録・正当な各遷移・初回解放回収ごとに既存advanceを一回使う。同一終端の再通知、再観測はepoch不変。逆遷移、誤owner/key、重複登録、証拠矛盾、遷移時借用失敗、上限到達はsticky lossであり、該当証拠を成功扱いしない。記録失敗で既存ユーザー操作を阻止・再実行しない。読取だけの競合は一時Unknown、collector競合はwitnessを保持し再試行する。snapshotは実読取と回収済みを分け、観測時に採用・pause・stop・poll・保存・送信・回収を行わない。台帳はプロセス内限定であり、再起動で録音・解析・送信を再開しない。
+
+### 9.4 独立試験と限定Preへの引継ぎ
+
+本体最小APIで `InputBackend::Cpal(cpal::Stream)` に `#[cfg(test)] Fixture(Box<dyn TestInput>)` のみを併設する。media.rs内private `trait TestInput { fn play(&self) -> Result<(), String>; fn pause(&self) -> Result<(), String>; }` の実装、合成PreparedInput、probe、以下の専用cfg(test)は独立作者が所有する。作者のmedia内helperは `pub(crate) fn synthetic(attempt: RecorderAttempt, case: Case) -> Result<Recorder, String>` とし、Caseに合成データ・失敗点・latchを渡す。必ずattempt.start_with経由で両guardをfixtureが所有する。実機へのfallback、任意解放値の注入、グローバルな差替えは設けない。
+
+| 予定bin filter | 独立oracle |
+| --- | --- |
+| `media::c0_recorder_tests` | R01 / C0-01。build拒否、play Err、通常/部分/空/短すぎるfinish、cancel、直接Drop、unwind。fixture破棄中に最後の試料と警告を入れ、破棄前と復帰後のwitness、全PCMとwarningを照合する。別threadへ片方ずつguardを移して保持し、Drop復帰だけで解放にならないことも確認する。latchは期限付きで失敗時も解放・joinし、時間経過を証拠にしない |
+| `app::qwen_reading_ui::c0_recorder_owner_tests` | R02 / C0-02/03。実bind→start_recording_withにsyntheticを渡す→実finish/cancel/置換成功・失敗/close/対象失効/Drop→collect_finished→snapshot。旧key解放が新keyを消さないこと、初回DTO、raw_audio、確認無効化、警告文の秘匿を照合する。実dispatchの開始拒否は既存isolated内のwatch装着成功後だけ実施し、1回捕捉・実機到達0を確認する |
+| `app::backup_ui::c0_recorder_evidence_tests` | R03 / C0-04/05。実witnessで解放と採用の両順、繰返し読取、未登録・別key/owner・逆遷移・借用競合・overflow、既存lossとDの併存を検証する。WordApp観測前後で日本語draft、ink、ledger、音声/確認/結果不変、操作副作用0も照合する |
+
+既存期待の移譲は不要と判断する。O/Dのgeneric Recorder lossは維持し、既存DTO構築はdialogに集約済みである。通常/early-trial双方で上記と既存C0-O/D、`media::controls_tests`、`media::early_trial_startup_tests`、`app::qwen_reading_tests`、`app::audio_controls::tests::speech_start_is_rejected_while_recording`、`app::chat_media::i2_history_chat::t02_recording_`、early-trialの `app::early_trial_startup_tests` を実在一覧で固定する。合成試験はWindowsの物理停止確認を代替しない。限定PreではCPALの非join分岐、closureの実capture、部分音声、置換と未完の分離、独立seamを確認し、plannerへ返す。実装・試験・全体gateは本設計の検証外である。
