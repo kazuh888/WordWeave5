@@ -2166,52 +2166,439 @@ mod pa_tests {
     // P-A fixture scheduling: one heavy real-filesystem fixture lineage at a time.
     // Acquire only in the parent run branch, before child/fixture creation. Child
     // bodies and nested recovery processes never acquire this parent-only lease.
-    static FIXTURE_IN_USE: std::sync::atomic::AtomicBool =
-        std::sync::atomic::AtomicBool::new(false);
+    static FIXTURE_QUEUE: FixtureQueue = FixtureQueue::new();
     const FIXTURE_WAIT_LIMIT: Duration = Duration::from_secs(720);
 
-    struct FixtureLease;
+    struct FixtureQueue {
+        state: std::sync::Mutex<FixtureQueueState>,
+    }
+
+    struct FixtureQueueState {
+        next: u64,
+        acquired: u64,
+        waiting: std::collections::VecDeque<(u64, Instant)>,
+        owner: Option<u64>,
+    }
+
+    impl FixtureQueue {
+        const fn new() -> Self {
+            Self {
+                state: std::sync::Mutex::new(FixtureQueueState {
+                    next: 0,
+                    acquired: 0,
+                    waiting: std::collections::VecDeque::new(),
+                    owner: None,
+                }),
+            }
+        }
+
+        fn register(&self, case: &str, limit: Duration) -> Ticket<'_> {
+            // Include registration/lock contention in the absolute wait budget.
+            let started = Instant::now();
+            let deadline = started
+                .checked_add(limit)
+                .expect("fixture deadline overflow");
+            let case = case.to_owned();
+            let mut state = self.lock();
+            let Some(id) = state.next.checked_add(1) else {
+                drop(state);
+                panic!("fixture registration sequence overflow");
+            };
+            state.waiting.push_back((id, deadline));
+            state.next = id;
+            // Establish cleanup before any diagnostic or other fallible work.
+            let ticket = Ticket {
+                queue: self,
+                case,
+                id,
+                started,
+                deadline,
+                limit,
+                acquisition: None,
+            };
+            drop(state);
+            ticket.report("WAIT", Instant::now());
+            ticket
+        }
+
+        fn lock(&self) -> std::sync::MutexGuard<'_, FixtureQueueState> {
+            // State mutations under this lock contain no callbacks or diagnostics.
+            self.state
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner())
+        }
+    }
+
+    #[derive(Clone, Copy)]
+    struct FixtureAcquisition {
+        sequence: u64,
+        at: Instant,
+    }
+
+    struct Ticket<'a> {
+        queue: &'a FixtureQueue,
+        case: String,
+        id: u64,
+        started: Instant,
+        deadline: Instant,
+        limit: Duration,
+        acquisition: Option<FixtureAcquisition>,
+    }
+
+    impl Ticket<'_> {
+        fn try_claim(&mut self) -> bool {
+            self.try_claim_with_clock(Instant::now)
+        }
+
+        fn try_claim_with_clock(&mut self, clock: impl FnOnce() -> Instant) -> bool {
+            let mut state = self.queue.lock();
+            let now = clock();
+            if self.acquisition.is_some() && state.owner == Some(self.id) {
+                return true;
+            }
+            if now >= self.deadline {
+                // Remove this ticket even when it is in the middle of the queue.
+                state.waiting.retain(|(id, _)| *id != self.id);
+                drop(state);
+                panic!(
+                    "{}: P-A fixture capacity wait exceeded {} seconds",
+                    self.case,
+                    self.limit.as_secs()
+                );
+            }
+            while state
+                .waiting
+                .front()
+                .is_some_and(|(_, until)| now >= *until)
+            {
+                state.waiting.pop_front();
+            }
+            if !state.waiting.iter().any(|(id, _)| *id == self.id) {
+                drop(state);
+                panic!("{}: P-A fixture ticket is no longer waiting", self.case);
+            }
+            if state.owner.is_some() || state.waiting.front().map(|(id, _)| *id) != Some(self.id) {
+                return false;
+            }
+            let Some(sequence) = state.acquired.checked_add(1) else {
+                drop(state);
+                panic!("fixture acquisition sequence overflow");
+            };
+            state.waiting.pop_front();
+            state.acquired = sequence;
+            state.owner = Some(self.id);
+            self.acquisition = Some(FixtureAcquisition { sequence, at: now });
+            drop(state);
+            self.report("ACQUIRED", now);
+            true
+        }
+
+        fn wait(mut self) -> Self {
+            loop {
+                if self.try_claim() {
+                    return self;
+                }
+                thread::sleep(
+                    Duration::from_millis(20)
+                        .min(self.deadline.saturating_duration_since(Instant::now())),
+                );
+            }
+        }
+
+        fn report(&self, event: &str, now: Instant) {
+            self.report_to(event, now, &mut std::io::stderr().lock());
+        }
+
+        fn report_to(&self, event: &str, now: Instant, writer: &mut impl std::io::Write) {
+            // Diagnostics must never strand a registered ticket or abort Drop.
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let (sequence, waited, held) = match self.acquisition {
+                    Some(acquired) => (
+                        acquired.sequence,
+                        acquired.at.saturating_duration_since(self.started),
+                        now.saturating_duration_since(acquired.at),
+                    ),
+                    None => (
+                        0,
+                        now.saturating_duration_since(self.started),
+                        Duration::ZERO,
+                    ),
+                };
+                let _ = writeln!(
+                    writer,
+                    "PA_FIXTURE_{event}:case={};ticket={};acquired={sequence};wait_millis={};hold_millis={};limit_seconds={}",
+                    self.case, self.id, waited.as_millis(), held.as_millis(), self.limit.as_secs()
+                );
+            }));
+        }
+    }
+
+    impl Drop for Ticket<'_> {
+        fn drop(&mut self) {
+            let mut state = self.queue.lock();
+            let released = Instant::now();
+            state.waiting.retain(|(id, _)| *id != self.id);
+            if state.owner == Some(self.id) {
+                state.owner = None;
+            }
+            drop(state);
+            self.report("RELEASED", released);
+        }
+    }
+
+    struct FixtureLease {
+        _ticket: Ticket<'static>,
+    }
 
     impl FixtureLease {
         fn acquire(case: &str) -> Self {
-            use std::sync::atomic::Ordering;
-
-            let started = Instant::now();
-            eprintln!(
-                "PA_FIXTURE_WAIT:case={case};limit_seconds={}",
-                FIXTURE_WAIT_LIMIT.as_secs()
-            );
-            loop {
-                if started.elapsed() >= FIXTURE_WAIT_LIMIT {
-                    panic!(
-                        "{case}: P-A fixture capacity wait exceeded {} seconds",
-                        FIXTURE_WAIT_LIMIT.as_secs()
-                    );
-                }
-                if FIXTURE_IN_USE
-                    .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
-                    .is_ok()
-                {
-                    // Own the lease before logging, so even a logging panic releases it.
-                    let lease = Self;
-                    eprintln!(
-                        "PA_FIXTURE_ACQUIRED:case={case};wait_millis={}",
-                        started.elapsed().as_millis()
-                    );
-                    return lease;
-                }
-                thread::sleep(Duration::from_millis(20));
+            Self {
+                _ticket: FIXTURE_QUEUE.register(case, FIXTURE_WAIT_LIMIT).wait(),
             }
         }
     }
-
-    impl Drop for FixtureLease {
-        fn drop(&mut self) {
-            // No mutex poisoning or fallible cleanup can cascade to another test.
-            FIXTURE_IN_USE.store(false, std::sync::atomic::Ordering::Release);
-        }
-    }
     // End P-A fixture scheduling.
+
+    #[test]
+    fn paf01_registered_waiter_cannot_be_overtaken_on_retry() {
+        // I3-P-A-F acceptance (1): explicitly drive the interleaving on ONE local
+        // instance of the same acquisition implementation used by parent run().
+        // No sleeps, competing threads, global fixture, child, or real data.
+        let queue = FixtureQueue::new();
+        let mut holder = queue.register("H", FIXTURE_WAIT_LIMIT);
+        assert!(holder.try_claim(), "H must own the otherwise empty fixture");
+
+        let mut first = queue.register("A", FIXTURE_WAIT_LIMIT);
+        assert!(!first.try_claim(), "A must wait while H owns the fixture");
+        let mut later = queue.register("B", FIXTURE_WAIT_LIMIT);
+        assert!(!later.try_claim(), "B must wait while H owns the fixture");
+
+        drop(holder);
+        // B alone retries after release; A remains registered but is not polled.
+        assert!(
+            !later.try_claim(),
+            "FIFO violation: later B acquired ahead of registered waiting A"
+        );
+        assert!(first.try_claim(), "first registered A must acquire next");
+        assert!(
+            !later.try_claim(),
+            "B cannot acquire while A owns the fixture"
+        );
+        drop(first);
+        assert!(
+            later.try_claim(),
+            "B must acquire after A releases the fixture"
+        );
+    }
+
+    #[test]
+    fn paf02_dropped_head_and_middle_preserve_survivor_order() {
+        let queue = FixtureQueue::new();
+        let holder = queue.register("H", FIXTURE_WAIT_LIMIT).wait();
+        let head = queue.register("cancel-head", FIXTURE_WAIT_LIMIT);
+        let mut first = queue.register("A", FIXTURE_WAIT_LIMIT);
+        let middle = queue.register("cancel-middle", FIXTURE_WAIT_LIMIT);
+        let mut last = queue.register("B", FIXTURE_WAIT_LIMIT);
+        drop(head);
+        drop(middle);
+        assert!(!first.try_claim());
+        drop(holder);
+        assert!(
+            !last.try_claim(),
+            "cancellation must preserve survivor FIFO"
+        );
+        assert!(first.try_claim());
+        assert!(!last.try_claim());
+        drop(first);
+        assert!(last.try_claim());
+    }
+
+    #[test]
+    fn paf03_waiter_and_owner_unwind_release_only_their_ticket() {
+        let queue = FixtureQueue::new();
+        let holder = queue.register("H", FIXTURE_WAIT_LIMIT).wait();
+        let abandoned = queue.register("panic-waiter", FIXTURE_WAIT_LIMIT);
+        let mut next = queue.register("next", FIXTURE_WAIT_LIMIT);
+        assert!(std::panic::catch_unwind(move || {
+            let _ticket = abandoned;
+            panic!("synthetic waiting unwind");
+        })
+        .is_err());
+        assert!(!next.try_claim(), "waiting unwind cannot release H");
+        assert!(std::panic::catch_unwind(move || {
+            let _ticket = holder;
+            panic!("synthetic owner unwind");
+        })
+        .is_err());
+        assert!(next.try_claim(), "owner unwind must allow next survivor");
+    }
+
+    #[test]
+    fn paf04_absolute_deadline_rejects_middle_waiter_at_boundary_and_on_retry() {
+        let queue = FixtureQueue::new();
+        let holder = queue.register("H", FIXTURE_WAIT_LIMIT).wait();
+        let mut first = queue.register("A", FIXTURE_WAIT_LIMIT);
+        let mut expired = queue.register("middle", Duration::from_secs(1));
+        let mut last = queue.register("B", FIXTURE_WAIT_LIMIT);
+        let deadline = expired.deadline;
+        assert!(!expired.try_claim_with_clock(|| deadline - Duration::from_nanos(1)));
+        assert_eq!(
+            expired.deadline, deadline,
+            "failed claim cannot extend deadline"
+        );
+        for _ in 0..2 {
+            assert!(
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    expired.try_claim_with_clock(|| deadline)
+                }))
+                .is_err(),
+                "deadline equality must expire even a middle waiter"
+            );
+        }
+        assert!(!queue.lock().waiting.iter().any(|(id, _)| *id == expired.id));
+        drop(holder);
+        assert!(!last.try_claim());
+        assert!(first.try_claim());
+        drop(expired);
+        assert!(!last.try_claim(), "late expired Drop must not release A");
+        drop(first);
+        assert!(last.try_claim());
+    }
+
+    #[test]
+    fn paf05_expired_head_is_pruned_and_cannot_reenter_or_release_new_owner() {
+        let queue = FixtureQueue::new();
+        let holder = queue.register("H", FIXTURE_WAIT_LIMIT).wait();
+        let mut expired = queue.register("expired-head", Duration::from_secs(1));
+        let mut next = queue.register("A", FIXTURE_WAIT_LIMIT);
+        let mut last = queue.register("B", FIXTURE_WAIT_LIMIT);
+        let boundary = expired.deadline;
+        drop(holder);
+        assert!(next.try_claim_with_clock(|| boundary));
+        // Even a backwards synthetic clock cannot re-register a pruned ticket.
+        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            expired.try_claim_with_clock(|| boundary - Duration::from_nanos(1))
+        }))
+        .is_err());
+        assert!(!last.try_claim_with_clock(|| boundary));
+        drop(expired);
+        assert!(!last.try_claim_with_clock(|| boundary));
+        drop(next);
+        assert!(last.try_claim_with_clock(|| boundary));
+    }
+
+    #[test]
+    fn paf06_zero_budget_wait_unwinds_without_leaving_a_queue_gap() {
+        let queue = FixtureQueue::new();
+        assert!(
+            std::panic::catch_unwind(|| { queue.register("zero", Duration::ZERO).wait() }).is_err()
+        );
+        let next = queue.register("next", FIXTURE_WAIT_LIMIT).wait();
+        assert_eq!(queue.lock().owner, Some(next.id));
+        assert!(queue.lock().waiting.is_empty());
+        assert_eq!(FIXTURE_WAIT_LIMIT, Duration::from_secs(720));
+    }
+
+    #[test]
+    fn paf07_acquisition_sequence_is_distinct_and_repeated_claim_is_idempotent() {
+        let queue = FixtureQueue::new();
+        let mut first = queue.register("A", FIXTURE_WAIT_LIMIT);
+        let cancelled = queue.register("cancelled", FIXTURE_WAIT_LIMIT);
+        let mut next = queue.register("B", FIXTURE_WAIT_LIMIT);
+        drop(cancelled);
+        assert!(first.try_claim());
+        assert!(first.try_claim());
+        assert_eq!(first.acquisition.unwrap().sequence, 1);
+        assert_eq!(queue.lock().acquired, 1);
+        drop(first);
+        assert!(next.try_claim());
+        assert_eq!((next.id, next.acquisition.unwrap().sequence), (3, 2));
+        // Waiting deadlines do not revoke a fixture that is already owned.
+        let deadline = next.deadline;
+        assert!(next.try_claim_with_clock(|| deadline));
+        assert_eq!(queue.lock().acquired, 2);
+    }
+
+    #[test]
+    fn paf08_checked_sequence_overflow_preserves_owner_and_queue() {
+        let queue = FixtureQueue::new();
+        let holder = queue.register("H", FIXTURE_WAIT_LIMIT).wait();
+        queue.lock().next = u64::MAX;
+        assert!(
+            std::panic::catch_unwind(|| { queue.register("overflow", FIXTURE_WAIT_LIMIT) })
+                .is_err()
+        );
+        assert_eq!(queue.lock().next, u64::MAX);
+        assert_eq!(queue.lock().owner, Some(holder.id));
+        assert!(queue.lock().waiting.is_empty());
+        drop(holder);
+        assert!(queue.lock().owner.is_none());
+
+        let queue = FixtureQueue::new();
+        let ticket = queue.register("acquire-overflow", FIXTURE_WAIT_LIMIT);
+        queue.lock().acquired = u64::MAX;
+        assert!(std::panic::catch_unwind(move || ticket.wait()).is_err());
+        assert_eq!(queue.lock().acquired, u64::MAX);
+        assert!(queue.lock().owner.is_none());
+        assert!(
+            queue.lock().waiting.is_empty(),
+            "overflow unwind must remove ticket"
+        );
+    }
+
+    #[test]
+    fn paf09_poison_recovery_preserves_owner_and_allows_release() {
+        let queue = FixtureQueue::new();
+        let holder = queue.register("H", FIXTURE_WAIT_LIMIT).wait();
+        let mut next = queue.register("A", FIXTURE_WAIT_LIMIT);
+        assert!(std::panic::catch_unwind(|| {
+            let _state = queue.state.lock().unwrap();
+            panic!("synthetic poison without state mutation");
+        })
+        .is_err());
+        assert!(queue.state.is_poisoned());
+        assert!(!next.try_claim());
+        drop(holder);
+        assert!(next.try_claim());
+        drop(next);
+        assert!(queue.lock().owner.is_none());
+        assert!(queue.lock().waiting.is_empty());
+    }
+
+    #[test]
+    fn paf10_diagnostic_errors_and_panics_preserve_waiter_and_owner() {
+        struct BrokenDiagnostic(bool);
+        impl std::io::Write for BrokenDiagnostic {
+            fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+                if self.0 {
+                    panic!("synthetic diagnostic panic");
+                }
+                Err(std::io::Error::other("synthetic diagnostic failure"))
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let queue = FixtureQueue::new();
+        let mut first = queue.register("A", FIXTURE_WAIT_LIMIT);
+        let mut next = queue.register("B", FIXTURE_WAIT_LIMIT);
+        for panic in [false, true] {
+            first.report_to("WAIT", first.started, &mut BrokenDiagnostic(panic));
+        }
+        assert!(!next.try_claim());
+        assert!(first.try_claim());
+        for panic in [false, true] {
+            first.report_to("ACQUIRED", first.started, &mut BrokenDiagnostic(panic));
+        }
+        assert!(!next.try_claim());
+        drop(first);
+        assert!(next.try_claim());
+        let mut output = Vec::new();
+        next.report_to("ACQUIRED", next.acquisition.unwrap().at, &mut output);
+        let output = String::from_utf8(output).unwrap();
+        assert!(output.contains("PA_FIXTURE_ACQUIRED:case=B;ticket=2;acquired=2;"));
+        assert!(output.contains(";hold_millis=0;limit_seconds=720"));
+    }
 
     // Each lib test is a finite child process. The parent never changes CWD,
     // global writer state, or its own environment. Logs are outside fixture trees.
