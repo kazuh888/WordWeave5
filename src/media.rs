@@ -102,7 +102,10 @@ pub(crate) mod early_trial_startup_tests {
 use std::{
     io::Cursor,
     path::PathBuf,
-    sync::{Arc, Mutex},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex, OnceLock,
+    },
     time::Duration,
 };
 
@@ -110,7 +113,7 @@ mod speech;
 pub use speech::{PlaybackSnapshot, Speaker};
 
 #[cfg(test)]
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::AtomicUsize;
 
 #[cfg(test)]
 static RECORDING_START_WATCH: Mutex<Option<Arc<AtomicUsize>>> = Mutex::new(None);
@@ -155,8 +158,189 @@ impl Drop for RecordingStartWatch {
     }
 }
 
+#[derive(Clone, Debug)]
+pub(crate) struct RecorderIdentity(Arc<()>);
+
+impl PartialEq for RecorderIdentity {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+impl Eq for RecorderIdentity {}
+impl std::hash::Hash for RecorderIdentity {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        std::hash::Hash::hash(&Arc::as_ptr(&self.0), state);
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RecorderRelease {
+    Pending,
+    NoStream,
+    DropReturned,
+    Unknown,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RecorderOutcome {
+    Starting,
+    StartFailed,
+    Open,
+    Captured,
+    Failed,
+    Dropped,
+    Unknown,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct RecorderSnapshot {
+    pub(crate) release: RecorderRelease,
+    pub(crate) outcome: RecorderOutcome,
+    pub(crate) data_gone: bool,
+    pub(crate) error_gone: bool,
+}
+// Neither the history key nor the witness owns samples, errors or callbacks.
+#[derive(Default)]
+struct RecorderProgress {
+    opened: AtomicBool,
+    release: OnceLock<RecorderRelease>,
+    terminal: OnceLock<RecorderOutcome>,
+    data_gone: AtomicBool,
+    error_gone: AtomicBool,
+    lost: AtomicBool,
+}
+impl RecorderProgress {
+    fn mark_unwind(&self) {
+        if std::thread::panicking() {
+            self.lost.store(true, Ordering::Release);
+        }
+    }
+}
+struct RecorderOperation(Arc<RecorderProgress>);
+impl Drop for RecorderOperation {
+    fn drop(&mut self) {
+        self.0.mark_unwind();
+    }
+}
+#[derive(Clone)]
+pub(crate) struct RecorderWitness {
+    identity: RecorderIdentity,
+    progress: Arc<RecorderProgress>,
+}
+impl RecorderWitness {
+    pub(crate) fn identity(&self) -> RecorderIdentity {
+        self.identity.clone()
+    }
+    pub(crate) fn snapshot(&self) -> RecorderSnapshot {
+        let p = &self.progress;
+        let outcome = p.terminal.get().copied().unwrap_or_else(|| {
+            if p.opened.load(Ordering::Acquire) {
+                RecorderOutcome::Open
+            } else {
+                RecorderOutcome::Starting
+            }
+        });
+        let release = p.release.get().copied().unwrap_or(RecorderRelease::Pending);
+        let data_gone = p.data_gone.load(Ordering::Acquire);
+        let error_gone = p.error_gone.load(Ordering::Acquire);
+        // Callback unwind publishes loss before gone. Acquire it last so
+        // a pair of gone flags cannot mask a callback failure.
+        let lost = p.lost.load(Ordering::Acquire);
+        RecorderSnapshot {
+            release: if lost {
+                RecorderRelease::Unknown
+            } else {
+                release
+            },
+            outcome: if lost {
+                RecorderOutcome::Unknown
+            } else {
+                outcome
+            },
+            data_gone,
+            error_gone,
+        }
+    }
+}
+pub(crate) struct RecorderAttempt(RecorderWitness);
+enum CallbackGuard {
+    Data(Arc<RecorderProgress>),
+    Error(Arc<RecorderProgress>),
+}
+impl CallbackGuard {
+    // Force each move closure to own its entire guard.
+    fn keep_alive(&self) {}
+}
+impl Drop for CallbackGuard {
+    fn drop(&mut self) {
+        let (progress, gone) = match &*self {
+            Self::Data(p) => (p, &p.data_gone),
+            Self::Error(p) => (p, &p.error_gone),
+        };
+        progress.mark_unwind();
+        gone.store(true, Ordering::Release);
+    }
+}
+
+#[cfg(test)]
+trait TestInput {
+    fn play(&self) -> Result<(), String>;
+    fn pause(&self) -> Result<(), String>;
+}
+enum InputBackend {
+    Cpal(cpal::Stream),
+    #[cfg(test)]
+    Fixture(Box<dyn TestInput>),
+}
+impl InputBackend {
+    fn play(&self) -> Result<(), String> {
+        match self {
+            Self::Cpal(stream) => stream.play().map_err(|e| e.to_string()),
+            #[cfg(test)]
+            Self::Fixture(stream) => stream.play(),
+        }
+    }
+    fn pause(&self) -> Result<(), String> {
+        match self {
+            Self::Cpal(stream) => stream.pause().map_err(|e| e.to_string()),
+            #[cfg(test)]
+            Self::Fixture(stream) => stream.pause(),
+        }
+    }
+}
+struct PreparedInput {
+    backend: InputBackend,
+    samples: Arc<Mutex<CaptureBuffer>>,
+    error: Arc<Mutex<Option<String>>>,
+    sample_rate: u32,
+}
+struct RecorderStream {
+    backend: Option<InputBackend>,
+    witness: RecorderWitness,
+    discard_on_drop: bool,
+}
+impl RecorderStream {
+    fn input(&self) -> &InputBackend {
+        self.backend.as_ref().expect("backend taken only in Drop")
+    }
+}
+impl Drop for RecorderStream {
+    fn drop(&mut self) {
+        let p = &self.witness.progress;
+        let _operation = RecorderOperation(p.clone());
+        p.mark_unwind();
+        let Some(backend) = self.backend.take() else {
+            p.lost.store(true, Ordering::Release);
+            return;
+        };
+        // CPAL can return without joining. The collector also needs both guards.
+        drop(backend);
+        let _ = p.release.set(RecorderRelease::DropReturned);
+        if self.discard_on_drop {
+            let _ = p.terminal.set(RecorderOutcome::Dropped);
+        }
+    }
+}
 pub struct Recorder {
-    stream: cpal::Stream,
+    stream: RecorderStream,
     samples: Arc<Mutex<CaptureBuffer>>,
     error: Arc<Mutex<Option<String>>>,
     sample_rate: u32,
@@ -203,8 +387,58 @@ impl CaptureBuffer {
         Duration::from_secs_f64(self.samples.len() as f64 / sample_rate as f64)
     }
 }
-impl Recorder {
-    pub fn start() -> Result<Self, String> {
+impl RecorderAttempt {
+    pub(crate) fn new() -> Self {
+        Self(RecorderWitness {
+            identity: RecorderIdentity(Arc::new(())),
+            progress: Arc::default(),
+        })
+    }
+    pub(crate) fn witness(&self) -> RecorderWitness {
+        self.0.clone()
+    }
+    pub(crate) fn start(self) -> Result<Recorder, String> {
+        self.start_with(Self::prepare)
+    }
+    fn start_with(
+        self,
+        build: impl FnOnce([CallbackGuard; 2]) -> Result<PreparedInput, String>,
+    ) -> Result<Recorder, String> {
+        let p = &self.0.progress;
+        let _operation = RecorderOperation(p.clone());
+        let guards = [
+            CallbackGuard::Data(p.clone()),
+            CallbackGuard::Error(p.clone()),
+        ];
+        let input = Self::build_input(guards, build).inspect_err(|_| {
+            let _ = p.release.set(RecorderRelease::NoStream);
+            let _ = p.terminal.set(RecorderOutcome::StartFailed);
+        })?;
+        let mut stream = RecorderStream {
+            backend: Some(input.backend),
+            witness: self.0.clone(),
+            discard_on_drop: false,
+        };
+        if let Err(e) = stream.input().play() {
+            drop(stream);
+            let _ = p.terminal.set(RecorderOutcome::StartFailed);
+            return Err(format!(
+                "録音を開始できません。マイクのプライバシー設定を確認してください: {e}"
+            ));
+        }
+        p.opened.store(true, Ordering::Release);
+        stream.discard_on_drop = true;
+        Ok(Recorder {
+            stream,
+            samples: input.samples,
+            error: input.error,
+            sample_rate: input.sample_rate,
+        })
+    }
+    fn build_input(
+        guards: [CallbackGuard; 2],
+        build: impl FnOnce([CallbackGuard; 2]) -> Result<PreparedInput, String>,
+    ) -> Result<PreparedInput, String> {
         #[cfg(test)]
         {
             let registered = RECORDING_START_WATCH
@@ -215,6 +449,9 @@ impl Recorder {
                 return Err("ET2: recording start intercepted".into());
             }
         }
+        build(guards)
+    }
+    fn prepare([data_guard, error_guard]: [CallbackGuard; 2]) -> Result<PreparedInput, String> {
         let device = cpal::default_host()
             .default_input_device()
             .ok_or("マイクがありません。Windowsの既定の入力デバイスを確認してください。")?;
@@ -235,11 +472,13 @@ impl Recorder {
                 device.build_input_stream(
                     &config,
                     move |input: &[$sample], _: &cpal::InputCallbackInfo| {
+                        data_guard.keep_alive();
                         if let Ok(mut buffer) = d.lock() {
                             buffer.append(input, channels, cap, $convert);
                         }
                     },
                     move |e| {
+                        error_guard.keep_alive();
                         if let Ok(mut x) = err.lock() {
                             *x = Some(e.to_string());
                         }
@@ -255,15 +494,20 @@ impl Recorder {
             _ => return Err("このマイクのサンプル形式には対応していません。".into()),
         }
         .map_err(|e| e.to_string())?;
-        stream.play().map_err(|e| {
-            format!("録音を開始できません。マイクのプライバシー設定を確認してください: {e}")
-        })?;
-        Ok(Self {
-            stream,
+        Ok(PreparedInput {
+            backend: InputBackend::Cpal(stream),
             samples: data,
             error,
             sample_rate,
         })
+    }
+}
+impl Recorder {
+    pub fn start() -> Result<Self, String> {
+        RecorderAttempt::new().start()
+    }
+    pub(crate) fn identity(&self) -> RecorderIdentity {
+        self.stream.witness.identity()
     }
     /// Duration actually captured; paused wall-clock time adds no silence.
     pub fn elapsed(&self) -> Duration {
@@ -285,7 +529,7 @@ impl Recorder {
             .lock()
             .map_err(|_| "録音状態を読み取れません。")?
             .paused = true;
-        if let Err(error) = self.stream.pause() {
+        if let Err(error) = self.stream.input().pause() {
             self.samples
                 .lock()
                 .map_err(|_| "録音状態を読み取れません。")?
@@ -299,6 +543,7 @@ impl Recorder {
             return Ok(());
         }
         self.stream
+            .input()
             .play()
             .map_err(|e| format!("録音を再開できません: {e}"))?;
         self.samples
@@ -341,18 +586,28 @@ impl Recorder {
     }
 
     /// Stop callbacks first so a last-moment device failure cannot lose its warning.
-    pub fn finish_with_warning(self) -> Result<CapturedRecording, String> {
+    pub fn finish_with_warning(mut self) -> Result<CapturedRecording, String> {
+        let operation = RecorderOperation(self.stream.witness.progress.clone());
+        self.stream.discard_on_drop = false;
         drop(self.stream);
-        let warning = self
-            .error
-            .lock()
-            .map_err(|_| "録音状態を読み取れません。")?
-            .clone();
-        let samples = self
-            .samples
-            .lock()
-            .map_err(|_| "録音データを読み取れません。")?;
-        encode_recording(&samples.samples, self.sample_rate, warning)
+        let result = (|| {
+            let warning = self
+                .error
+                .lock()
+                .map_err(|_| "録音状態を読み取れません。")?
+                .clone();
+            let samples = self
+                .samples
+                .lock()
+                .map_err(|_| "録音データを読み取れません。")?;
+            encode_recording(&samples.samples, self.sample_rate, warning)
+        })();
+        let _ = operation.0.terminal.set(if result.is_ok() {
+            RecorderOutcome::Captured
+        } else {
+            RecorderOutcome::Failed
+        });
+        result
     }
 }
 
@@ -504,5 +759,335 @@ mod controls_tests {
         capture.append(&[1.0f32; 20], 2, 3, |x| x);
         assert_eq!(capture.samples.len(), 3);
         assert_eq!(capture.elapsed(1), std::time::Duration::from_secs(3));
+    }
+}
+
+// ACOUSTIC-HISTORY-001 R01: independent synthetic backend, never a native device.
+#[cfg(test)]
+pub(crate) mod c0_recorder_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    #[derive(Default)]
+    pub(crate) struct Probe {
+        pub(crate) plays: AtomicUsize,
+        pub(crate) pauses: AtomicUsize,
+        pub(crate) drops: AtomicUsize,
+        pub(crate) fail_play: AtomicBool,
+        pub(crate) fail_pause: AtomicBool,
+        guards: Mutex<Vec<CallbackGuard>>,
+        buffers: Mutex<Option<Arc<Mutex<CaptureBuffer>>>>,
+        during_drop: Mutex<Option<RecorderSnapshot>>,
+    }
+    impl Probe {
+        pub(crate) fn calls(&self) -> (usize, usize, usize) {
+            (
+                self.plays.load(Ordering::SeqCst),
+                self.pauses.load(Ordering::SeqCst),
+                self.drops.load(Ordering::SeqCst),
+            )
+        }
+        pub(crate) fn release(&self) {
+            self.guards.lock().unwrap().clear();
+        }
+        pub(crate) fn feed(&self, samples: &[i16]) {
+            self.buffers
+                .lock()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .lock()
+                .unwrap()
+                .append(samples, 1, 16000 * 30, |x| x as f32 / 32767.0);
+        }
+    }
+    pub(crate) struct Case {
+        pub(crate) sample_rate: u32,
+        pub(crate) samples: Vec<i16>,
+        pub(crate) tail: Vec<i16>,
+        pub(crate) warning: Option<String>,
+        pub(crate) build_error: bool,
+        pub(crate) panic_drop: bool,
+        pub(crate) hold_guard: Option<usize>,
+        pub(crate) probe: Arc<Probe>,
+    }
+    impl Default for Case {
+        fn default() -> Self {
+            Self {
+                sample_rate: 16000,
+                samples: vec![1000; 4000],
+                tail: vec![],
+                warning: None,
+                build_error: false,
+                panic_drop: false,
+                hold_guard: None,
+                probe: Arc::new(Probe::default()),
+            }
+        }
+    }
+    struct Input {
+        guards: [Option<CallbackGuard>; 2],
+        samples: Arc<Mutex<CaptureBuffer>>,
+        error: Arc<Mutex<Option<String>>>,
+        witness: RecorderWitness,
+        case: Case,
+    }
+    impl TestInput for Input {
+        fn play(&self) -> Result<(), String> {
+            self.case.probe.plays.fetch_add(1, Ordering::SeqCst);
+            if self.case.probe.fail_play.load(Ordering::SeqCst) {
+                Err("synthetic play failure".into())
+            } else {
+                Ok(())
+            }
+        }
+        fn pause(&self) -> Result<(), String> {
+            self.case.probe.pauses.fetch_add(1, Ordering::SeqCst);
+            if self.case.probe.fail_pause.load(Ordering::SeqCst) {
+                Err("synthetic pause failure".into())
+            } else {
+                Ok(())
+            }
+        }
+    }
+    impl Drop for Input {
+        fn drop(&mut self) {
+            self.case.probe.drops.fetch_add(1, Ordering::SeqCst);
+            *self.case.probe.during_drop.lock().unwrap() = Some(self.witness.snapshot());
+            self.samples
+                .lock()
+                .unwrap()
+                .samples
+                .extend_from_slice(&self.case.tail);
+            *self.error.lock().unwrap() = self.case.warning.clone();
+            if let Some(i) = self.case.hold_guard {
+                self.case
+                    .probe
+                    .guards
+                    .lock()
+                    .unwrap()
+                    .push(self.guards[i].take().unwrap());
+            }
+            assert!(!self.case.panic_drop, "synthetic backend Drop panic");
+        }
+    }
+    pub(crate) fn synthetic(attempt: RecorderAttempt, case: Case) -> Result<Recorder, String> {
+        let witness = attempt.witness();
+        attempt.start_with(move |[data, error_guard]| {
+            if case.build_error {
+                return Err("synthetic build rejection".into());
+            }
+            let samples = Arc::new(Mutex::new(CaptureBuffer {
+                samples: case.samples.clone(),
+                paused: false,
+            }));
+            let error = Arc::new(Mutex::new(None));
+            *case.probe.buffers.lock().unwrap() = Some(samples.clone());
+            let sample_rate = case.sample_rate;
+            Ok(PreparedInput {
+                backend: InputBackend::Fixture(Box::new(Input {
+                    guards: [Some(data), Some(error_guard)],
+                    samples: samples.clone(),
+                    error: error.clone(),
+                    witness,
+                    case,
+                })),
+                samples,
+                error,
+                sample_rate,
+            })
+        })
+    }
+    pub(crate) fn pcm(bytes: &[u8]) -> Vec<i16> {
+        let mut reader = hound::WavReader::new(Cursor::new(bytes)).unwrap();
+        assert_eq!(reader.spec().sample_rate, 16000);
+        assert_eq!(reader.spec().channels, 1);
+        reader
+            .samples::<i16>()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap()
+    }
+    fn released(w: &RecorderWitness) {
+        let s = w.snapshot();
+        assert!(matches!(s.release, RecorderRelease::DropReturned));
+        assert!(s.data_gone && s.error_gone);
+    }
+    #[test]
+    fn r01_finish_reads_tail_and_warning_only_after_backend_drop() {
+        let a = RecorderAttempt::new();
+        let w = a.witness();
+        let case = Case {
+            samples: vec![11],
+            tail: vec![22, -33],
+            warning: Some("private device warning".into()),
+            ..Case::default()
+        };
+        let p = case.probe.clone();
+        let r = synthetic(a, case).unwrap();
+        assert!(matches!(w.snapshot().outcome, RecorderOutcome::Open));
+        let take = r.finish_with_warning().unwrap();
+        assert_eq!(pcm(&take.wav), vec![11, 22, -33]);
+        assert_eq!(take.warning.as_deref(), Some("private device warning"));
+        assert!(!matches!(
+            p.during_drop.lock().unwrap().as_ref().unwrap().release,
+            RecorderRelease::DropReturned
+        ));
+        released(&w);
+        assert!(matches!(w.snapshot().outcome, RecorderOutcome::Captured));
+        assert_eq!(p.calls(), (1, 0, 1));
+    }
+    #[test]
+    fn r01_build_rejection_and_play_failure_have_distinct_release_evidence() {
+        for build in [true, false] {
+            let a = RecorderAttempt::new();
+            let w = a.witness();
+            let case = Case {
+                build_error: build,
+                ..Case::default()
+            };
+            let p = case.probe.clone();
+            p.fail_play.store(true, Ordering::SeqCst);
+            assert!(synthetic(a, case).is_err());
+            let s = w.snapshot();
+            assert!(matches!(s.outcome, RecorderOutcome::StartFailed));
+            assert!(s.data_gone && s.error_gone);
+            if build {
+                assert!(matches!(s.release, RecorderRelease::NoStream));
+                assert_eq!(p.calls(), (0, 0, 0));
+            } else {
+                assert!(matches!(s.release, RecorderRelease::DropReturned));
+                assert_eq!(p.calls(), (1, 0, 1));
+            }
+        }
+    }
+    #[test]
+    fn r01_normal_minimum_empty_and_short_finish_preserve_exact_pcm() {
+        for len in [0, 3999, 4000, 4001] {
+            let a = RecorderAttempt::new();
+            let w = a.witness();
+            let r = synthetic(
+                a,
+                Case {
+                    samples: vec![123; len],
+                    ..Case::default()
+                },
+            )
+            .unwrap();
+            let result = r.finish();
+            released(&w);
+            if len < 4000 {
+                assert!(result.is_err());
+                assert!(matches!(w.snapshot().outcome, RecorderOutcome::Failed));
+            } else {
+                assert_eq!(pcm(&result.unwrap()), vec![123; len]);
+                assert!(matches!(w.snapshot().outcome, RecorderOutcome::Captured));
+            }
+        }
+    }
+    #[test]
+    fn r01_cancel_and_direct_drop_release_once_without_claiming_capture() {
+        for cancel in [true, false] {
+            let a = RecorderAttempt::new();
+            let w = a.witness();
+            let case = Case::default();
+            let p = case.probe.clone();
+            let r = synthetic(a, case).unwrap();
+            if cancel {
+                r.cancel();
+            } else {
+                drop(r);
+            }
+            released(&w);
+            assert!(matches!(w.snapshot().outcome, RecorderOutcome::Dropped));
+            assert_eq!(p.calls(), (1, 0, 1));
+        }
+    }
+    #[test]
+    fn r01_each_retained_callback_prevents_complete_release() {
+        for i in [0, 1] {
+            let a = RecorderAttempt::new();
+            let w = a.witness();
+            let case = Case {
+                hold_guard: Some(i),
+                ..Case::default()
+            };
+            let p = case.probe.clone();
+            synthetic(a, case).unwrap().cancel();
+            let guards = std::mem::take(&mut *p.guards.lock().unwrap());
+            let (tx, rx) = std::sync::mpsc::channel();
+            let thread = std::thread::spawn(move || {
+                let _ = rx.recv_timeout(Duration::from_secs(5));
+                drop(guards);
+            });
+            let observed = w.snapshot();
+            // Release and join before assertions: assertion failures cannot strand the fixture.
+            tx.send(()).unwrap();
+            thread.join().unwrap();
+            assert_eq!(observed.data_gone, i != 0);
+            assert_eq!(observed.error_gone, i != 1);
+            released(&w);
+        }
+    }
+    #[test]
+    fn r01_drop_panic_and_outer_unwind_never_publish_success() {
+        for backend_panic in [true, false] {
+            let a = RecorderAttempt::new();
+            let w = a.witness();
+            let r = synthetic(
+                a,
+                Case {
+                    panic_drop: backend_panic,
+                    ..Case::default()
+                },
+            )
+            .unwrap();
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _r = r;
+                if !backend_panic {
+                    panic!("synthetic owner unwind");
+                }
+            }));
+            assert!(result.is_err());
+            let s = w.snapshot();
+            assert!(
+                matches!(s.release, RecorderRelease::Unknown)
+                    || matches!(s.outcome, RecorderOutcome::Unknown)
+            );
+        }
+    }
+    #[test]
+    fn r01_pause_resume_failure_retry_and_observation_preserve_gate_and_samples() {
+        let a = RecorderAttempt::new();
+        let w = a.witness();
+        let case = Case::default();
+        let p = case.probe.clone();
+        let mut r = synthetic(a, case).unwrap();
+        p.fail_pause.store(true, Ordering::SeqCst);
+        assert!(r.pause().is_err());
+        assert!(!r.is_paused());
+        p.feed(&[111]);
+        p.fail_pause.store(false, Ordering::SeqCst);
+        r.pause().unwrap();
+        p.feed(&[222]);
+        p.fail_play.store(true, Ordering::SeqCst);
+        assert!(r.resume().is_err());
+        assert!(r.is_paused());
+        p.feed(&[333]);
+        p.fail_play.store(false, Ordering::SeqCst);
+        r.resume().unwrap();
+        p.feed(&[444]);
+        let calls = p.calls();
+        for _ in 0..5 {
+            w.snapshot();
+            r.level();
+            r.elapsed();
+        }
+        assert_eq!(p.calls(), calls);
+        assert_eq!(calls, (3, 2, 0));
+        let take = r.finish_with_warning().unwrap();
+        let mut expected = vec![1000; 4000];
+        expected.extend([111, 444]);
+        assert_eq!(pcm(&take.wav), expected);
+        released(&w);
     }
 }

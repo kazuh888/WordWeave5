@@ -127,11 +127,16 @@ mod trial_egress_tests {
 }
 // END ET2-P01 AUTHOR TESTS
 use super::{
-    backup_ui::{AudioLoadDisposition, MediaOwnerKind, RetirementRecordOutcome, RuntimeTransition},
+    backup_ui::{
+        AudioLoadDisposition, MediaOwnerKind, RecorderDisposition, RetirementRecordOutcome,
+        RuntimeTransition,
+    },
     controls::{Button, UiControls},
     WordApp,
 };
-use crate::media::{CapturedRecording, Recorder, Speaker};
+use crate::media::{
+    CapturedRecording, Recorder, RecorderAttempt, RecorderIdentity, RecorderOutcome, Speaker,
+};
 use eframe::egui;
 use qwen_audio::{
     AudioLoadJob, CredentialStore, ErrorCode, ReqwestTransport, SafeError, SendDisposition,
@@ -169,6 +174,7 @@ pub(super) struct QwenRuntimeSnapshot {
     pub(super) has_sent_preview: bool,
     pub(super) runtime_present: bool,
     pub(super) recorder_present: bool,
+    pub(super) recorder_identity: Option<RecorderIdentity>,
     pub(super) audio_job_present: bool,
     pub(super) audio_load_identity: Option<qwen_audio::AudioLoadIdentity>,
     pub(super) speaker_present: bool,
@@ -180,6 +186,7 @@ pub(super) struct QwenRetirementObservation {
     pub(super) has_sent_preview: bool,
     pub(super) runtime_present: bool,
     pub(super) recorder_present: bool,
+    pub(super) recorder_identity: Option<RecorderIdentity>,
     pub(super) audio_job_present: bool,
     pub(super) audio_load_identity: Option<qwen_audio::AudioLoadIdentity>,
     pub(super) speaker_present: bool,
@@ -192,6 +199,7 @@ impl QwenDialog {
             has_sent_preview: self.sent_preview.is_some(),
             runtime_present: self.runtime.is_some(),
             recorder_present: self.recorder.is_some(),
+            recorder_identity: self.recorder.as_ref().map(Recorder::identity),
             audio_job_present: self.audio_job.is_some(),
             audio_load_identity: self
                 .audio_job
@@ -208,6 +216,7 @@ impl QwenDialog {
             has_sent_preview: snapshot.has_sent_preview,
             runtime_present: snapshot.runtime_present,
             recorder_present: snapshot.recorder_present,
+            recorder_identity: snapshot.recorder_identity,
             audio_job_present: snapshot.audio_job_present,
             audio_load_identity: snapshot.audio_load_identity,
             speaker_present: snapshot.speaker_present,
@@ -573,13 +582,28 @@ impl QwenDialog {
         }
         true
     }
-    fn stop_media(&mut self) {
-        self.discard_audio_job();
-        if let Some(recorder) = self.recorder.take() {
-            self.note_media_transition(MediaOwnerKind::Recorder, false, true);
+    fn note_recording(&mut self, id: &RecorderIdentity, next: RecorderDisposition) {
+        self.runtime_unbound_activity = true;
+        if let Some(evidence) = &self.runtime_evidence {
+            evidence.note_recorder(self.controller.runtime_snapshot().owner(), id, next);
+        }
+    }
+    fn take_recording(&mut self) -> Option<(RecorderIdentity, Recorder)> {
+        let recorder = self.recorder.take()?;
+        let id = recorder.identity();
+        self.note_recording(&id, RecorderDisposition::Handling);
+        Some((id, recorder))
+    }
+    fn cancel_recording(&mut self) {
+        if let Some((id, recorder)) = self.take_recording() {
             recorder.cancel();
+            self.note_recording(&id, RecorderDisposition::Discarded);
         }
         self.recording_started = None;
+    }
+    fn stop_media(&mut self) {
+        self.discard_audio_job();
+        self.cancel_recording();
         self.stop_playback();
     }
     pub(super) fn close(&mut self) {
@@ -599,12 +623,66 @@ impl QwenDialog {
         // Synchronous destruction waits for worker shutdown while the test still owns Watch.
         drop(runtime);
     }
+    fn start_recording_with(
+        &mut self,
+        start: impl FnOnce(RecorderAttempt) -> Result<Recorder, String>,
+    ) {
+        if self.audio_loading() || !self.stop_playback() {
+            return;
+        }
+        let before = self.controller.runtime_snapshot();
+        let cleared = self.controller.clear_audio();
+        self.note_controller_change(&before);
+        if let Err(e) = cleared {
+            self.notice = Some(user_error(&e).into());
+            return;
+        }
+        self.raw_audio = None;
+        let attempt = RecorderAttempt::new();
+        let witness = attempt.witness();
+        let id = witness.identity();
+        self.runtime_unbound_activity = true;
+        if let Some(evidence) = &self.runtime_evidence {
+            let c = self.controller.runtime_snapshot();
+            evidence.register_recorder(c.owner(), c.generation(), witness.clone());
+        }
+        match start(attempt) {
+            Ok(r) => {
+                let matched =
+                    r.identity() == id && witness.snapshot().outcome == RecorderOutcome::Open;
+                if !matched {
+                    if let Some(evidence) = &self.runtime_evidence {
+                        evidence.mark_lost();
+                    }
+                }
+                if let Some((old_id, old)) = self.take_recording() {
+                    drop(old);
+                    self.note_recording(&old_id, RecorderDisposition::Discarded);
+                }
+                self.recorder = Some(r);
+                if matched {
+                    self.note_recording(&id, RecorderDisposition::Active);
+                }
+                self.recording_started = Some(Instant::now());
+                self.notice = None;
+            }
+            Err(_) => {
+                self.note_recording(&id, RecorderDisposition::Discarded);
+                self.notice = Some(
+                    "録音を開始できません。Windowsのマイク許可と入力デバイスを確認してください。"
+                        .into(),
+                );
+            }
+        }
+    }
     fn finish_recording(&mut self) {
         self.recording_started = None;
-        if let Some(recorder) = self.recorder.take() {
-            self.note_media_transition(MediaOwnerKind::Recorder, false, true);
+        if let Some((id, recorder)) = self.take_recording() {
             match recorder.finish_with_warning() {
-                Ok(captured) => self.accept_recording(captured),
+                Ok(captured) => {
+                    self.accept_recording(captured);
+                    self.note_recording(&id, RecorderDisposition::Adopted);
+                }
                 Err(_) => {
                     self.raw_audio = None;
                     let before = self.controller.runtime_snapshot();
@@ -613,6 +691,7 @@ impl QwenDialog {
                     self.notice = Some(
                         "録音を取得できません。マイクと入力デバイスを確認してください。".into(),
                     );
+                    self.note_recording(&id, RecorderDisposition::Discarded);
                 }
             }
         }
@@ -692,39 +771,7 @@ impl QwenDialog {
                     Ok(())
                 }
                 QwenAction::StartRecording => {
-                    if self.audio_loading() {
-                        continue;
-                    }
-                    if !self.stop_playback() {
-                        continue;
-                    }
-                    let before = self.controller.runtime_snapshot();
-                    let cleared = self.controller.clear_audio();
-                    self.note_controller_change(&before);
-                    if let Err(e) = cleared {
-                        self.notice = Some(user_error(&e).into());
-                        continue;
-                    }
-                    self.raw_audio = None;
-                    match Recorder::start() {
-                        Ok(r) => {
-                            if self.recorder.is_some() {
-                                self.note_media_transition(MediaOwnerKind::Recorder, false, true);
-                            }
-                            self.recorder = Some(r);
-                            self.note_media_transition(MediaOwnerKind::Recorder, true, false);
-                            self.recording_started = Some(Instant::now());
-                            self.notice = None;
-                        }
-                        Err(_) => {
-                            self.note_media_transition(
-                                MediaOwnerKind::Recorder,
-                                self.recorder.is_some(),
-                                true,
-                            );
-                            self.notice = Some("録音を開始できません。Windowsのマイク許可と入力デバイスを確認してください。".into());
-                        }
-                    }
+                    self.start_recording_with(RecorderAttempt::start);
                     Ok(())
                 }
                 QwenAction::FinishRecording => {
@@ -732,11 +779,7 @@ impl QwenDialog {
                     Ok(())
                 }
                 QwenAction::CancelRecording => {
-                    if let Some(r) = self.recorder.take() {
-                        self.note_media_transition(MediaOwnerKind::Recorder, false, true);
-                        r.cancel();
-                    }
-                    self.recording_started = None;
+                    self.cancel_recording();
                     self.raw_audio = None;
                     let before = self.controller.runtime_snapshot();
                     let result = self.controller.clear_audio();
@@ -2151,5 +2194,237 @@ pub(super) mod c0_audio_load_owner_tests {
         wait(&w);
         e.collect_finished();
         assert!(old::probe(&e).lost);
+    }
+}
+
+#[cfg(test)]
+pub(super) mod c0_recorder_owner_tests {
+    use super::super::backup_ui::{
+        c0_evidence_tests as old, c0_recorder_evidence_tests as evidence, RestoreRuntimeEvidence,
+    };
+    use super::*;
+    use crate::media::c0_recorder_tests::{pcm, synthetic, Case};
+    use crate::media::{RecorderAttempt, RecorderWitness};
+    use std::rc::Rc;
+
+    pub(crate) fn start(d: &mut QwenDialog, case: Case) -> RecorderWitness {
+        let mut witness = None;
+        d.start_recording_with(|a| {
+            witness = Some(a.witness());
+            synthetic(a, case)
+        });
+        witness.expect("real dialog must reach the injected backend")
+    }
+    #[test]
+    fn r02_finish_adopts_pcm_and_sanitizes_device_warning() {
+        let e = Rc::new(RestoreRuntimeEvidence::new_qwen_scope());
+        let mut d = c0_qwen_owner_tests::bound(e.clone());
+        let w = start(
+            &mut d,
+            Case {
+                samples: vec![11],
+                tail: vec![22],
+                warning: Some("SECRET-device-id".into()),
+                ..Case::default()
+            },
+        );
+        assert!(d.restore_runtime_snapshot().recorder_identity.as_ref() == Some(&w.identity()));
+        d.finish_recording();
+        e.collect_finished();
+        assert_eq!(pcm(d.raw_audio.as_ref().unwrap()), vec![11, 22]);
+        assert!(!d.notice.as_ref().unwrap().contains("SECRET"));
+        let p = evidence::record(&e, &w.identity());
+        assert_eq!(p.disposition, "Adopted");
+        assert!(p.quiesced);
+        assert!(!old::probe(&e).lost);
+        assert!(!old::owner(&e, p.owner).media_lost[0]);
+    }
+    #[test]
+    fn r02_empty_finish_discards_and_failed_replacement_preserves_old_recording() {
+        let e = Rc::new(RestoreRuntimeEvidence::new_qwen_scope());
+        let mut d = c0_qwen_owner_tests::bound(e.clone());
+        let first = start(&mut d, Case::default());
+        let began = d.recording_started;
+        let failed = start(
+            &mut d,
+            Case {
+                build_error: true,
+                ..Case::default()
+            },
+        );
+        assert!(d.recorder.as_ref().unwrap().identity() == first.identity());
+        assert_eq!(d.recording_started, began);
+        e.collect_finished();
+        assert_eq!(
+            evidence::record(&e, &failed.identity()).disposition,
+            "Discarded"
+        );
+        assert!(evidence::record(&e, &failed.identity()).quiesced);
+        let empty = start(
+            &mut d,
+            Case {
+                samples: vec![],
+                ..Case::default()
+            },
+        );
+        e.collect_finished();
+        assert!(evidence::record(&e, &first.identity()).quiesced);
+        assert_eq!(
+            evidence::record(&e, &empty.identity()).disposition,
+            "Active"
+        );
+        d.finish_recording();
+        e.collect_finished();
+        assert!(d.raw_audio.is_none());
+        let p = evidence::record(&e, &empty.identity());
+        assert_eq!(p.disposition, "Discarded");
+        assert!(p.quiesced);
+    }
+    #[test]
+    fn r02_replacement_and_other_owner_do_not_clear_new_identity() {
+        let e = Rc::new(RestoreRuntimeEvidence::new_qwen_scope());
+        let mut a = c0_qwen_owner_tests::bound(e.clone());
+        let mut b = c0_qwen_owner_tests::bound(e.clone());
+        let first = start(&mut a, Case::default());
+        let next = start(&mut a, Case::default());
+        let other = start(&mut b, Case::default());
+        assert!(first.identity() != next.identity() && next.identity() != other.identity());
+        e.collect_finished();
+        assert!(evidence::record(&e, &first.identity()).quiesced);
+        for w in [&next, &other] {
+            let p = evidence::record(&e, &w.identity());
+            assert_eq!(p.disposition, "Active");
+            assert!(!p.quiesced);
+        }
+        a.close();
+        e.collect_finished();
+        assert!(evidence::record(&e, &next.identity()).quiesced);
+        assert_eq!(
+            evidence::record(&e, &other.identity()).disposition,
+            "Active"
+        );
+        b.close();
+    }
+    #[test]
+    fn r02_cancel_close_target_loss_and_drop_discard_real_key() {
+        for action in 0..4 {
+            let e = Rc::new(RestoreRuntimeEvidence::new_qwen_scope());
+            let mut d = c0_qwen_owner_tests::bound(e.clone());
+            let w = start(&mut d, Case::default());
+            let owner = d.controller.runtime_snapshot().owner();
+            let dto = d.retirement_observation();
+            match action {
+                0 => {
+                    d.dispatch_frame(&[QwenAction::CancelRecording], &egui::Context::default());
+                }
+                1 => {
+                    d.close();
+                    d.close();
+                }
+                2 => d.check_target(None),
+                _ => {}
+            }
+            drop(d);
+            e.collect_finished();
+            let p = evidence::record(&e, &w.identity());
+            assert_eq!(p.disposition, "Discarded");
+            assert!(p.quiesced);
+            assert!(!old::owner(&e, owner).media_lost[0]);
+            if action != 0 {
+                assert!(
+                    super::super::backup_ui::c0_audio_load_evidence_tests::retirement(&e, owner)
+                        == dto
+                );
+            }
+        }
+    }
+    #[test]
+    fn r02_unbound_recording_cannot_be_repaired_by_late_bind() {
+        let e = Rc::new(RestoreRuntimeEvidence::new_qwen_scope());
+        let mut d = c0_qwen_owner_tests::unbound();
+        start(&mut d, Case::default());
+        d.bind_runtime_evidence(e.clone());
+        d.close();
+        e.collect_finished();
+        assert!(old::probe(&e).lost);
+    }
+    #[test]
+    fn r02_observation_preserves_audio_reference_confirmation_and_backend_calls() {
+        let e = Rc::new(RestoreRuntimeEvidence::new_qwen_scope());
+        let mut d = c0_qwen_owner_tests::bound(e.clone());
+        let case = Case::default();
+        let p = case.probe.clone();
+        let w = start(&mut d, case);
+        let epoch = old::probe(&e).epoch;
+        let calls = p.calls();
+        for _ in 0..4 {
+            d.restore_runtime_snapshot();
+            e.snapshot();
+            w.snapshot();
+        }
+        assert_eq!(p.calls(), calls);
+        assert_eq!(old::probe(&e).epoch, epoch);
+        d.finish_recording();
+        e.collect_finished();
+        let prepared = d.controller.prepare().unwrap();
+        let raw = d.raw_audio.clone();
+        let reference = d.reference.clone();
+        let controller = d.controller.runtime_snapshot();
+        let calls = p.calls();
+        let epoch = old::probe(&e).epoch;
+        for _ in 0..4 {
+            d.restore_runtime_snapshot();
+            e.snapshot();
+        }
+        assert_eq!(d.raw_audio, raw);
+        assert_eq!(d.reference, reference);
+        assert!(d.controller.runtime_snapshot() == controller);
+        assert_eq!(d.controller.view().preview.unwrap().id, prepared.id);
+        assert_eq!(p.calls(), calls);
+        assert_eq!(old::probe(&e).epoch, epoch);
+        start(&mut d, Case::default());
+        assert!(!d.controller.runtime_snapshot().has_prepared());
+    }
+    #[test]
+    fn r02_dispatch_start_rejection_is_intercepted_before_native_device() {
+        crate::media::early_trial_startup_tests::isolated("app::qwen_reading_ui::c0_recorder_owner_tests::r02_dispatch_start_rejection_is_intercepted_before_native_device", |_| {
+            let watch=crate::media::watch_recording_starts().unwrap();
+            let e=Rc::new(RestoreRuntimeEvidence::new_qwen_scope()); let mut d=c0_qwen_owner_tests::bound(e.clone());
+            d.dispatch_frame(&[QwenAction::StartRecording],&egui::Context::default());
+            assert_eq!(watch.calls(),1); assert!(d.recorder.is_none()); e.collect_finished();
+            assert!(!old::probe(&e).lost); assert_eq!(evidence::count(&e),1); assert!(evidence::all_quiesced(&e));
+        });
+    }
+
+    #[test]
+    fn r02_controller_rejection_still_adopts_playable_raw_recording() {
+        let e = Rc::new(RestoreRuntimeEvidence::new_qwen_scope());
+        let mut d = c0_qwen_owner_tests::bound(e.clone());
+        // Recorder supports 192 kHz; the evaluation validator supports at most 48 kHz.
+        // Its rejection must preserve the playable partial recording.
+        let w = start(
+            &mut d,
+            Case {
+                sample_rate: 192000,
+                samples: vec![123],
+                warning: Some("synthetic device loss".into()),
+                ..Case::default()
+            },
+        );
+        d.finish_recording();
+        e.collect_finished();
+        let mut wav =
+            hound::WavReader::new(std::io::Cursor::new(d.raw_audio.as_ref().unwrap())).unwrap();
+        assert_eq!(wav.spec().sample_rate, 192000);
+        assert_eq!(
+            wav.samples::<i16>().collect::<Result<Vec<_>, _>>().unwrap(),
+            vec![123]
+        );
+        assert!(!d.controller.runtime_snapshot().has_audio());
+        assert!(d.notice.is_some());
+        let p = evidence::record(&e, &w.identity());
+        assert_eq!(p.disposition, "Adopted");
+        assert!(p.quiesced);
+        assert!(!old::probe(&e).lost);
     }
 }

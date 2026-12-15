@@ -1,4 +1,5 @@
 use super::*;
+use crate::media::{RecorderIdentity, RecorderOutcome, RecorderRelease, RecorderWitness};
 use qwen_audio::{
     AudioLoadIdentity, AudioLoadReceiverState, AudioLoadThreadState, AudioLoadWitness,
 };
@@ -61,8 +62,103 @@ struct RuntimeEvidenceState {
     // Actual custody awaiting collection. Completed owner history remains in
     // owners, but does not participate in the per-frame collection scan.
     witnesses: BTreeMap<u64, ReadingRuntimeWitness>,
+    recorders: HashMap<RecorderIdentity, RecorderRecord>,
+    recorder_witnesses: HashMap<RecorderIdentity, RecorderWitness>,
     audio_loads: HashMap<AudioLoadIdentity, AudioLoadRecord>,
     audio_load_witnesses: HashMap<qwen_audio::AudioLoadIdentity, qwen_audio::AudioLoadWitness>,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum RecorderDisposition {
+    Starting,
+    Active,
+    Handling,
+    Adopted,
+    Discarded,
+}
+#[derive(Clone)]
+struct RecorderRecord {
+    owner: u64,
+    start_generation: u64,
+    disposition: RecorderDisposition,
+    release: RecorderRelease,
+    outcome: RecorderOutcome,
+    data_gone: bool,
+    error_gone: bool,
+    collected: bool,
+    quiesced: bool,
+    lost: bool,
+}
+impl RecorderRecord {
+    fn observe(&self, id: &RecorderIdentity, witness: Option<&RecorderWitness>) -> Self {
+        let mut value = self.clone();
+        match witness {
+            Some(w) if !self.collected && &w.identity() == id => {
+                let live = w.snapshot();
+                value.release = live.release;
+                value.outcome = live.outcome;
+                value.data_gone = live.data_gone;
+                value.error_gone = live.error_gone;
+                value.lost |= live.release == RecorderRelease::Unknown
+                    || live.outcome == RecorderOutcome::Unknown;
+            }
+            None if self.collected => {}
+            _ => value.lost = true,
+        }
+        value.quiesced &= !value.lost;
+        value
+    }
+    fn released(&self) -> bool {
+        use RecorderOutcome::*;
+        self.data_gone
+            && self.error_gone
+            && matches!(
+                (self.release, self.outcome),
+                (
+                    RecorderRelease::DropReturned,
+                    StartFailed | Captured | Failed | Dropped
+                ) | (RecorderRelease::NoStream, StartFailed)
+            )
+    }
+    fn finalize(&mut self) {
+        self.quiesced = self.collected
+            && !self.lost
+            && matches!(
+                (self.disposition, self.outcome),
+                (RecorderDisposition::Adopted, RecorderOutcome::Captured)
+                    | (
+                        RecorderDisposition::Discarded,
+                        RecorderOutcome::StartFailed
+                            | RecorderOutcome::Failed
+                            | RecorderOutcome::Dropped
+                    )
+            );
+    }
+}
+
+fn recorder_matches(
+    records: &HashMap<RecorderIdentity, RecorderRecord>,
+    owner: u64,
+    present: bool,
+    dialog_present: bool,
+    identity: Option<&RecorderIdentity>,
+) -> bool {
+    use RecorderDisposition::*;
+    let mut pending = records
+        .iter()
+        .filter(|(_, r)| r.owner == owner && matches!(r.disposition, Starting | Active | Handling));
+    match (identity, pending.next()) {
+        (None, None) => !present && !dialog_present,
+        (Some(id), Some((key, r))) => {
+            present
+                && dialog_present
+                && key == id
+                && r.disposition == Active
+                && r.outcome == RecorderOutcome::Open
+                && !r.lost
+                && pending.next().is_none()
+        }
+        _ => false,
+    }
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum AudioLoadDisposition {
@@ -161,6 +257,7 @@ pub(super) struct RuntimeEvidenceSnapshot {
     coverage_lost: bool,
     qwen_never_started: bool,
     owners: BTreeMap<u64, RuntimeOwnerSnapshot>,
+    recorders: HashMap<RecorderIdentity, RecorderRecord>,
     audio_loads: HashMap<qwen_audio::AudioLoadIdentity, AudioLoadObservation>,
 }
 pub(super) enum RuntimeTransition {
@@ -203,6 +300,8 @@ impl RestoreRuntimeEvidence {
                 epoch: 0,
                 owners: BTreeMap::new(),
                 witnesses: BTreeMap::new(),
+                recorders: HashMap::new(),
+                recorder_witnesses: HashMap::new(),
                 audio_load_witnesses: HashMap::new(),
                 audio_loads: HashMap::new(),
             }),
@@ -212,6 +311,125 @@ impl RestoreRuntimeEvidence {
     }
     pub(super) fn mark_lost(&self) {
         self.coverage_lost.set(true);
+    }
+    pub(super) fn register_recorder(&self, owner: u64, generation: u64, witness: RecorderWitness) {
+        use RecorderDisposition::*;
+        let Ok(mut state) = self.state.try_borrow_mut() else {
+            self.mark_lost();
+            return;
+        };
+        let id = witness.identity();
+        let initial = witness.snapshot();
+        let valid = generation != u64::MAX
+            && state.owners.get(&owner).is_some_and(|r| {
+                r.observation.retirement.is_none() && r.observation.generation == generation
+            })
+            && state.witnesses.get(&owner).is_some_and(|w| {
+                let current = w.snapshot();
+                current.owner() == owner
+                    && current.generation() == generation
+                    && current.state() == ReadingRetirementState::OwnerAlive
+            })
+            && initial.outcome == RecorderOutcome::Starting
+            && initial.release == RecorderRelease::Pending
+            && !initial.data_gone
+            && !initial.error_gone
+            && !state.recorders.contains_key(&id)
+            && !state.recorder_witnesses.contains_key(&id)
+            && !state
+                .recorders
+                .values()
+                .any(|r| r.owner == owner && matches!(r.disposition, Starting | Handling));
+        if !valid {
+            self.lose_recorder(&mut state, &id);
+            return;
+        }
+        if !self.advance(&mut state) {
+            return;
+        }
+        state.recorders.insert(
+            id.clone(),
+            RecorderRecord {
+                owner,
+                start_generation: generation,
+                disposition: Starting,
+                release: initial.release,
+                outcome: initial.outcome,
+                data_gone: false,
+                error_gone: false,
+                collected: false,
+                quiesced: false,
+                lost: false,
+            },
+        );
+        state.recorder_witnesses.insert(id, witness);
+    }
+    fn lose_recorder(&self, state: &mut RuntimeEvidenceState, id: &RecorderIdentity) {
+        self.mark_lost();
+        if let Some(r) = state.recorders.get_mut(id) {
+            r.lost = true;
+            r.quiesced = false;
+        }
+    }
+    pub(super) fn note_recorder(
+        &self,
+        owner: u64,
+        id: &RecorderIdentity,
+        next: RecorderDisposition,
+    ) {
+        use RecorderDisposition::*;
+        let Ok(mut state) = self.state.try_borrow_mut() else {
+            self.mark_lost();
+            return;
+        };
+        let (Some(record), Some(host)) = (state.recorders.get(id), state.owners.get(&owner)) else {
+            self.lose_recorder(&mut state, id);
+            return;
+        };
+        let mut r = record.observe(id, state.recorder_witnesses.get(id));
+        if r.owner != owner || r.lost {
+            self.lose_recorder(&mut state, id);
+            return;
+        }
+        if r.disposition == next && matches!(next, Adopted | Discarded) {
+            return;
+        }
+        let allowed = host.observation.retirement.as_ref().is_none_or(|dto| {
+            dto.recorder_identity.as_ref() == Some(id) && matches!(next, Handling | Discarded)
+        });
+        let valid = match (r.disposition, next, r.outcome) {
+            (Starting, Active, RecorderOutcome::Open) => {
+                r.release == RecorderRelease::Pending
+                    && !state.recorders.values().any(|other| {
+                        other.owner == owner && matches!(other.disposition, Active | Handling)
+                    })
+            }
+            (Starting, Discarded, RecorderOutcome::StartFailed)
+            | (Active, Handling, RecorderOutcome::Open)
+            | (Handling, Adopted, RecorderOutcome::Captured)
+            | (Handling, Discarded, RecorderOutcome::Dropped | RecorderOutcome::Failed) => true,
+            _ => false,
+        };
+        if !allowed || !valid {
+            self.lose_recorder(&mut state, id);
+            return;
+        }
+        if !self.advance(&mut state) {
+            return;
+        }
+        r.disposition = next;
+        r.finalize();
+        state.recorders.insert(id.clone(), r);
+        let present = state
+            .recorders
+            .values()
+            .any(|r| r.owner == owner && r.disposition == Active);
+        state
+            .owners
+            .get_mut(&owner)
+            .unwrap()
+            .observation
+            .media_present[0] = present;
     }
     pub(super) fn register_audio_load(
         &self,
@@ -498,7 +716,21 @@ impl RestoreRuntimeEvidence {
             }
             None => !observation.audio_job_present && !present && active.is_empty(),
         };
-        if !tracked {
+        let recording_tracked = recorder_matches(
+            &state.recorders,
+            owner,
+            state.owners[&owner].observation.media_present[0],
+            observation.recorder_present,
+            observation.recorder_identity.as_ref(),
+        ) && observation.recorder_identity.as_ref().is_none_or(|id| {
+            state.recorder_witnesses.get(id).is_some_and(|w| {
+                let live = w.snapshot();
+                &w.identity() == id
+                    && live.outcome == RecorderOutcome::Open
+                    && live.release == RecorderRelease::Pending
+            })
+        });
+        if !tracked || !recording_tracked {
             self.mark_lost();
         }
         let record = state.owners.get_mut(&owner).expect("owner checked above");
@@ -508,19 +740,9 @@ impl RestoreRuntimeEvidence {
         saved.retirement = Some(observation.clone());
         saved.runtime_shutdown_unobserved |= saved.runtime_created || observation.runtime_present;
         saved.runtime_created |= observation.runtime_present;
+        saved.media_owner_lost[0] |= !recording_tracked;
         saved.media_owner_lost[1] |= !tracked;
-        for (index, present) in [
-            observation.recorder_present,
-            observation.audio_job_present,
-            observation.speaker_present,
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            if index != 1 || !tracked {
-                saved.media_owner_lost[index] |= present || saved.media_present[index];
-            }
-        }
+        saved.media_owner_lost[2] |= observation.speaker_present || saved.media_present[2];
         RetirementRecordOutcome::Recorded
     }
     pub(super) fn collect_finished(&self) {
@@ -528,6 +750,34 @@ impl RestoreRuntimeEvidence {
         let Ok(mut state) = self.state.try_borrow_mut() else {
             return;
         };
+        // Scan only retained witnesses. A backend can have returned while
+        // a callback still exists, or before the dialog adopts the result.
+        let released: Vec<_> = state
+            .recorder_witnesses
+            .iter()
+            .filter_map(|(id, witness)| {
+                let Some(record) = state.recorders.get(id) else {
+                    self.mark_lost();
+                    return None;
+                };
+                let r = record.observe(id, Some(witness));
+                if r.lost {
+                    self.mark_lost();
+                    return None;
+                }
+                r.released().then(|| (id.clone(), r))
+            })
+            .collect();
+        for (id, mut record) in released {
+            if !self.advance(&mut state) || state.epoch == u64::MAX {
+                self.mark_lost();
+                return;
+            }
+            record.collected = true;
+            record.finalize();
+            state.recorder_witnesses.remove(&id);
+            state.recorders.insert(id, record);
+        }
         let finished_loads: Vec<_> = state
             .audio_load_witnesses
             .iter()
@@ -600,10 +850,20 @@ impl RestoreRuntimeEvidence {
                 coverage_lost: true,
                 qwen_never_started: false,
                 owners: BTreeMap::new(),
+                recorders: HashMap::new(),
                 audio_loads: HashMap::new(),
             };
         };
         let mut lost = self.coverage_lost.get() || state.epoch == u64::MAX;
+        let mut recorders: HashMap<_, _> = state
+            .recorders
+            .iter()
+            .map(|(id, r)| {
+                let observed = r.observe(id, state.recorder_witnesses.get(id));
+                lost |= observed.lost;
+                (id.clone(), observed)
+            })
+            .collect();
         let mut owner_loads: HashMap<u64, bool> = HashMap::new();
         let audio_loads: HashMap<_, _> = state
             .audio_loads
@@ -615,7 +875,7 @@ impl RestoreRuntimeEvidence {
                 (id.clone(), observed)
             })
             .collect();
-        let owners = state
+        let mut owners: BTreeMap<_, _> = state
             .owners
             .iter()
             .map(|(owner, record)| {
@@ -642,12 +902,24 @@ impl RestoreRuntimeEvidence {
                 (*owner, observed)
             })
             .collect();
+        for recording in recorders.values_mut() {
+            recording.quiesced &= !lost;
+            if !recording.quiesced {
+                if let Some(owner) = owners
+                    .get_mut(&recording.owner)
+                    .filter(|o| o.adoption_revoked)
+                {
+                    owner.lifecycle = RuntimeOwnerState::Retiring;
+                }
+            }
+        }
         RuntimeEvidenceSnapshot {
             scope: self.scope.clone(),
             epoch: state.epoch,
             coverage_lost: lost,
             qwen_never_started: state.owners.is_empty() && !lost,
             owners,
+            recorders,
             audio_loads,
         }
     }
@@ -697,6 +969,14 @@ impl WordApp {
         }
         if evidence.coverage_lost {
             unknown.push("Qwen owner evidence is unavailable or lost");
+        }
+        for recording in evidence.recorders.values() {
+            if !recording.quiesced {
+                busy.push("Recording release or adoption pending");
+            }
+            if recording.lost {
+                unknown.push("Recording evidence is unavailable or lost");
+            }
         }
         for load in evidence.audio_loads.values() {
             if !load.quiesced {
@@ -763,6 +1043,21 @@ impl WordApp {
                 })
             {
                 unknown.push("Current Qwen generation has no matching transition record");
+            }
+            if !evidence
+                .owners
+                .get(&controller.owner())
+                .is_some_and(|owner| {
+                    recorder_matches(
+                        &evidence.recorders,
+                        controller.owner(),
+                        owner.media_present[0],
+                        snapshot.recorder_present,
+                        snapshot.recorder_identity.as_ref(),
+                    )
+                })
+            {
+                unknown.push("Current Qwen recording has no matching registration");
             }
             let active_loads: Vec<_> = evidence
                 .audio_loads
@@ -1808,5 +2103,363 @@ pub(super) mod c0_audio_load_evidence_tests {
             );
             assert!(owner.lifecycle != RuntimeOwnerState::Quiesced);
         }
+    }
+}
+
+#[cfg(test)]
+pub(super) mod c0_recorder_evidence_tests {
+    use super::super::qwen_reading_ui::{c0_qwen_owner_tests as qwen, QwenDialog};
+    use super::*;
+    use crate::media::c0_recorder_tests::{synthetic, Case};
+    use crate::media::{Recorder, RecorderAttempt, RecorderIdentity, RecorderWitness};
+
+    pub(crate) struct RecordProbe {
+        pub(crate) owner: u64,
+        pub(crate) disposition: &'static str,
+        pub(crate) quiesced: bool,
+    }
+    pub(crate) fn record(e: &RestoreRuntimeEvidence, id: &RecorderIdentity) -> RecordProbe {
+        let s = e.snapshot();
+        let r = s
+            .recorders
+            .get(id)
+            .expect("registered real recorder identity");
+        RecordProbe {
+            owner: r.owner,
+            disposition: match r.disposition {
+                RecorderDisposition::Starting => "Starting",
+                RecorderDisposition::Active => "Active",
+                RecorderDisposition::Handling => "Handling",
+                RecorderDisposition::Adopted => "Adopted",
+                RecorderDisposition::Discarded => "Discarded",
+            },
+            quiesced: r.quiesced,
+        }
+    }
+    pub(crate) fn count(e: &RestoreRuntimeEvidence) -> usize {
+        e.snapshot().recorders.len()
+    }
+    pub(crate) fn all_quiesced(e: &RestoreRuntimeEvidence) -> bool {
+        let s = e.snapshot();
+        !s.recorders.is_empty() && s.recorders.values().all(|r| r.quiesced)
+    }
+    fn register(
+        e: &RestoreRuntimeEvidence,
+        d: &QwenDialog,
+        case: Case,
+    ) -> (RecorderWitness, Recorder) {
+        let a = RecorderAttempt::new();
+        let w = a.witness();
+        let c = d.restore_runtime_snapshot().controller;
+        e.register_recorder(c.owner(), c.generation(), w.clone());
+        let r = synthetic(a, case).unwrap();
+        e.note_recorder(c.owner(), &w.identity(), RecorderDisposition::Active);
+        (w, r)
+    }
+    #[test]
+    fn r03_collection_and_adoption_in_both_orders_require_both_proofs() {
+        for collection_first in [true, false] {
+            let e = Rc::new(RestoreRuntimeEvidence::new_qwen_scope());
+            let d = qwen::bound(e.clone());
+            let owner = d.restore_runtime_snapshot().controller.owner();
+            let (w, r) = register(&e, &d, Case::default());
+            let id = w.identity();
+            e.note_recorder(owner, &id, RecorderDisposition::Handling);
+            let take = r.finish_with_warning().unwrap();
+            assert!(!take.wav.is_empty());
+            if collection_first {
+                e.collect_finished();
+                assert!(!record(&e, &id).quiesced);
+                assert!(e.state.borrow().recorder_witnesses.is_empty());
+            }
+            e.note_recorder(owner, &id, RecorderDisposition::Adopted);
+            if !collection_first {
+                let epoch = e.snapshot().epoch;
+                for _ in 0..3 {
+                    let s = e.snapshot();
+                    assert!(!s.recorders[&id].quiesced);
+                    assert!(!s.recorders[&id].collected);
+                    assert_eq!(s.epoch, epoch);
+                }
+                assert!(e.state.borrow().recorder_witnesses.contains_key(&id));
+                e.collect_finished();
+            }
+            assert!(record(&e, &id).quiesced);
+            let epoch = e.snapshot().epoch;
+            e.note_recorder(owner, &id, RecorderDisposition::Adopted);
+            e.collect_finished();
+            assert_eq!(e.snapshot().epoch, epoch);
+        }
+    }
+    #[test]
+    fn r03_each_retained_callback_blocks_collection_after_discard() {
+        for i in [0, 1] {
+            let e = Rc::new(RestoreRuntimeEvidence::new_qwen_scope());
+            let d = qwen::bound(e.clone());
+            let owner = d.restore_runtime_snapshot().controller.owner();
+            let case = Case {
+                hold_guard: Some(i),
+                ..Case::default()
+            };
+            let p = case.probe.clone();
+            let (w, r) = register(&e, &d, case);
+            let id = w.identity();
+            e.note_recorder(owner, &id, RecorderDisposition::Handling);
+            r.cancel();
+            e.note_recorder(owner, &id, RecorderDisposition::Discarded);
+            e.collect_finished();
+            let s = e.snapshot();
+            assert!(!s.recorders[&id].quiesced);
+            assert!(!s.recorders[&id].collected);
+            assert!(e.state.borrow().recorder_witnesses.contains_key(&id));
+            p.release();
+            e.collect_finished();
+            assert!(record(&e, &id).quiesced);
+        }
+    }
+    #[test]
+    fn r03_invalid_owner_key_reverse_and_mismatched_outcome_are_sticky() {
+        for fault in 0..5 {
+            let e = Rc::new(RestoreRuntimeEvidence::new_qwen_scope());
+            let d = qwen::bound(e.clone());
+            let owner = d.restore_runtime_snapshot().controller.owner();
+            let (w, r) = register(&e, &d, Case::default());
+            let id = w.identity();
+            match fault {
+                0 => e.note_recorder(u64::MAX, &id, RecorderDisposition::Handling),
+                1 => e.note_recorder(
+                    owner,
+                    &RecorderAttempt::new().witness().identity(),
+                    RecorderDisposition::Handling,
+                ),
+                2 => e.note_recorder(owner, &id, RecorderDisposition::Starting),
+                3 => e.note_recorder(owner, &id, RecorderDisposition::Adopted),
+                _ => {
+                    e.note_recorder(owner, &id, RecorderDisposition::Handling);
+                }
+            }
+            r.cancel();
+            if fault == 4 {
+                e.note_recorder(owner, &id, RecorderDisposition::Adopted);
+            }
+            assert!(e.snapshot().coverage_lost);
+            e.collect_finished();
+            assert!(e.snapshot().coverage_lost);
+            assert!(!record(&e, &id).quiesced);
+        }
+    }
+    #[test]
+    fn r03_duplicate_wrong_generation_retired_and_unregistered_owner_rejected() {
+        for fault in 0..5 {
+            let e = Rc::new(RestoreRuntimeEvidence::new_qwen_scope());
+            let mut d = qwen::bound(e.clone());
+            let c = d.restore_runtime_snapshot().controller;
+            let a = RecorderAttempt::new();
+            let w = a.witness();
+            match fault {
+                0 => {
+                    e.register_recorder(c.owner(), c.generation(), w.clone());
+                    e.register_recorder(c.owner(), c.generation(), w.clone());
+                }
+                1 => e.register_recorder(c.owner(), c.generation() + 1, w.clone()),
+                2 => {
+                    d.close();
+                    e.register_recorder(c.owner(), c.generation(), w.clone());
+                }
+                3 => e.register_recorder(u64::MAX, c.generation(), w.clone()),
+                _ => {
+                    let other = qwen::bound(e.clone());
+                    e.register_recorder(c.owner(), c.generation(), w.clone());
+                    let b = other.restore_runtime_snapshot().controller;
+                    e.register_recorder(b.owner(), b.generation(), w.clone());
+                }
+            }
+            assert!(e.snapshot().coverage_lost);
+            drop(synthetic(a, Case::default()).unwrap());
+            e.collect_finished();
+            assert!(e.snapshot().coverage_lost);
+            assert!(!all_quiesced(&e));
+        }
+    }
+    #[test]
+    fn r03_read_and_collector_conflict_retry_but_transition_loss_is_sticky() {
+        let e = Rc::new(RestoreRuntimeEvidence::new_qwen_scope());
+        let d = qwen::bound(e.clone());
+        let owner = d.restore_runtime_snapshot().controller.owner();
+        let (w, r) = register(&e, &d, Case::default());
+        let id = w.identity();
+        e.note_recorder(owner, &id, RecorderDisposition::Handling);
+        r.cancel();
+        e.note_recorder(owner, &id, RecorderDisposition::Discarded);
+        let epoch = e.snapshot().epoch;
+        {
+            let _held = e.state.borrow_mut();
+            assert!(e.snapshot().coverage_lost);
+            e.collect_finished();
+        }
+        assert!(!e.snapshot().coverage_lost);
+        assert_eq!(e.snapshot().epoch, epoch);
+        assert!(e.state.borrow().recorder_witnesses.contains_key(&id));
+        e.collect_finished();
+        assert!(record(&e, &id).quiesced);
+        let (w2, r2) = register(&e, &d, Case::default());
+        {
+            let _held = e.state.borrow_mut();
+            e.note_recorder(owner, &w2.identity(), RecorderDisposition::Handling);
+        }
+        r2.cancel();
+        e.collect_finished();
+        assert!(e.snapshot().coverage_lost);
+        assert!(!record(&e, &w2.identity()).quiesced);
+    }
+    #[test]
+    fn r03_epoch_overflow_never_confirms_or_removes_pending_witness() {
+        let e = Rc::new(RestoreRuntimeEvidence::new_qwen_scope());
+        let d = qwen::bound(e.clone());
+        let owner = d.restore_runtime_snapshot().controller.owner();
+        let (w, r) = register(&e, &d, Case::default());
+        let id = w.identity();
+        e.note_recorder(owner, &id, RecorderDisposition::Handling);
+        r.cancel();
+        e.note_recorder(owner, &id, RecorderDisposition::Discarded);
+        e.state.borrow_mut().epoch = u64::MAX;
+        e.collect_finished();
+        let s = e.snapshot();
+        assert!(s.coverage_lost);
+        assert!(!s.recorders[&id].quiesced);
+        assert!(!s.recorders[&id].collected);
+        assert!(e.state.borrow().recorder_witnesses.contains_key(&id));
+    }
+    #[test]
+    fn r03_old_media_loss_and_decoder_unknown_survive_recorder_completion() {
+        let mut files = super::super::qwen_reading_ui::c0_audio_load_owner_tests::Files::new();
+        let e = Rc::new(RestoreRuntimeEvidence::new_qwen_scope());
+        let d = qwen::bound(e.clone());
+        let c = d.restore_runtime_snapshot().controller;
+        let job = files.job();
+        let load = job.runtime_witness();
+        e.register_audio_load(c.owner(), c.generation(), load.clone());
+        for kind in [MediaOwnerKind::Recorder, MediaOwnerKind::Speaker] {
+            e.note_qwen_transition(
+                c.owner(),
+                RuntimeTransition::MediaOwnerChanged {
+                    kind,
+                    present: false,
+                    lost: true,
+                },
+            );
+        }
+        let (w, r) = register(&e, &d, Case::default());
+        e.note_recorder(c.owner(), &w.identity(), RecorderDisposition::Handling);
+        r.cancel();
+        e.note_recorder(c.owner(), &w.identity(), RecorderDisposition::Discarded);
+        drop(job);
+        e.note_audio_load(c.owner(), &load.identity(), AudioLoadDisposition::Discarded);
+        super::super::qwen_reading_ui::c0_audio_load_owner_tests::wait(&load);
+        e.collect_finished();
+        assert!(record(&e, &w.identity()).quiesced);
+        let s = e.snapshot();
+        assert!(s.owners[&c.owner()].media_owner_lost[0]);
+        assert!(s.owners[&c.owner()].media_owner_lost[2]);
+        assert!(s.audio_loads[&load.identity()].decoder_stop_unobserved);
+    }
+
+    #[test]
+    fn r03_wordapp_observation_preserves_drafts_ink_storage_and_recorder() {
+        #[derive(Debug, PartialEq, Eq)]
+        enum TreeEntry {
+            Directory,
+            File(Vec<u8>),
+        }
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                if let Err(error) = std::fs::remove_dir_all(&self.0) {
+                    if std::thread::panicking() {
+                        eprintln!("fixture cleanup failed at {}: {error}", self.0.display());
+                    } else {
+                        panic!("fixture cleanup failed at {}: {error}", self.0.display());
+                    }
+                }
+            }
+        }
+        fn tree(root: &std::path::Path) -> std::collections::BTreeMap<PathBuf, TreeEntry> {
+            fn visit(
+                root: &std::path::Path,
+                path: &std::path::Path,
+                out: &mut std::collections::BTreeMap<PathBuf, TreeEntry>,
+            ) {
+                for entry in std::fs::read_dir(path).unwrap() {
+                    let path = entry.unwrap().path();
+                    let relative = path.strip_prefix(root).unwrap().to_path_buf();
+                    let metadata = std::fs::symlink_metadata(&path).unwrap();
+                    let kind = metadata.file_type();
+                    assert!(!kind.is_symlink(), "isolated fixture must contain no links");
+                    if relative == std::path::Path::new("data").join("app.lock") {
+                        // Storage holds an exclusive Windows byte-range lock.
+                        // A regular zero-length file has exactly one possible byte sequence.
+                        assert!(kind.is_file(), "fixture lock must be a regular file");
+                        assert_eq!(metadata.len(), 0, "fixture lock must remain empty");
+                        out.insert(relative, TreeEntry::File(vec![]));
+                    } else if kind.is_dir() {
+                        out.insert(relative, TreeEntry::Directory);
+                        visit(root, &path, out);
+                    } else {
+                        assert!(
+                            kind.is_file(),
+                            "fixture must contain only regular files/directories"
+                        );
+                        out.insert(relative, TreeEntry::File(std::fs::read(path).unwrap()));
+                    }
+                }
+            }
+            let mut out = std::collections::BTreeMap::new();
+            visit(root, root, &mut out);
+            out
+        }
+        let (_, app_value, root) = crate::app::harness_tests::fixture();
+        let cleanup = Cleanup(root.clone());
+        // Declared after cleanup so unwinding drops Storage and its lock first.
+        let mut app = app_value;
+        app.progress
+            .japanese_drafts
+            .insert("synthetic".into(), "消さない日本語下書き".into());
+        app.progress.chats[0].draft = "未送信の合成文".into();
+        app.ink.strokes = vec![vec![[0.1, 0.2], [0.3, 0.4]]];
+        app.storage.as_ref().unwrap().save(&app.progress).unwrap();
+        let e = app.restore_runtime_evidence.clone();
+        let mut d = qwen::bound(e.clone());
+        let case = Case::default();
+        let p = case.probe.clone();
+        let w = super::super::qwen_reading_ui::c0_recorder_owner_tests::start(&mut d, case);
+        let controller = d.restore_runtime_snapshot().controller;
+        app.qwen_dialog = Some(d);
+        let progress = serde_json::to_vec(&app.progress).unwrap();
+        let ink = app.ink.strokes.clone();
+        let disk = tree(&root);
+        let epoch = e.snapshot().epoch;
+        let calls = p.calls();
+        for _ in 0..4 {
+            let s = app.observe_restore_runtime();
+            assert!(matches!(s.decision, RestoreRuntimeDecision::Unknown));
+            assert!(!s.busy_reasons.is_empty());
+            assert!(s.qwen.unwrap().recorder_identity.as_ref() == Some(&w.identity()));
+        }
+        assert_eq!(serde_json::to_vec(&app.progress).unwrap(), progress);
+        assert_eq!(app.ink.strokes, ink);
+        assert_eq!(tree(&root), disk);
+        assert!(
+            app.qwen_dialog
+                .as_ref()
+                .unwrap()
+                .restore_runtime_snapshot()
+                .controller
+                == controller
+        );
+        assert_eq!(e.snapshot().epoch, epoch);
+        assert_eq!(p.calls(), calls);
+        app.qwen_dialog.take().unwrap().close();
+        drop(app);
+        drop(cleanup);
     }
 }
