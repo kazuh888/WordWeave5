@@ -43,6 +43,16 @@ mod trial_egress_tests {
             .unwrap();
         let prepared = dialog.controller.prepare().unwrap();
         dialog.dispatch_frame(&[QwenAction::Send(prepared.id)], &egui::Context::default());
+        #[cfg(not(feature = "early-trial"))]
+        {
+            assert!(
+                dialog.runtime.is_none(),
+                "normal unsaved Send is rejected before runtime creation"
+            );
+            assert_eq!(dialog.controller.view().phase, ReadingPhase::Confirming);
+            // Still cross the real retained transport lease, executor and egress refusal.
+            c0_qwen_owner_tests::send_on_owned_runtime_fixture(dialog, prepared.id).unwrap();
+        }
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
             dialog.controller.poll();
@@ -930,6 +940,15 @@ impl QwenDialog {
         }
         for action in actions {
             let result = match action {
+                #[cfg(not(feature = "early-trial"))]
+                QwenAction::Send(_) => {
+                    self.notice = Some(
+                        "送信するには原音と英文を保存し、音声履歴で今回の内容を確認してください。"
+                            .into(),
+                    );
+                    continue;
+                }
+                #[cfg(feature = "early-trial")]
                 QwenAction::Send(id) => {
                     if self.local_busy
                         || self.transport_error.is_some()
@@ -1259,14 +1278,22 @@ impl QwenDialog {
                 ));
             });
             if editable {
-                body_text(ui, "音声と英文を確認し、送信ボタンを押してください。確認しただけでは送信しません。");
-                if control(
+                #[cfg(not(feature = "early-trial"))]
+                body_text(
                     ui,
-                    "確認した内容を送信して評価",
-                    "qwen-send",
-                    self.recorder.is_none() && !self.audio_loading() && !self.local_busy,
-                ) {
-                    actions.push(QwenAction::Send(p.id));
+                    "保存後、音声履歴の詳細で今回の送信内容を確認してください。",
+                );
+                #[cfg(feature = "early-trial")]
+                {
+                    body_text(ui, "音声と英文を確認し、送信ボタンを押してください。確認しただけでは送信しません。");
+                    if control(
+                        ui,
+                        "確認した内容を送信して評価",
+                        "qwen-send",
+                        self.recorder.is_none() && !self.audio_loading() && !self.local_busy,
+                    ) {
+                        actions.push(QwenAction::Send(p.id));
+                    }
                 }
             }
         } else if editable {
@@ -1359,12 +1386,13 @@ impl QwenDialog {
     }
 
     pub(super) fn render(&mut self, ctx: &egui::Context) -> bool {
-        self.render_with_history(ctx, false, |_, _| {})
+        self.render_with_history(ctx, false, false, |_, _| {})
     }
     fn render_with_history(
         &mut self,
         ctx: &egui::Context,
         local: bool,
+        confirming: bool,
         mut history: impl FnMut(&mut egui::Ui, &QwenDialog),
     ) -> bool {
         #[cfg(test)]
@@ -1432,7 +1460,9 @@ impl QwenDialog {
                 }
                 let view = self.controller.view();
                 let editable = matches!(view.phase, ReadingPhase::Input | ReadingPhase::Confirming);
-                ui.strong(if local && editable {
+                ui.strong(if confirming {
+                    "送信する音声と英文"
+                } else if local && editable {
                     "音声の準備・保存・解析"
                 } else if editable {
                     if self.recorder.is_some() || self.audio_loading() || view.audio_info.is_none() {
@@ -1441,7 +1471,9 @@ impl QwenDialog {
                 } else { "現在：③ 評価結果を確認する" });
                 // Use the actual wrapped footer text metrics at this width and font size.
                 // The footer remains outside the scroll area even at enlarged/narrow sizes.
-                let footer_note = if local {
+                let footer_note = if confirming {
+                    "閉じると送信確認を取り消します。保存済みの履歴は残ります。"
+                } else if local {
                     "閉じると画面の音声と評価を破棄します。音声履歴の処理と保存済みの記録は残ります。"
                 } else {
                     "この画面を閉じると録音と結果を破棄します。\n教材・学習記録・チャットには保存しません。"
@@ -1463,6 +1495,10 @@ impl QwenDialog {
                     .show(ui, |ui| {
                         ui.set_max_width(ui.available_width());
                         if local && editable {
+                            if confirming {
+                                history(ui, self);
+                                return;
+                            }
                             if self.transport_error.is_some() {
                                 ui.strong("通信の初期化に失敗しました。ローカル保存・解析は使用できます。");
                             }
@@ -1473,18 +1509,17 @@ impl QwenDialog {
                             history(ui, self);
                             ui.separator();
                             ui.strong("Qwen評価（任意・外部送信）");
+                            body_text(ui, "音声と英文を保存後、「音声履歴の詳細・回復」で送信内容を確認できます。保存や解析だけでは送信しません。");
+                            if !self.credential_present || view.error.as_ref().is_some_and(connection_error) {
+                                self.confirmation_ui(ui, &view, &mut actions);
+                            }
+                            return;
                         }
                         body_text(ui, "音声と例文をAlibaba Cloudへ送り、発音・強弱・リズムの改善点を確認します。採点や成績変更はしません。");
                         body_text(ui, "※送信後の取り消しは、遠隔処理の停止・課金取り消しを保証しません。");
                         if editable {
                             if !local {
                                 step(ui, "① 音声を準備する", |ui| self.preparation_ui(ui, &view, &mut actions, playing));
-                            } else if view.phase == ReadingPhase::Input && self.credential_present && self.transport_error.is_none()
-                                && control(ui, "Qwenの送信内容を確認", "qwen-prepare",
-                                    !self.local_busy && !self.audio_loading() && self.recorder.is_none() && view.audio_info.is_some()) {
-                                let before = self.controller.runtime_snapshot();
-                                if let Err(error) = self.controller.prepare() { self.notice = Some(user_error(&error).into()); }
-                                self.note_controller_change(&before);
                             }
                             step(ui, "② 送信内容を確認する", |ui| self.confirmation_ui(ui, &view, &mut actions));
                         } else {
@@ -1868,9 +1903,14 @@ impl WordApp {
             #[cfg(not(feature = "early-trial"))]
             let close = {
                 dialog.local_busy = self.history_jobs.media_busy();
-                dialog.render_with_history(ctx, true, |ui, dialog| {
-                    local_action = self.history_jobs.local_input_ui(ui, dialog, &permitted);
-                })
+                dialog.render_with_history(
+                    ctx,
+                    true,
+                    self.history_jobs.confirming_advice(),
+                    |ui, dialog| {
+                        local_action = self.history_jobs.local_input_ui(ui, dialog, &permitted);
+                    },
+                )
             };
             #[cfg(feature = "early-trial")]
             let close = dialog.render(ctx);
@@ -1879,6 +1919,7 @@ impl WordApp {
                 self.qwen_dialog = None;
                 #[cfg(not(feature = "early-trial"))]
                 {
+                    self.close_history_detail();
                     local_action = None;
                 }
             }
@@ -1903,6 +1944,43 @@ pub(super) mod c0_qwen_owner_tests {
     use c0_fixture::{audio, Reply, Store, Wire, ASSESSED};
     use std::rc::Rc;
 
+    // Test state setup only: exercises the preserved controller contract, never a UI send route.
+    pub(in crate::app) fn send_controller_fixture(
+        dialog: &mut QwenDialog,
+        id: PreparedId,
+        handle: &tokio::runtime::Handle,
+    ) -> Result<(), SafeError> {
+        let preview = dialog.controller.view().preview;
+        dialog.controller.human_send(id, handle)?;
+        dialog.sent_preview = preview;
+        dialog.note_runtime_transition(RuntimeTransition::SendStarted);
+        Ok(())
+    }
+
+    #[cfg(not(feature = "early-trial"))]
+    pub(in crate::app) fn send_on_owned_runtime_fixture(
+        dialog: &mut QwenDialog,
+        id: PreparedId,
+    ) -> Result<(), SafeError> {
+        install_runtime_fixture(dialog);
+        let handle = dialog.runtime.as_ref().unwrap().handle().clone();
+        send_controller_fixture(dialog, id, &handle)
+    }
+
+    // The normal UI no longer creates this legacy executor. Lifecycle tests still use a real
+    // registered runtime and a held blocking task; no stop acknowledgement is manufactured.
+    pub(super) fn install_runtime_fixture(dialog: &mut QwenDialog) {
+        assert!(dialog.runtime.is_none());
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let id = RuntimeIdentity::for_runtime(&runtime);
+        dialog.runtime_identity = Some(id.clone());
+        dialog.runtime = Some(runtime);
+        dialog.note_runtime_transition(RuntimeTransition::RuntimeStarted(id));
+    }
     pub(crate) fn entry() -> Entry {
         wordweave5::model::parse_deck("id\tbase\tmeaning\tlevel\tbusiness\televated\tregister\tusage\tcontext\texample\ttranslation\tanswers\tquestion\texplanation\ttag\nc0_qwen\tbright\t明るい\t中学\tbright\tbright\t標準\t合成用法\t合成状況\tThe sun is ___.\t太陽は明るい。\tbright\t合成質問\t合成解説\t合成\n").unwrap().remove(0)
     }
@@ -2230,7 +2308,16 @@ pub(super) mod c0_qwen_owner_tests {
                 .build()
                 .unwrap(),
         );
+        #[cfg(feature = "early-trial")]
         d.dispatch_frame(&[QwenAction::Send(id)], &ctx);
+        #[cfg(not(feature = "early-trial"))]
+        {
+            d.dispatch_frame(&[QwenAction::Send(id)], &ctx);
+            assert_eq!(d.controller.view().phase, ReadingPhase::Confirming);
+            assert_eq!(evidence_test::probe(&evidence).epoch, prepared);
+            let handle = d.runtime.as_ref().unwrap().handle().clone();
+            send_controller_fixture(&mut d, id, &handle).unwrap();
+        }
         assert_eq!(d.controller.view().phase, ReadingPhase::Running);
         let started = evidence_test::probe(&evidence).epoch;
         assert!(started > prepared);
@@ -2319,6 +2406,17 @@ pub(super) mod c0_qwen_owner_tests {
         let foreign_id = donor.controller.prepare().unwrap().id;
         let before = evidence_test::probe(&evidence).epoch;
         d.dispatch_frame(&[QwenAction::Send(foreign_id)], &egui::Context::default());
+        #[cfg(not(feature = "early-trial"))]
+        {
+            assert!(
+                d.runtime.is_none(),
+                "normal foreign Send cannot create runtime"
+            );
+            assert_eq!(evidence_test::probe(&evidence).epoch, before);
+            install_runtime_fixture(&mut d);
+            let handle = d.runtime.as_ref().unwrap().handle().clone();
+            assert!(send_controller_fixture(&mut d, foreign_id, &handle).is_err());
+        }
         assert!(d.runtime.is_some());
         assert_eq!(d.controller.view().phase, ReadingPhase::Input);
         assert!(d.sent_preview.is_none());
@@ -3089,7 +3187,12 @@ mod h_q_runtime_tests {
         });
         let foreign = donor.controller.prepare().unwrap().id;
         d.dispatch_frame(&[QwenAction::Send(foreign)], &egui::Context::default());
-        assert!(d.runtime.is_some(), "production runtime creation reached");
+        #[cfg(not(feature = "early-trial"))]
+        {
+            assert!(d.runtime.is_none(), "normal legacy dispatch is rejected");
+            c0_qwen_owner_tests::install_runtime_fixture(&mut d);
+        }
+        assert!(d.runtime.is_some(), "real lifecycle fixture runtime exists");
         assert_eq!(d.controller.view().phase, ReadingPhase::Input);
         assert!(d.sent_preview.is_none());
         assert_eq!(wire.count(), 0);

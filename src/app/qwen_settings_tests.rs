@@ -341,6 +341,13 @@ mod trial_egress_tests {
                 let preview = dialog.controller.prepare().unwrap();
                 zero(watch,"actual app before send");
                 dialog.dispatch_frame(&[QwenAction::Send(preview.id)],ctx);
+                #[cfg(not(feature = "early-trial"))]
+                {
+                    assert!(!dialog.restore_runtime_snapshot().runtime_present);
+                    assert_eq!(dialog.controller.view().phase,ReadingPhase::Confirming);
+                    zero(watch,"normal unsaved Send rejected before inner transport");
+                    app::qwen_reading_ui::c0_qwen_owner_tests::send_on_owned_runtime_fixture(dialog,preview.id).unwrap();
+                }
                 let deadline = Instant::now()+Duration::from_secs(5);
                 loop {
                     dialog.controller.poll();

@@ -280,6 +280,7 @@ pub struct SavedTrial {
     root: RootRef,
     target: TrialTarget,
     trial: TrialRevision,
+    advice_view: Result<Option<Arc<AdviceView>>, HistoryError>,
 }
 
 impl SavedTrial {
@@ -305,6 +306,25 @@ impl SavedTrial {
 
     pub fn trial(&self) -> &TrialRevision {
         &self.trial
+    }
+
+    /// Only the explicitly committed run, or a sole version on reopen.
+    /// The worker has already checked membership, input hashes and payload.
+    pub fn advice_view(&self) -> Result<Option<&AdviceView>, HistoryError> {
+        self.advice_view
+            .as_ref()
+            .map(|view| view.as_deref())
+            .map_err(Clone::clone)
+    }
+
+    fn read_advice_view(&mut self, reader: &HistoryReader<'_>, selected: Option<&RunId>) {
+        let versions = &self.trial.advice;
+        let id = selected.or_else(|| versions.keys().next().filter(|_| versions.len() == 1));
+        // A display-only failure must not change another operation's receipt.
+        // Advice writes additionally require this exact read to succeed below.
+        self.advice_view = id
+            .map(|id| reader.read_advice(&self.trial, id).map(Arc::new))
+            .transpose();
     }
 }
 
@@ -675,13 +695,19 @@ impl HistoryWorker {
                 root,
                 target,
                 trial,
+                advice_view: Ok(None),
             },
             original,
         ))
     }
 
     pub fn load_saved(&self, trial: &TrialId) -> Result<SavedTrial, HistoryError> {
-        self.read_saved(trial, false).map(|(saved, _)| saved)
+        let (mut saved, _) = self.read_saved(trial, false)?;
+        if saved.trial.advice.len() == 1 {
+            saved.read_advice_view(&HistoryReader::new(&self.storage), None);
+            conflict(self.current()?.as_ref() == Some(saved.root()))?;
+        }
+        Ok(saved)
     }
 
     pub(crate) fn read_saved_original(&self, saved: &SavedTrial) -> Result<Vec<u8>, HistoryError> {
@@ -994,9 +1020,15 @@ impl HistoryWorker {
                 ..
             }
         );
-        let (saved, _) = self.read_saved(mutation.affected(), allow_trash)?;
+        let (mut saved, _) = self.read_saved(mutation.affected(), allow_trash)?;
         conflict(saved.root == committed.current)?;
         let reader = HistoryReader::new(&self.storage);
+        let selected = match mutation {
+            HistoryMutation::CompleteAdviceRun { run, .. }
+            | HistoryMutation::AddAdviceRun { run, .. } => Some(&run.id),
+            _ => None,
+        };
+        saved.read_advice_view(&reader, selected);
         let already_terminal = match mutation {
             HistoryMutation::CreateTrial {
                 input, created_at, ..
@@ -1027,7 +1059,9 @@ impl HistoryWorker {
                 }
             }
             HistoryMutation::CompleteAdviceRun { run, .. } => {
-                let view = reader.read_advice(saved.trial(), &run.id)?;
+                let view = saved
+                    .advice_view()?
+                    .ok_or_else(|| error(HistoryErrorKind::MissingObject))?;
                 related(&view.run == run && view.result.is_some())?;
                 let expected = advice_evidence(run)?;
                 related(
@@ -1042,7 +1076,10 @@ impl HistoryWorker {
                 false
             }
             HistoryMutation::AddAdviceRun { run, .. } => {
-                let actual = reader.read_advice(saved.trial(), &run.id)?.run;
+                let actual = &saved
+                    .advice_view()?
+                    .ok_or_else(|| error(HistoryErrorKind::MissingObject))?
+                    .run;
                 if run.state == AdviceRunState::Sending && actual.state != AdviceRunState::Sending {
                     let start = AdviceRun {
                         state: AdviceRunState::Sending,
@@ -1050,12 +1087,12 @@ impl HistoryWorker {
                         ended_at: None,
                         result: None,
                         failure: None,
-                        ..actual
+                        ..actual.clone()
                     };
                     related(&start == run)?;
                     true
                 } else {
-                    related(&actual == run)?;
+                    related(actual == run)?;
                     false
                 }
             }

@@ -4,6 +4,7 @@ use super::*;
 use crate::app::{controls::UiControls, qwen_reading_ui::QwenDialog};
 use acoustic_analysis::{AnalysisReport, MissingReason, SampleValue};
 use chrono::{DateTime, Local};
+mod advice;
 
 type Key = (u64, u64);
 const STALE: &str = "音声または教材が変わりました。もう一度選んでください。";
@@ -198,6 +199,8 @@ fn projected_warning(retained: u64, additional: u64, limit: u64) -> bool {
 
 #[derive(Default)]
 pub(super) struct LocalView {
+    confirmation_frame: Cell<Option<(PreparedId, u64)>>,
+    advice_playback: Option<PreparedId>,
     pub(super) latest_quota: Option<Result<QuotaLedger, HistoryError>>,
     pub(super) issue: Option<HistoryErrorKind>,
     input: Option<Key>,
@@ -348,6 +351,11 @@ fn summary(report: &AnalysisReport) -> String {
 }
 
 pub(in crate::app) enum Action {
+    AdvicePrepare,
+    AdvicePlay(PreparedId),
+    AdviceStop,
+    AdviceSend(PreparedId),
+    AdviceCancel,
     Save(Key, bool),
     Refresh,
     Choose,
@@ -439,6 +447,15 @@ fn inspect_button(
         }
         OpenRunKind::Advice => {
             ui.strong("送信・結果不明。再送信は行いません。");
+            if button_for(
+                ui,
+                id,
+                "中断（未確定）のQwen評価と保存候補を確認",
+                ready,
+                Some(run),
+            ) {
+                *action = Some(Action::Inspect(run.trial.clone(), run.run.clone()));
+            }
         }
     }
 }
@@ -449,7 +466,10 @@ impl HistoryJobs {
     }
 
     pub(in crate::app) fn media_busy(&self) -> bool {
-        self.active.is_some() || self.pending.is_some() || self.first_loss.is_some()
+        self.active.is_some()
+            || self.pending.is_some()
+            || self.first_loss.is_some()
+            || self.confirming_advice()
     }
 
     pub(in crate::app) fn local_input_ui(
@@ -458,11 +478,14 @@ impl HistoryJobs {
         dialog: &QwenDialog,
         permission: &Result<(), String>,
     ) -> Option<Action> {
+        if self.confirming_advice() {
+            return self.confirmation_ui(ui);
+        }
         let mut action = None;
         let selected = dialog.local_selection();
         let ready = permission.is_ok() && dialog.local_ready();
         ui.separator();
-        ui.strong("音声履歴（端末内・外部送信なし）");
+        ui.strong("音声履歴（保存と解析は端末内）");
         if let Some(s) = selected {
             if let Some((_, trial)) = self
                 .local
@@ -506,6 +529,9 @@ impl HistoryJobs {
             true,
         ) {
             self.local.detail = !self.local.detail;
+            if !self.local.detail {
+                self.hide();
+            }
         }
         if self.local.detail {
             if !processing && !self.status.is_empty() {
@@ -669,6 +695,15 @@ impl HistoryJobs {
     }
 
     fn detail_ui(&self, ui: &mut egui::Ui, ready: bool, input: bool, action: &mut Option<Action>) {
+        if self.confirming_advice() {
+            *action = self.confirmation_ui(ui);
+            return;
+        }
+        if let Some(code) = self.advice_error {
+            ui.strong(
+                qwen_audio::SafeError::new(code, qwen_audio::SendDisposition::NotSent).message(),
+            );
+        }
         self.progress_ui(ui, action);
         if let (Some(saved), Some((run, text))) = (&self.saved, &self.local.summary) {
             ui.strong(format!(
@@ -686,6 +721,11 @@ impl HistoryJobs {
             self.duplicate_ui(ui, action);
         } else if let Some(write) = self.pending.as_deref() {
             ui.strong(match write {
+                Write::Sending(_) => "Qwen評価は未送信です。実行記録の保存だけを再試行できます。",
+                Write::AdviceTerminal(t) if t.completion.result().is_some() => {
+                    "Qwen評価は処理済み・結果未保存です。原音と英文は保存済みです。保存だけを再試行しても再送信しません。"
+                }
+                Write::AdviceTerminal(_) => "原音と英文は保存済みです。Qwen評価の実行記録が未保存です。",
                 Write::Terminal(_) => "原音は保存済みです。解析結果または実行記録が未保存です。",
                 Write::Running(_) => "原音は保存済みです。実行記録が未保存です。",
                 Write::Draft(_) | Write::Original(_) | Write::Duplicate(..) => {
@@ -708,6 +748,9 @@ impl HistoryJobs {
                     ui.label(summary(report));
                 }
             }
+            if let Write::AdviceTerminal(t) = write {
+                advice::show_result(ui, t.completion.run(), t.completion.result());
+            }
             if button(
                 ui,
                 "history-retry-save",
@@ -725,15 +768,27 @@ impl HistoryJobs {
             if !saved.trial().input.audio.warnings.is_empty() {
                 ui.strong("途中までの録音です。");
             }
+            self.advice_summary(ui, saved, ready, action);
         }
         if let Some(review) = &self.review {
+            let advice = review.plan.kind() == OpenRunKind::Advice;
+            if advice {
+                ui.strong("Qwen評価の中断確認");
+                ui.label("送信された可能性があります。中断を確定しても再送信は行いません。");
+            } else {
+                ui.strong("解析の中断確認");
+            }
             ui.label(format!(
                 "中断（未確定）　試行 {}\n実行 {}",
                 review.trial.as_str(),
                 review.run.as_str()
             ));
             if review.plan.candidates().is_empty() {
-                ui.label("適用できる保存候補はありません。未保存の解析結果は復元できません。");
+                ui.label(if advice {
+                    "適用できる保存候補はありません。未保存の助言は復元できません。"
+                } else {
+                    "適用できる保存候補はありません。未保存の解析結果は復元できません。"
+                });
             } else {
                 ui.label("試行を更新すると、以下の保存候補のうち適用しなかった操作は後から適用できなくなります。");
             }
@@ -743,15 +798,22 @@ impl HistoryJobs {
                     if let Some(run) = review.plan.candidate_run(&item.operation) {
                         ui.label(format!("対象の実行　{}", run.as_str()));
                     }
-                    if !item.missing.is_empty() {
+                    // AssociationReady may still list objects rebuilt from the
+                    // verified intent. Only an absent external payload needs
+                    // replacement bytes before recovery.
+                    if item.state == RecoveryState::PayloadMissing {
                         ui.label("保存するデータが不足しているため、この候補は適用できません。");
+                        if advice {
+                            ui.label("同一の結果データが必要です。未確定のまま保留して後で確認するか、候補を使わず中断を確定してください。どちらを選んでも再送信しません。");
+                        }
                     }
                     if review.plan.candidate_run(&item.operation) == Some(&review.run)
                         && button(
                             ui,
                             "history-recover-run",
                             "結果の保存を回復",
-                            ready && item.missing.is_empty(),
+                            ready && matches!(item.state,
+                                RecoveryState::AssociationReady | RecoveryState::PublishedUncommitted),
                         )
                     {
                         *action = Some(Action::Resolve(InterruptedChoice::Recover(
@@ -766,7 +828,11 @@ impl HistoryJobs {
             if button(
                 ui,
                 "history-interrupt",
-                "上記の候補を適用せず中断を確定",
+                if advice {
+                    "上記の候補を適用せずQwen評価の中断を確定"
+                } else {
+                    "上記の候補を適用せず中断を確定"
+                },
                 ready,
             ) {
                 *action = Some(Action::Resolve(InterruptedChoice::ConfirmInterrupted));
@@ -889,6 +955,14 @@ impl WordApp {
 
     pub(in crate::app) fn update_local_input(&mut self, action: Option<Action>) {
         let key = self.selection().map(|s| s.key);
+        if !self.history_jobs.confirming_advice()
+            && self.history_jobs.local.advice_playback.is_some()
+        {
+            let _ = self.stop_advice_preview();
+        }
+        if self.history_jobs.local.input != key {
+            self.hide_unclaimed_advice();
+        }
         let view = &mut self.history_jobs.local;
         if view.input != key {
             view.invalidate();
@@ -952,6 +1026,22 @@ impl WordApp {
 
     fn do_history_action(&mut self, action: Action) -> Result<(), String> {
         match action {
+            Action::AdvicePrepare => {
+                let saved = self.history_jobs.saved.clone().ok_or(STALE)?;
+                self.prepare_saved_advice(saved)
+            }
+            Action::AdvicePlay(id) => self.play_advice_preview(id),
+            Action::AdviceStop => self.stop_advice_preview(),
+            Action::AdviceSend(id) => {
+                self.stop_advice_preview()?;
+                let saved = self.history_jobs.saved.clone().ok_or(STALE)?;
+                self.send_saved_advice(id, &saved)
+            }
+            Action::AdviceCancel => {
+                let stopped = self.stop_advice_preview();
+                self.cancel_current()?;
+                stopped
+            }
             Action::Save(key, analyze) => {
                 self.allow_history(false)?;
                 let view = &self.history_jobs.local;
@@ -1100,8 +1190,7 @@ impl WordApp {
             });
         });
         if hide || response.should_close() {
-            self.history_jobs.local.detail = false;
-            self.history_jobs.hide();
+            self.close_history_detail();
         } else if let Some(a) = action {
             self.apply_history_action(a);
         }
@@ -1243,10 +1332,15 @@ pub(in crate::app) mod ui_test_support {
     ) -> Result<(), String> {
         app.choose_praat(path)
     }
+    pub(in crate::app) fn select_saved(app: &mut WordApp, saved: SavedTrial) {
+        app.select_saved_advice(saved);
+    }
+
     pub(in crate::app) fn close_reading(app: &mut WordApp) -> Result<(), String> {
         let d = app.qwen_dialog.as_mut().ok_or(STALE)?;
         if d.dispatch_frame(&[QwenAction::Close], &egui::Context::default()) {
             app.qwen_dialog = None;
+            app.close_history_detail();
         }
         Ok(())
     }

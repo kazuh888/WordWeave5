@@ -106,6 +106,7 @@ struct Fixture {
     size: egui::Vec2,
     zoom: f32,
     text: String,
+    owner_released: bool,
     // Last: retain shared resource ownership through cleanup and unwinding.
     lease: HostFixtureLease,
 }
@@ -114,6 +115,14 @@ impl Fixture {
         Self::with_reference(configured, factory_fails, None)
     }
     fn with_reference(configured: bool, factory_fails: bool, reference: Option<String>) -> Self {
+        Self::with_reply(configured, factory_fails, reference, Reply::Network)
+    }
+    fn with_reply(
+        configured: bool,
+        factory_fails: bool,
+        reference: Option<String>,
+        reply: Reply,
+    ) -> Self {
         let lease = HostFixtureLease::acquire();
         let (ctx, mut app, root) = harness_tests::fixture();
         assert!(root.is_absolute() && root.starts_with(std::env::temp_dir()));
@@ -123,7 +132,7 @@ impl Fixture {
         } else {
             Store::new(None)
         };
-        let wire = Wire::new(Reply::Network);
+        let wire = Wire::new(reply);
         let transport: Result<Arc<dyn qwen_audio::Transport>, qwen_audio::SafeError> =
             if factory_fails {
                 Err(qwen_audio::SafeError::new(
@@ -152,13 +161,25 @@ impl Fixture {
             size: egui::vec2(1120., 850.),
             zoom: 1.,
             text: String::new(),
+            owner_released: false,
             lease,
         };
         f.frame(vec![]);
         assert!(f.app.qwen_dialog.is_some(), "local preparation unavailable");
         f
     }
+    fn release_owner(&mut self) {
+        assert!(self.app.0.is_some(), "fixture owner already released");
+        h::shutdown_and_join(&mut self.app);
+        u::stop_and_join(&mut self.app);
+        drop(self.app.0.take());
+        // Set only after all joins and the real WordApp/Storage destructor return.
+        self.owner_released = true;
+    }
     fn frame(&mut self, events: Vec<egui::Event>) {
+        self.frame_capture(events);
+    }
+    fn frame_capture(&mut self, events: Vec<egui::Event>) -> egui::FullOutput {
         self.ctx.set_zoom_factor(self.zoom);
         let input = egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, self.size)),
@@ -170,6 +191,7 @@ impl Fixture {
         for shape in &output.shapes {
             harness_tests::shape_text(&shape.shape, &mut self.text);
         }
+        output
     }
     fn control(&self, key: &str) -> Control {
         u::controls(&self.ctx)
@@ -313,9 +335,10 @@ impl Drop for Fixture {
     fn drop(&mut self) {
         let already_panicking = thread::panicking();
         let cleanup = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            h::shutdown_and_join(&mut self.app);
-            u::stop_and_join(&mut self.app);
-            drop(self.app.0.take());
+            if self.app.0.is_some() {
+                self.release_owner();
+            }
+            assert!(self.owner_released, "fixture owner release did not finish");
             fs::remove_dir_all(&self.root)
         }));
         match cleanup {
@@ -798,7 +821,7 @@ mod r2_addendum {
     use wordweave5::audio_history::TrialId;
 
     impl Fixture {
-        fn reopen_history(&mut self) {
+        pub(super) fn reopen_history(&mut self) {
             h::shutdown_and_join(&mut self.app);
             u::stop_and_join(&mut self.app);
             drop(self.app.0.take());
@@ -1183,3 +1206,988 @@ mod r2_addendum {
 
 #[path = "history_recovery_approval_tests.rs"]
 mod recovery_approval;
+
+#[cfg(debug_assertions)]
+mod saved_advice_ui {
+    use super::*;
+    use wordweave5::audio_history::jobs::{HistoryWorker, SavedTrial};
+    use wordweave5::audio_history::{AdviceRunState, AdviceView, SendCertainty, TrialId};
+
+    const PREPARE: &str = "history-advice-prepare";
+    const SEND: &str = "history-advice-send";
+    const CANCEL: &str = "history-advice-cancel";
+    const PLAY: &str = "history-advice-play";
+
+    fn fixture(reply: Reply, reference: Option<String>) -> Fixture {
+        let mut f = Fixture::with_reply(true, false, reference, reply);
+        h::install_advice(&mut f.app, f.store.clone(), f.wire.clone());
+        f
+    }
+    fn saved(f: &Fixture, index: usize) -> SavedTrial {
+        HistoryWorker::for_store(f.app.storage.as_ref().unwrap())
+            .unwrap()
+            .load_saved(&TrialId::parse(&f.trials()[index].id).unwrap())
+            .unwrap()
+    }
+    fn advice(f: &Fixture, target: &SavedTrial) -> Vec<AdviceView> {
+        let store = f.app.storage.as_ref().unwrap();
+        let current = HistoryWorker::for_store(store)
+            .unwrap()
+            .load_saved(target.trial_id())
+            .unwrap();
+        let reader = HistoryReader::new(store);
+        current
+            .trial()
+            .advice
+            .keys()
+            .map(|id| reader.read_advice(current.trial(), id).unwrap())
+            .collect()
+    }
+    fn local_records(f: &Fixture) -> serde_json::Value {
+        serde_json::Value::Array(
+            f.trials()
+                .into_iter()
+                .map(|t| serde_json::json!([t.id, t.original, t.reference, t.runs]))
+                .collect(),
+        )
+    }
+    fn posts(f: &Fixture, n: usize) {
+        assert_eq!(f.wire.count(), n);
+        assert_eq!(h::probe(&f.app).posts, Some(n));
+    }
+    // Actual pointer wheel and two input frames. No request_focus, synthetic Response, or direct action.
+    fn visible(f: &mut Fixture, key: &str) -> Control {
+        for _ in 0..80 {
+            f.frame(vec![]);
+            let c = f.control(key);
+            let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, f.size);
+            if c.clip.contains_rect(c.rect) && screen.contains_rect(c.rect) {
+                return c;
+            }
+            let delta = if c.rect.bottom() > c.clip.bottom() {
+                -80.
+            } else {
+                80.
+            };
+            f.frame(vec![
+                egui::Event::PointerMoved(c.clip.center()),
+                egui::Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point,
+                    delta: egui::vec2(0., delta),
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ]);
+        }
+        panic!("real scrolling did not expose {key}: {}", f.diagnostics());
+    }
+    fn click(f: &mut Fixture, key: &str) {
+        let c = visible(f, key);
+        assert!(c.enabled);
+        for pressed in [true, false] {
+            f.frame(vec![
+                egui::Event::PointerMoved(c.rect.center()),
+                egui::Event::PointerButton {
+                    pos: c.rect.center(),
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ]);
+        }
+        f.frame(vec![]);
+    }
+    fn save_local(f: &mut Fixture, analyze: bool) -> SavedTrial {
+        let original = wav();
+        let path = f.choose(&original);
+        fs::write(path, b"replaced-after-selection").unwrap();
+        click(
+            f,
+            if analyze {
+                "history-save-analyze"
+            } else {
+                "history-save"
+            },
+        );
+        f.settle();
+        let target = saved(f, 0);
+        assert_eq!(f.trials()[0].original, original);
+        assert_eq!(f.trials()[0].runs.len(), usize::from(analyze));
+        posts(f, 0);
+        target
+    }
+    fn prepare(f: &mut Fixture) -> wordweave5::qwen_reading::PreparedId {
+        click(f, "history-show");
+        click(f, PREPARE);
+        f.wait(|f| h::preview(&f.app).is_some() && !h::probe(&f.app).worker);
+        let id = h::preview(&f.app).unwrap().id;
+        f.frame(vec![]); // First presentation is not itself permission; inspect the following frame.
+        assert!(f.control(SEND).enabled);
+        id
+    }
+
+    #[test]
+    fn bu01_actual_pointer_save_confirm_separate_send_preserves_fixed_input() {
+        let mut f = fixture(Reply::Feedback(wire_fixture::ASSESSED), None);
+        let target = save_local(&mut f, true);
+        let before = local_records(&f);
+        let id = prepare(&mut f);
+        for _ in 0..4 {
+            f.frame(vec![]);
+            posts(&f, 0);
+            assert_eq!(h::preview(&f.app).unwrap().id, id);
+        }
+        for label in [
+            "Alibaba Cloud",
+            "qwen3.8-omni-flash",
+            "medium",
+            "今回の音声と英文を送信",
+            "試行",
+        ] {
+            assert!(f.text.contains(label), "confirmation disclosure: {label}");
+        }
+        assert!(f.text.contains(wire_fixture::REFERENCE));
+        assert!(!f.text.contains(wire_fixture::HOST));
+        assert!(!f.text.contains("この評価画面のみ"));
+        assert!(f.control(PLAY).enabled); // No hardware activation in this suite.
+        click(&mut f, SEND);
+        f.settle();
+        posts(&f, 1);
+        f.wire.assert_request(0, wire_fixture::HOST, &wav());
+        let runs = advice(&f, &target);
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0].run.state, AdviceRunState::Assessed);
+        assert_eq!(runs[0].run.send, SendCertainty::ResponseReceived);
+        assert!(runs[0].result.is_some());
+        assert_eq!(local_records(&f), before);
+        assert!(f.app.send_saved_advice(id, &target).is_err()); // Replay is a negative seam, never positive UI evidence.
+        posts(&f, 1);
+    }
+
+    #[test]
+    fn bu02_tab_send_requires_fresh_press_and_repeat_never_reuses_permission() {
+        let mut f = fixture(Reply::Feedback(wire_fixture::ASSESSED), None);
+        let target = save_local(&mut f, false); // Local-analysis success is not a prerequisite.
+        let first_id = prepare(&mut f);
+        f.tab_to(SEND); // Existing traversal uses actual Tab, never request_focus.
+        posts(&f, 0);
+        f.frame(vec![key_event(egui::Key::Enter, true, false)]);
+        for _ in 0..4 {
+            f.frame(vec![key_event(egui::Key::Enter, true, true)]);
+        }
+        f.frame(vec![key_event(egui::Key::Enter, false, false)]);
+        f.settle();
+        posts(&f, 1);
+        let first = advice(&f, &target)[0].run.id.clone();
+        click(&mut f, PREPARE);
+        f.wait(|f| h::preview(&f.app).is_some());
+        assert_ne!(h::preview(&f.app).unwrap().id, first_id);
+        for _ in 0..3 {
+            f.frame(vec![key_event(egui::Key::Enter, true, true)]);
+            posts(&f, 1);
+        }
+        f.frame(vec![key_event(egui::Key::Enter, false, false)]);
+        f.tab_to(SEND);
+        f.frame(vec![key_event(egui::Key::Space, true, false)]);
+        f.frame(vec![key_event(egui::Key::Space, false, false)]);
+        f.settle();
+        posts(&f, 2);
+        let runs = advice(&f, &target);
+        assert_eq!(runs.len(), 2);
+        assert_eq!(runs.iter().filter(|r| r.run.id == first).count(), 1);
+        assert!(runs.iter().all(|r| r.result.is_some()));
+    }
+
+    #[test]
+    fn bu03_same_frame_viewport_escape_precedes_pointer_send() {
+        // Escape is a real modal-close gesture. X must preserve cancel/close precedence in host dispatch.
+        let mut f = fixture(Reply::Pending, None);
+        let target = save_local(&mut f, false);
+        prepare(&mut f);
+        let c = visible(&mut f, SEND);
+        f.frame(vec![
+            egui::Event::PointerMoved(c.rect.center()),
+            egui::Event::PointerButton {
+                pos: c.rect.center(),
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ]);
+        f.frame(vec![
+            egui::Event::PointerButton {
+                pos: c.rect.center(),
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            },
+            key_event(egui::Key::Escape, true, false),
+        ]);
+        f.frame(vec![key_event(egui::Key::Escape, false, false)]);
+        assert!(
+            f.app.qwen_dialog.is_some(),
+            "Escape cancels confirmation only; original dialog must remain"
+        );
+        f.settle();
+        posts(&f, 0);
+        assert!(h::preview(&f.app).is_none());
+        assert!(advice(&f, &target).is_empty());
+    }
+
+    #[test]
+    fn bu04_unsaved_result_reopen_and_real_retry_only_saves_same_run() {
+        let mut f = fixture(Reply::Feedback(wire_fixture::ASSESSED), None);
+        let target = save_local(&mut f, true);
+        let local = local_records(&f);
+        prepare(&mut f);
+        h::install(&mut f.app, None, Fault::TerminalSaveOnce);
+        click(&mut f, SEND);
+        f.settle();
+        posts(&f, 1);
+        let before = h::probe(&f.app);
+        let retained = before.retained.clone().expect("real terminal save failed");
+        u::close_reading(&mut f.app).unwrap();
+        f.frame(vec![]);
+        click(&mut f, "history-show");
+        assert!(f.text.contains("未保存"));
+        f.tab_to("history-retry-save");
+        f.frame(vec![key_event(egui::Key::Enter, true, false)]);
+        f.frame(vec![key_event(egui::Key::Enter, false, false)]);
+        f.settle();
+        posts(&f, 1);
+        let after = h::probe(&f.app);
+        assert_eq!(after.analyses, before.analyses);
+        assert_eq!(after.decodes, before.decodes);
+        assert!(after.retained.is_none());
+        let runs = advice(&f, &target);
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0].run.id.as_str(), retained.run);
+        let raw = HistoryReader::new(f.app.storage.as_ref().unwrap())
+            .read_original(runs[0].run.result.as_ref().unwrap())
+            .unwrap();
+        assert_eq!(raw, retained.report);
+        assert_eq!(local_records(&f), local);
+        assert!(matches!(
+            f.app.observe_restore_runtime().decision(),
+            super::super::backup_ui::RestoreRuntimeDecision::Ready
+        ));
+    }
+
+    #[test]
+    fn bu05_switch_display_while_completion_waits_saves_only_original_trial() {
+        let mut f = fixture(Reply::Feedback(wire_fixture::ASSESSED), None);
+        let first = save_local(&mut f, false);
+        let mut another = wav();
+        *another.last_mut().unwrap() = 1;
+        f.choose(&another);
+        click(&mut f, "history-save");
+        f.settle();
+        let second_id = f
+            .trials()
+            .into_iter()
+            .find(|t| t.id != first.trial_id().as_str())
+            .unwrap()
+            .id;
+        let second = HistoryWorker::for_store(f.app.storage.as_ref().unwrap())
+            .unwrap()
+            .load_saved(&TrialId::parse(&second_id).unwrap())
+            .unwrap();
+        u::select_saved(&mut f.app, first.clone()); // Real selection handler; X signature is () and must not invalidate active input.
+        prepare(&mut f);
+        let (entered, rx) = mpsc::channel();
+        let (release, released) = mpsc::channel();
+        h::install(
+            &mut f.app,
+            Some(Gate {
+                phase: Phase::CompletionSent,
+                entered,
+                release: released,
+            }),
+            Fault::None,
+        );
+        click(&mut f, SEND);
+        f.wait(|_| rx.try_recv().is_ok());
+        let generation = h::probe(&f.app).generation;
+        u::select_saved(&mut f.app, second.clone());
+        assert_eq!(
+            h::probe(&f.app).generation,
+            generation,
+            "display choice is not input invalidation"
+        );
+        release.send(()).unwrap();
+        f.settle();
+        posts(&f, 1);
+        assert_eq!(advice(&f, &first).len(), 1);
+        assert!(advice(&f, &first)[0].result.is_some());
+        assert!(advice(&f, &second).is_empty());
+    }
+
+    #[test]
+    fn bu06_narrow_zoom_long_reference_keeps_cancel_play_send_reachable_without_post() {
+        for (width, zoom) in [(1120., 1.), (480., 1.), (480., 1.5), (1120., 2.)] {
+            let reference = format!(
+                "{} END_OF_FIXED_REFERENCE",
+                "Synthetic reading text remains fixed. ".repeat(30)
+            );
+            let mut f = fixture(Reply::Pending, Some(reference.clone()));
+            f.size.x = width;
+            f.zoom = zoom;
+            save_local(&mut f, false);
+            prepare(&mut f);
+            assert_eq!(h::preview(&f.app).unwrap().reference, reference);
+            for key in [PLAY, SEND, CANCEL] {
+                f.tab_to(key);
+                let c = visible(&mut f, key);
+                assert!(c.clip.contains_rect(c.rect));
+                assert!(c.rect.right() <= f.size.x + 1.);
+            }
+            f.tab_to(CANCEL);
+            f.frame(vec![key_event(egui::Key::Enter, true, false)]);
+            f.frame(vec![key_event(egui::Key::Enter, false, false)]);
+            posts(&f, 0);
+            assert!(h::preview(&f.app).is_none());
+        }
+    }
+    fn visit_text(
+        shape: &egui::Shape,
+        clip: egui::Rect,
+        visit: &mut impl FnMut(&egui::epaint::TextShape, egui::Rect),
+    ) {
+        match shape {
+            egui::Shape::Text(text) => visit(text, clip),
+            egui::Shape::Vec(shapes) => {
+                for shape in shapes {
+                    visit_text(shape, clip, visit);
+                }
+            }
+            _ => {}
+        }
+    }
+    fn assert_control_ink_centered(f: &mut Fixture, key: &str, label: &str) {
+        visible(f, key);
+        let output = f.frame_capture(vec![]);
+        let control = f.control(key);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, f.size);
+        let mut found = 0;
+        for clipped in &output.shapes {
+            visit_text(
+                &clipped.shape,
+                clipped.clip_rect.intersect(screen),
+                &mut |text, clip| {
+                    if text.galley.text() != label {
+                        return;
+                    }
+                    let ink = text.galley.mesh_bounds.translate(text.pos.to_vec2());
+                    if !control.rect.contains(ink.center()) {
+                        return;
+                    }
+                    assert!(ink.is_finite() && ink.is_positive());
+                    assert!(clip.contains_rect(ink) && control.rect.contains_rect(ink));
+                    let tolerance = 1.0 / f.ctx.pixels_per_point();
+                    assert!((ink.center().x - control.rect.center().x).abs() <= tolerance);
+                    assert!((ink.center().y - control.rect.center().y).abs() <= tolerance);
+                    found += 1;
+                },
+            );
+        }
+        assert_eq!(
+            found, 1,
+            "exactly one painted action label, with real glyph ink centered"
+        );
+    }
+    fn all_reference_rows_reachable(f: &mut Fixture, reference: &str) {
+        // Start at top of the actual modal scroll area; scroll through it with actual pointer wheel.
+        let body = f
+            .ctx
+            .data(|d| d.get_temp::<egui::Rect>(egui::Id::new("qwen-body")))
+            .unwrap();
+        f.frame(vec![
+            egui::Event::PointerMoved(body.center()),
+            egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: egui::vec2(0., 10000.),
+                modifiers: egui::Modifiers::NONE,
+            },
+        ]);
+        let mut seen = std::collections::BTreeSet::new();
+        let mut total = None;
+        for _ in 0..100 {
+            let output = f.frame_capture(vec![]);
+            let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, f.size);
+            for clipped in &output.shapes {
+                visit_text(
+                    &clipped.shape,
+                    clipped.clip_rect.intersect(screen),
+                    &mut |text, clip| {
+                        if text.galley.text() != reference {
+                            return;
+                        }
+                        if let Some(expected) = total {
+                            assert_eq!(
+                                text.galley.rows.len(),
+                                expected,
+                                "scrolling must not alter fixed text layout"
+                            );
+                        }
+                        total = Some(text.galley.rows.len());
+                        for (index, row) in text.galley.rows.iter().enumerate() {
+                            if clip.contains_rect(row.rect.translate(text.pos.to_vec2())) {
+                                seen.insert(index);
+                            }
+                        }
+                    },
+                );
+            }
+            if total.is_some_and(|n| n > 1 && seen.len() == n) {
+                return;
+            }
+            let body = f
+                .ctx
+                .data(|d| d.get_temp::<egui::Rect>(egui::Id::new("qwen-body")))
+                .unwrap();
+            f.frame(vec![
+                egui::Event::PointerMoved(body.center()),
+                egui::Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point,
+                    delta: egui::vec2(0., -80.),
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ]);
+        }
+        panic!(
+            "not every fixed-reference row became fully visible: seen={} total={total:?}",
+            seen.len()
+        );
+    }
+    #[test]
+    fn bu07_fixed_reference_entirely_visible_and_action_ink_centered_at_supported_scales() {
+        for (width, zoom) in [(1120., 1.), (480., 1.), (480., 1.5), (1120., 2.)] {
+            let reference = (0..30)
+                .map(|n| format!("Sentence {n:03}: synthetic text remains fixed and readable. "))
+                .collect::<String>();
+            let mut f = fixture(Reply::Pending, Some(reference.clone()));
+            f.size.x = width;
+            f.zoom = zoom;
+            save_local(&mut f, false);
+            prepare(&mut f);
+            all_reference_rows_reachable(&mut f, &reference);
+            for (key, label) in [
+                (PLAY, "送信する音声を再生"),
+                (SEND, "今回の音声と英文を送信"),
+                (CANCEL, "送信確認を取り消す"),
+            ] {
+                assert_control_ink_centered(&mut f, key, label);
+            }
+            posts(&f, 0);
+            click(&mut f, CANCEL);
+            assert!(h::preview(&f.app).is_none());
+        }
+    }
+    #[test]
+    fn bu08_three_assessments_and_network_failure_reopen_without_invented_metadata() {
+        const MISMATCH: &str = r#"{"assessment":"reference_mismatch","heard_text":"Different synthetic words.","summary":"読む英文が異なる。","strengths":[],"improvements":[],"unassessable_reason":null}"#;
+        for (reply, state, label, result) in [
+            (
+                Reply::Feedback(wire_fixture::ASSESSED),
+                AdviceRunState::Assessed,
+                "評価済み",
+                true,
+            ),
+            (
+                Reply::Feedback(wire_fixture::UNASSESSABLE),
+                AdviceRunState::Unassessable,
+                "評価不能",
+                true,
+            ),
+            (
+                Reply::Feedback(MISMATCH),
+                AdviceRunState::ReferenceMismatch,
+                "参照英文と不一致",
+                true,
+            ),
+            (
+                Reply::Network,
+                AdviceRunState::Failed,
+                "送信された可能性があります",
+                false,
+            ),
+        ] {
+            let mut f = fixture(reply, None);
+            let target = save_local(&mut f, true);
+            let local = local_records(&f);
+            prepare(&mut f);
+            click(&mut f, SEND);
+            f.settle();
+            posts(&f, 1);
+            let runs = advice(&f, &target);
+            assert_eq!(runs.len(), 1);
+            assert_eq!(runs[0].run.state, state);
+            assert_eq!(runs[0].result.is_some(), result);
+            let run = runs[0].run.clone();
+            u::close_reading(&mut f.app).unwrap();
+            f.reopen_history();
+            h::install_advice(&mut f.app, f.store.clone(), f.wire.clone());
+            let reopened = HistoryWorker::for_store(f.app.storage.as_ref().unwrap())
+                .unwrap()
+                .load_saved(target.trial_id())
+                .unwrap();
+            u::select_saved(&mut f.app, reopened);
+            click(&mut f, "history-show");
+            assert!(
+                f.text.contains(label),
+                "missing stored result class: {label}"
+            );
+            if result {
+                assert!(f.text.contains("返却モデル") && f.text.contains("返却された推論強度"));
+                assert!(f.text.matches("未取得").count() >= 2);
+            }
+            assert_eq!(advice(&f, &target)[0].run, run);
+            assert_eq!(local_records(&f), local);
+            assert_eq!(f.wire.count(), 1); // New host observer starts at zero; wire is cumulative.
+            assert_eq!(h::probe(&f.app).posts, Some(0));
+            assert_eq!(h::probe(&f.app).analyses, 0);
+            assert_eq!(h::probe(&f.app).decodes, 0);
+        }
+    }
+
+    #[test]
+    fn bu09_reopened_advice_sending_keep_pending_then_explicit_interrupted_never_sends() {
+        use wordweave5::audio_history::jobs::JobControl;
+        use wordweave5::qwen_reading::saved::AdviceContext;
+        let mut f = fixture(Reply::Pending, None);
+        let target = save_local(&mut f, true);
+        let local = local_records(&f);
+        let mut worker = HistoryWorker::for_store(f.app.storage.as_ref().unwrap()).unwrap();
+        let context = AdviceContext {
+            input_generation: 1,
+            connection_generation: 1,
+            editing: false,
+        };
+        let control = JobControl::new(901, 0);
+        let mut prepared = worker
+            .prepare_advice(&target, &control, context, f.store.clone(), f.wire.clone())
+            .unwrap_or_else(|_| panic!("fixture: prepare saved advice"));
+        let id = prepared.prepared.preview().unwrap().id;
+        let claim = prepared
+            .prepared
+            .claim_advice(id, &target, context)
+            .unwrap();
+        let started = worker
+            .begin_advice(claim, &control)
+            .unwrap_or_else(|_| panic!("fixture: Sending commit"));
+        let run = started.run().clone();
+        drop(started);
+        drop(worker); // Deliberately no dispatch; reopening still must show unknown send status.
+        f.reopen_history();
+        h::install_advice(&mut f.app, f.store.clone(), f.wire.clone());
+        let disk = inventory(&f.root.join("data/audio-history"));
+        click(&mut f, "history-show");
+        click(&mut f, "history-interrupted");
+        f.settle();
+        assert!(f.text.contains("送信・結果不明"));
+        let inspect = u::controls(&f.ctx)
+            .into_iter()
+            .find(|c| c.key == "history-inspect" || c.key == "history-inspect-recovery")
+            .unwrap();
+        click(&mut f, inspect.key);
+        f.settle();
+        assert!(f.text.contains(run.id.as_str()));
+        click(&mut f, "history-keep-pending");
+        assert_eq!(inventory(&f.root.join("data/audio-history")), disk);
+        click(&mut f, "history-interrupted");
+        f.settle();
+        let inspect = u::controls(&f.ctx)
+            .into_iter()
+            .find(|c| c.key == "history-inspect" || c.key == "history-inspect-recovery")
+            .unwrap();
+        click(&mut f, inspect.key);
+        f.settle();
+        assert!(f.text.contains("送信された可能性"));
+        click(&mut f, "history-interrupt");
+        f.settle();
+        let runs = advice(&f, &target);
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0].run.id, run.id);
+        assert_eq!(runs[0].run.state, AdviceRunState::Interrupted);
+        assert_eq!(runs[0].run.send, SendCertainty::MayHaveBeenSent);
+        assert!(runs[0].result.is_none());
+        assert_eq!(local_records(&f), local);
+        posts(&f, 0);
+        assert_eq!(h::probe(&f.app).analyses, 0);
+        assert_eq!(h::probe(&f.app).decodes, 0);
+    }
+    fn association_recovery_case(payload_missing: bool) {
+        use wordweave5::audio_history::jobs::JobControl;
+        use wordweave5::audio_history::*;
+        use wordweave5::qwen_reading::saved::AdviceContext;
+        use wordweave5::store::ProgressHistoryHead;
+        struct Stop {
+            at: HistoryCheckpoint,
+            hit: std::sync::atomic::AtomicBool,
+        }
+        impl HistoryFaults for Stop {
+            fn check(&self, p: HistoryCheckpoint) -> Result<(), HistoryError> {
+                if p == self.at {
+                    self.hit.store(true, Ordering::SeqCst);
+                    return Err(HistoryError {
+                        kind: HistoryErrorKind::Io,
+                    });
+                }
+                Ok(())
+            }
+        }
+        let mut f = fixture(Reply::Pending, None);
+        let original = save_local(&mut f, true);
+        let local = local_records(&f);
+        let mut worker = HistoryWorker::for_store(f.app.storage.as_ref().unwrap()).unwrap();
+        let context = AdviceContext {
+            input_generation: 1,
+            connection_generation: 1,
+            editing: false,
+        };
+        let control = JobControl::new(902, 0);
+        let mut p = worker
+            .prepare_advice(
+                &original,
+                &control,
+                context,
+                f.store.clone(),
+                f.wire.clone(),
+            )
+            .unwrap_or_else(|_| panic!("fixture prepare"));
+        let id = p.prepared.preview().unwrap().id;
+        let claim = p.prepared.claim_advice(id, &original, context).unwrap();
+        let started = worker
+            .begin_advice(claim, &control)
+            .unwrap_or_else(|_| panic!("fixture Sending"));
+        let target = started.saved().clone();
+        let mut run = started.run().clone();
+        drop(started);
+        drop(worker); // No dispatch: explicit synthetic writer payload, total POST0.
+        let payload=serde_json::to_vec(&serde_json::json!({
+            "schema_version":1,"assessment":"assessed","heard_text":wire_fixture::REFERENCE,
+            "summary":"Synthetic association recovery result","strengths":[],"improvements":[],
+            "unassessable_reason":null,"requested_model":"qwen3.8-omni-flash","requested_effort":"medium",
+            "actual_model":null,"actual_effort":null,"usage":null
+        })).unwrap();
+        let blob = BlobRef {
+            sha256: Sha256::parse(&wordweave5::assets::sha256(&payload).unwrap()).unwrap(),
+            bytes: payload.len() as u64,
+        };
+        assert!(HistoryReader::new(f.app.storage.as_ref().unwrap())
+            .read_original(&blob)
+            .is_err());
+        run.state = AdviceRunState::Assessed;
+        run.send = SendCertainty::ResponseReceived;
+        run.ended_at = Some(RecordedAt {
+            utc_millis: run.started_at.utc_millis + 1000,
+            offset_minutes: run.started_at.offset_minutes,
+        });
+        run.result = Some(blob.clone());
+        let request = FrozenHistoryRequest::new(
+            HistoryMutation::CompleteAdviceRun {
+                target: target.target().clone(),
+                run: run.clone(),
+            },
+            vec![Arc::<[u8]>::from(payload.clone())],
+        )
+        .unwrap();
+        let operation = OperationId::parse("33333333-3333-4333-8333-000000000b10").unwrap();
+        let stop = Stop {
+            at: if payload_missing {
+                HistoryCheckpoint::AfterIntent
+            } else {
+                HistoryCheckpoint::AfterObject { index: 0 }
+            },
+            hit: std::sync::atomic::AtomicBool::new(false),
+        };
+        {
+            let mut writer = HistoryWriter::with_faults(
+                f.app.storage.as_mut().unwrap(),
+                &ProgressHistoryHead,
+                HistoryQuota::v1(),
+                &stop,
+            )
+            .unwrap();
+            let prepared = writer.prepare(operation.clone(), Some(target.root()), &request);
+            if payload_missing {
+                assert!(matches!(
+                    prepared,
+                    Err(HistoryError {
+                        kind: HistoryErrorKind::Io
+                    })
+                ));
+            } else {
+                let prepared = match prepared.unwrap() {
+                    PrepareOutcome::Ready(p) => p,
+                    _ => panic!("new operation"),
+                };
+                assert!(matches!(
+                    writer.publish(&prepared),
+                    Err(HistoryError {
+                        kind: HistoryErrorKind::Io
+                    })
+                ));
+            }
+        }
+        assert!(stop.hit.load(Ordering::SeqCst));
+        assert_eq!(
+            ProgressHistoryHead
+                .read_current(f.app.storage.as_ref().unwrap())
+                .unwrap(),
+            Some(target.root().clone())
+        );
+        let actual = HistoryReader::new(f.app.storage.as_ref().unwrap()).read_original(&blob);
+        if payload_missing {
+            assert!(actual.is_err());
+        } else {
+            assert_eq!(actual.unwrap(), payload);
+        }
+        posts(&f, 0);
+        f.reopen_history();
+        h::install_advice(&mut f.app, f.store.clone(), f.wire.clone());
+        let mut worker = HistoryWorker::for_store(f.app.storage.as_ref().unwrap()).unwrap();
+        let plan = worker
+            .inspect_interrupted(target.trial_id(), &run.id)
+            .unwrap();
+        let candidate = plan
+            .candidates()
+            .iter()
+            .find(|c| c.operation == operation)
+            .unwrap();
+        assert_eq!(
+            candidate.state,
+            if payload_missing {
+                RecoveryState::PayloadMissing
+            } else {
+                RecoveryState::AssociationReady
+            }
+        );
+        assert!(
+            !candidate.missing.is_empty(),
+            "both cases have missing objects"
+        );
+        assert_eq!(candidate.missing.contains(&blob), payload_missing);
+        assert_eq!(plan.candidate_run(&operation), Some(&run.id));
+        drop(worker);
+        let disk = inventory(&f.root.join("data/audio-history"));
+        click(&mut f, "history-show");
+        click(&mut f, "history-interrupted");
+        f.settle();
+        let inspect = u::controls(&f.ctx)
+            .into_iter()
+            .find(|c| c.key == "history-inspect" || c.key == "history-inspect-recovery")
+            .unwrap();
+        click(&mut f, inspect.key);
+        f.settle();
+        assert!(f.text.contains(operation.as_str()) && f.text.contains(run.id.as_str()));
+        assert_eq!(
+            inventory(&f.root.join("data/audio-history")),
+            disk,
+            "inspection never repairs silently"
+        );
+        let button = f.control("history-recover-run");
+        if payload_missing {
+            assert!(!button.enabled, "external result cannot be regenerated");
+            assert!(f.text.contains("同一の結果データが必要"));
+            click(&mut f, "history-keep-pending");
+            f.settle();
+            assert_eq!(inventory(&f.root.join("data/audio-history")), disk);
+            let actual = advice(&f, &target);
+            assert_eq!(actual.len(), 1);
+            assert_eq!(actual[0].run.state, AdviceRunState::Sending);
+            assert!(actual[0].result.is_none());
+        } else {
+            assert!(button.enabled,"AssociationReady has its result: missing internal run/trial/root must not block explicit recovery");
+            assert!(!f.text.contains("同一の結果データが必要"));
+            assert!(!f.text.contains("この候補は適用できません"));
+            click(&mut f, "history-recover-run");
+            f.settle();
+            let actual = advice(&f, &target);
+            assert_eq!(actual.len(), 1);
+            assert_eq!(actual[0].run, run);
+            assert_eq!(
+                HistoryReader::new(f.app.storage.as_ref().unwrap())
+                    .read_original(&blob)
+                    .unwrap(),
+                payload
+            );
+        }
+        let current = HistoryWorker::for_store(f.app.storage.as_ref().unwrap())
+            .unwrap()
+            .load_saved(target.trial_id())
+            .unwrap();
+        let evidence = &current.trial().match_evidence;
+        assert_eq!(
+            evidence.len(),
+            target.trial().match_evidence.len() + usize::from(!payload_missing)
+        );
+        assert!(target
+            .trial()
+            .match_evidence
+            .iter()
+            .all(|old| evidence.contains(old)));
+        assert_eq!(
+            evidence
+                .iter()
+                .filter(|e| matches!(e,MatchEvidence::AiAssessed{run:id} if id==&run.id))
+                .count(),
+            usize::from(!payload_missing)
+        );
+        assert_eq!(local_records(&f), local);
+        posts(&f, 0);
+        assert_eq!(h::probe(&f.app).decodes, 0);
+        assert_eq!(h::probe(&f.app).analyses, 0);
+        if !payload_missing {
+            let root = HistoryReader::new(f.app.storage.as_ref().unwrap())
+                .read_snapshot(Some(current.root()))
+                .root
+                .unwrap();
+            assert!(root.receipts.contains_key(&operation));
+            f.reopen_history();
+            h::install_advice(&mut f.app, f.store.clone(), f.wire.clone());
+            assert_eq!(advice(&f, &target)[0].run, run);
+            posts(&f, 0);
+        }
+    }
+    #[test]
+    fn bu10_association_ready_missing_internal_objects_recovers_result_and_one_evidence() {
+        association_recovery_case(false);
+    }
+    #[test]
+    fn bu11_payload_missing_remains_disabled_and_pending_without_evidence() {
+        association_recovery_case(true);
+    }
+
+    #[test]
+    fn bu12_completed_saved_path_backup_restore_preserves_root_evidence_and_all_object_bytes_without_post(
+    ) {
+        use wordweave5::audio_history::MatchEvidence;
+        let mut f = fixture(Reply::Feedback(wire_fixture::ASSESSED), None);
+        let target = save_local(&mut f, true);
+        prepare(&mut f);
+        click(&mut f, SEND);
+        f.settle();
+        posts(&f, 1);
+        f.reopen_history();
+        h::install_advice(&mut f.app, f.store.clone(), f.wire.clone());
+        let storage = f.app.storage.as_ref().unwrap();
+        let current = HistoryWorker::for_store(storage)
+            .unwrap()
+            .load_saved(target.trial_id())
+            .unwrap();
+        let run = advice(&f, &target)[0].run.clone();
+        assert_eq!(
+            current
+                .trial()
+                .match_evidence
+                .iter()
+                .filter(|e| matches!(e,MatchEvidence::AiAssessed{run:id} if id==&run.id))
+                .count(),
+            1
+        );
+        let source_trial = current.trial().clone();
+        let reader = HistoryReader::new(storage);
+        let expected: Vec<_> = reader
+            .verify_closure(current.root())
+            .unwrap()
+            .objects
+            .into_iter()
+            .map(|b| {
+                let bytes = reader.read_original(&b).unwrap();
+                (b, bytes)
+            })
+            .collect();
+        let backup = f.root.join("bu12-evaluated-backup");
+        f.app.export_backup_to(&backup).unwrap();
+        let restored = wordweave5::store::Storage::at(f.root.join("bu12-restored")).unwrap();
+        let initial = wordweave5::store::Progress::default();
+        let plan = wordweave5::backup::prepare(backup)
+            .unwrap()
+            .preview(&restored, &initial)
+            .unwrap();
+        let (_, progress) = plan.restore(&restored, &initial).unwrap();
+        assert_eq!(progress.audio_history.as_ref(), Some(current.root()));
+        let saved = HistoryWorker::for_store(&restored)
+            .unwrap()
+            .load_saved(target.trial_id())
+            .unwrap();
+        assert_eq!(saved.trial(), &source_trial);
+        let reader = HistoryReader::new(&restored);
+        for (blob, bytes) in expected {
+            assert_eq!(reader.read_original(&blob).unwrap(), bytes);
+        }
+        assert_eq!(reader.read_advice(saved.trial(), &run.id).unwrap().run, run);
+        assert_eq!(f.wire.count(), 1);
+        assert_eq!(h::probe(&f.app).posts, Some(0));
+        assert_eq!(h::probe(&f.app).decodes, 0);
+        assert_eq!(h::probe(&f.app).analyses, 0);
+        drop(restored);
+    }
+    #[test]
+    fn bu13_secret_reflection_is_failed_without_payload_or_leak_in_display_history_and_backup() {
+        let reply = Reply::Raw(wire_fixture::sse(
+            &wire_fixture::ASSESSED.replace("語尾まで聞き取れる。", wire_fixture::KEY),
+        ));
+        let mut f = fixture(reply, None);
+        let target = save_local(&mut f, true);
+        let local = local_records(&f);
+        prepare(&mut f);
+        click(&mut f, SEND);
+        f.settle();
+        posts(&f, 1);
+        let runs = advice(&f, &target);
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0].run.state, AdviceRunState::Failed);
+        assert_eq!(runs[0].run.send, SendCertainty::MayHaveBeenSent);
+        assert!(runs[0].result.is_none() && runs[0].run.result.is_none());
+        assert_eq!(
+            runs[0].run.failure.as_ref().unwrap().code,
+            serde_json::to_value(qwen_audio::ErrorCode::ResponseInvalid)
+                .unwrap()
+                .as_str()
+                .unwrap()
+        );
+        assert!(!f.text.contains(wire_fixture::KEY));
+        assert_eq!(local_records(&f), local);
+        f.reopen_history();
+        h::install_advice(&mut f.app, f.store.clone(), f.wire.clone());
+        let current = HistoryWorker::for_store(f.app.storage.as_ref().unwrap())
+            .unwrap()
+            .load_saved(target.trial_id())
+            .unwrap();
+        assert_eq!(
+            current.trial().match_evidence,
+            target.trial().match_evidence
+        );
+        u::select_saved(&mut f.app, current);
+        click(&mut f, "history-show");
+        assert!(f.text.contains("送信された可能性"));
+        assert!(!f.text.contains(wire_fixture::KEY));
+        h::hide(&mut f.app);
+        let backup = f.root.join("bu13-rejected-response-backup");
+        f.app.export_backup_to(&backup).unwrap();
+        assert_eq!(f.wire.count(), 1);
+        assert_eq!(h::probe(&f.app).posts, Some(0));
+        f.release_owner();
+        let lock = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(f.root.join("data/app.lock"))
+            .unwrap();
+        fs2::FileExt::try_lock_exclusive(&lock).expect("real Storage lock must be released");
+        fs2::FileExt::unlock(&lock).expect("fixture lock probe must release successfully");
+        drop(lock);
+        assert!(inventory(&f.root.join("data")).contains_key(Path::new("app.lock")));
+        for root in [f.root.join("data"), backup] {
+            for (_, bytes) in inventory(&root) {
+                assert!(
+                    !bytes
+                        .windows(wire_fixture::KEY.len())
+                        .any(|w| w == wire_fixture::KEY.as_bytes()),
+                    "synthetic credential sentinel leaked into persistent artifact"
+                );
+            }
+        }
+        assert_eq!(f.wire.count(), 1);
+    }
+}

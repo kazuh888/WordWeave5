@@ -495,7 +495,7 @@ pub(super) struct HistoryJobs {
     expected: Option<Expected>,
     advice: Rc<AdviceConsent>,
     advice_expected: Option<Box<AdviceExpected>>,
-    advice_result: Option<Box<(AdviceRun, Option<AdviceResult>)>>,
+    last_advice: Option<(TrialId, RunId)>,
     advice_error: Option<qwen_audio::ErrorCode>,
     writer_pending: bool,
     deferred_persist: bool,
@@ -634,7 +634,7 @@ impl HistoryJobs {
     pub(super) fn restored(&mut self) {
         self.advice.stop();
         self.advice_expected = None;
-        self.advice_result = None;
+        self.last_advice = None;
         self.advice_error = None;
         self.local = ui::LocalView::default();
         self.saved = None;
@@ -714,6 +714,7 @@ impl WordApp {
         j.page = None;
         j.interrupted = None;
         j.local.issue = None;
+        j.advice_error = None;
         j.expected = None;
         self.spawn_history(work, None)
     }
@@ -741,7 +742,6 @@ impl WordApp {
             connection_generation: j.advice.connection.get(),
             editing: false,
         };
-        j.advice_error = None;
         #[cfg(test)]
         let transport = j.hooks.transport.clone();
         #[cfg(not(test))]
@@ -1174,7 +1174,7 @@ impl HistoryJobs {
                     AdviceFailure::Unconfirmed(_) => "Qwen評価は未送信です。実行記録の確定を確認できません。保存だけ再試行してください。",
                     AdviceFailure::Qwen(code) => {
                         self.advice_error = Some(*code);
-                        qwen_audio::SafeError::new(*code, qwen_audio::SendDisposition::NotSent).message()
+                        "Qwen評価を開始できませんでした。未送信です。"
                     }
                     _ if stop.saved().is_some() => "Qwen評価は未送信です。履歴で中断した実行記録を確認してください。",
                     _ if cancelled => "Qwen評価を取り消しました。未送信です。",
@@ -1217,7 +1217,6 @@ impl HistoryJobs {
                     };
                     *completion = cancelled;
                 }
-                self.advice_error = completion.failure();
                 self.local.issue = completion.storage_error().map(|e| e.kind);
                 let write = Box::new(Write::AdviceTerminal(Box::new(AdviceTerminal {
                     completion: *completion,
@@ -1414,12 +1413,12 @@ impl HistoryJobs {
                     Write::Sending(_) => "Qwen評価の実行記録を確認しました。自動送信は行いません。中断記録を確認してください。",
                     Write::AdviceTerminal(t) => {
                         let run = t.completion.run();
-                        self.advice_result = Some(Box::new((run.clone(), t.completion.result().cloned())));
+                        self.last_advice = Some((run.trial.clone(), run.id.clone()));
                         match run.send {
                             SendCertainty::NotSent => "Qwen評価は未送信です。実行記録を保存しました。",
                             SendCertainty::MayHaveBeenSent => "Qwen評価は送信済みの可能性があります。実行記録を保存しました。",
                             _ if cancelled => "取消し前にQwen評価の保存が確定しました。",
-                            _ => "この試行にQwen評価の結果を保存しました。",
+                            _ => "Qwen評価の結果を保存しました。履歴の詳細で評価先を確認できます。",
                         }
                     }
                     Write::Running(_) => {
@@ -1681,6 +1680,7 @@ impl WordApp {
         }
         if requested {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.hide_unclaimed_advice();
         }
         // The modal replaces render_app and QwenDialog::render. Continue their
         // recorder deadlines and real error handling, without driving send or

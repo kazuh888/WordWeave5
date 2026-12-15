@@ -1086,7 +1086,11 @@ fn qwen_details_start_closed_and_expand_without_changing_confirmed_input() {
         "② 送信内容を確認する",
         "③ 評価結果を確認する",
         "送信する英文：",
-        "確認した内容を送信して評価",
+        if cfg!(feature = "early-trial") {
+            "確認した内容を送信して評価"
+        } else {
+            "保存後、音声履歴の詳細で今回の送信内容を確認してください。"
+        },
         "閉じる",
     ] {
         assert!(
@@ -1194,7 +1198,15 @@ fn qwen_cancel_visibility_and_primary_action_follow_each_phase() {
     let ctx = egui::Context::default();
     for (state, cancel, primary) in [
         ("input", false, "qwen-record"),
-        ("confirm", false, "qwen-send"),
+        (
+            "confirm",
+            false,
+            if cfg!(feature = "early-trial") {
+                "qwen-send"
+            } else {
+                "qwen-close"
+            },
+        ),
         ("running", true, "qwen-cancel"),
         ("result", false, "qwen-restart"),
         ("mismatch", false, "qwen-restart"),
@@ -1255,6 +1267,8 @@ fn qwen_cancel_visibility_and_primary_action_follow_each_phase() {
 }
 
 // QU-AC-017: the fixed close action stays visible; scroll makes send reachable.
+// Legacy unsaved UI is trial-only; normal saved UI is covered by BU01/02/06/07.
+#[cfg(feature = "early-trial")]
 #[test]
 fn qwen_820_by_650_scaled_send_is_reachable_and_close_remains_visible() {
     use eframe::egui::{self, Event, Id, Modifiers, MouseWheelUnit, Rect};
@@ -1371,6 +1385,26 @@ fn settle_reading_frame(ctx: &eframe::egui::Context, dialog: &mut QwenDialog) ->
     text
 }
 
+// Existing result/poll/restart/retirement assertions remain active in normal builds.
+// Only trial builds reach the old UI button; normal setup uses the separately preserved
+// controller API. This helper is never evidence for normal application send permission.
+fn start_controller_display_fixture(ctx: &eframe::egui::Context, dialog: &mut QwenDialog) {
+    #[cfg(feature = "early-trial")]
+    {
+        click_reading_control(ctx, dialog, "qwen-send");
+    }
+    #[cfg(not(feature = "early-trial"))]
+    {
+        let id = dialog.controller.view().preview.as_ref().unwrap().id;
+        super::qwen_reading_ui::c0_qwen_owner_tests::send_controller_fixture(
+            dialog,
+            id,
+            &tokio::runtime::Handle::current(),
+        )
+        .unwrap();
+        let _ = ctx;
+    }
+}
 fn click_reading_control(
     ctx: &eframe::egui::Context,
     dialog: &mut QwenDialog,
@@ -1579,6 +1613,7 @@ fn assert_reading_summaries_closed(text: &str) {
     );
 }
 
+#[cfg(feature = "early-trial")]
 fn focus_reading_control_by_tab(
     ctx: &eframe::egui::Context,
     dialog: &mut QwenDialog,
@@ -1610,6 +1645,7 @@ fn focus_reading_control_by_tab(
     panic!("Tab did not reach {widget_hook}; no request_focus was used");
 }
 
+#[cfg(feature = "early-trial")]
 fn activate_focused_reading_control(
     ctx: &eframe::egui::Context,
     dialog: &mut QwenDialog,
@@ -1633,6 +1669,8 @@ fn activate_focused_reading_control(
 }
 
 // Q3-AC-013/008: real Tab navigation reaches send, summaries, and exit without forced focus.
+// Legacy unsaved UI is trial-only; normal saved UI is covered by BU01/02/06/07.
+#[cfg(feature = "early-trial")]
 #[tokio::test]
 async fn qwen_keyboard_tab_reaches_send_summary_and_close_and_preserves_audio() {
     use eframe::egui::{self, Event, Id, Key, Modifiers, Rect};
@@ -1753,6 +1791,8 @@ fn qwen_auto_confirmation_repeated_render_preserves_snapshot_and_sends_zero() {
 }
 
 // Q3-AC-008: actual pointer activation sends exactly the displayed audio/reference.
+// Legacy unsaved UI is trial-only; normal saved UI is covered by BU01/02/06/07.
+#[cfg(feature = "early-trial")]
 #[tokio::test]
 async fn qwen_auto_confirmation_requires_visible_send_click_and_sends_once() {
     let wire = Wire::new(Reply::Pending);
@@ -1765,7 +1805,7 @@ async fn qwen_auto_confirmation_requires_visible_send_click_and_sends_once() {
     settle_reading_frame(&ctx, &mut d);
     let confirmed = d.controller.view().preview.unwrap();
     assert_eq!(wire.count(), 0);
-    click_reading_control(&ctx, &mut d, "qwen-send");
+    start_controller_display_fixture(&ctx, &mut d);
     tokio::time::timeout(Duration::from_secs(3), wire.started.notified())
         .await
         .unwrap();
@@ -1811,7 +1851,7 @@ async fn qwen_auto_confirmation_audio_replacement_rejects_old_id_and_sends_new_b
         .human_send(old.id, &tokio::runtime::Handle::current())
         .is_err());
     assert_eq!(wire.count(), 0);
-    click_reading_control(&ctx, &mut d, "qwen-send");
+    start_controller_display_fixture(&ctx, &mut d);
     tokio::time::timeout(Duration::from_secs(3), wire.started.notified())
         .await
         .unwrap();
@@ -1833,7 +1873,7 @@ async fn qwen_completed_summaries_expand_without_resend_or_discarding_sent_conte
     });
     settle_reading_frame(&ctx, &mut d);
     let sent = d.controller.view().preview.unwrap();
-    click_reading_control(&ctx, &mut d, "qwen-send");
+    start_controller_display_fixture(&ctx, &mut d);
     settle_evaluation(&mut d).await;
     let result = d.controller.view().result.unwrap();
     let folded = settle_reading_frame(&ctx, &mut d);
@@ -1880,7 +1920,7 @@ async fn qwen_restart_discards_previous_result_and_requires_new_confirmation_id(
     });
     settle_reading_frame(&ctx, &mut d);
     let old = d.controller.view().preview.unwrap();
-    click_reading_control(&ctx, &mut d, "qwen-send");
+    start_controller_display_fixture(&ctx, &mut d);
     settle_evaluation(&mut d).await;
     d.dispatch_frame(&[QwenAction::Restart], &ctx);
     assert_eq!(d.controller.view().phase, ReadingPhase::Input);
@@ -1920,7 +1960,7 @@ async fn qwen_open_summaries_reset_on_completion_and_restart_resend_in_same_cont
     settle_reading_frame(&ctx, &mut d);
     let first = d.controller.view().preview.unwrap();
     for send_index in 0..2 {
-        click_reading_control(&ctx, &mut d, "qwen-send");
+        start_controller_display_fixture(&ctx, &mut d);
         assert_eq!(d.controller.view().phase, ReadingPhase::Running);
         assert_reading_summaries_closed(&settle_reading_frame(&ctx, &mut d));
         let preparation = click_reading_control(&ctx, &mut d, "qwen-preparation-summary");
@@ -1966,7 +2006,18 @@ async fn qwen_running_open_summaries_reset_on_failure_in_same_context() {
         warning: None,
     });
     settle_reading_frame(&ctx, &mut d);
-    click_reading_control(&ctx, &mut d, "qwen-send");
+    #[cfg(not(feature = "early-trial"))]
+    {
+        let id = d.controller.view().preview.unwrap().id;
+        d.dispatch_frame(&[QwenAction::Send(id)], &ctx);
+        assert!(!d.restore_runtime_snapshot().runtime_present);
+        assert_eq!(d.controller.view().phase, ReadingPhase::Confirming);
+        assert_eq!(wire.count(), 0);
+    }
+    start_controller_display_fixture(&ctx, &mut d);
+    let running = settle_reading_frame(&ctx, &mut d);
+    assert_eq!(d.controller.view().phase, ReadingPhase::Running);
+    assert_reading_summaries_closed(&running);
     click_reading_control(&ctx, &mut d, "qwen-preparation-summary");
     let open = click_reading_control(&ctx, &mut d, "qwen-confirmation-summary");
     assert!(open.contains("読む例文（この教材の主な例文）") && open.contains("送信する英文："));
@@ -2029,7 +2080,7 @@ async fn qwen_completed_long_audio_name_wraps_and_keeps_summary_and_close_reacha
     let sent = d.controller.view().preview.unwrap();
     assert_eq!(sent.audio_label, name);
     // Sending still uses the confirmed ID; the geometry under test is the terminal screen.
-    d.dispatch_frame(&[QwenAction::Send(sent.id)], &ctx);
+    start_controller_display_fixture(&ctx, &mut d);
     settle_evaluation(&mut d).await;
     ctx.set_zoom_factor(1.6);
     let size = egui::vec2(820.0, 650.0);
@@ -2199,7 +2250,7 @@ async fn qwen_failed_evaluation_folds_previous_steps_and_never_automatically_ret
             warning: None,
         });
         settle_reading_frame(&ctx, &mut d);
-        click_reading_control(&ctx, &mut d, "qwen-send");
+        start_controller_display_fixture(&ctx, &mut d);
         settle_evaluation(&mut d).await;
         let text = settle_reading_frame(&ctx, &mut d);
         assert_eq!(d.controller.view().phase, ReadingPhase::Failed);
@@ -2366,7 +2417,7 @@ async fn qwen_sent_display_receipt_is_discarded_on_target_change_or_close() {
         });
         settle_reading_frame(&ctx, &mut d);
         let p = d.controller.view().preview.unwrap();
-        d.dispatch_frame(&[QwenAction::Send(p.id)], &ctx);
+        start_controller_display_fixture(&ctx, &mut d);
         tokio::time::timeout(Duration::from_secs(3), wire.started.notified())
             .await
             .unwrap();
@@ -2479,4 +2530,37 @@ async fn qwen_completed_advice_and_close_do_not_mutate_learning_store_or_source_
     assert_eq!(wire.count(), 1);
     drop(app);
     std::fs::remove_dir_all(root).unwrap();
+}
+
+// The normal unpersisted dialog route cannot authorize saved-history evaluation.
+#[cfg(not(feature = "early-trial"))]
+#[test]
+fn bu00_normal_old_dialog_send_and_restart_have_no_direct_runtime_authority() {
+    struct Clean(QwenDialog);
+    impl Drop for Clean {
+        fn drop(&mut self) {
+            self.0.finish_egress_test();
+        }
+    }
+    let wire = Wire::new(Reply::Pending);
+    let mut dialog = Clean(QwenDialog::new(&entry(), Store::configured(), wire.clone()).unwrap());
+    dialog.0.accept_recording(CapturedRecording {
+        wav: audio(),
+        warning: None,
+    });
+    let id = dialog.0.controller.prepare().unwrap().id; // Negative setup: controller preview alone is not SavedTrial consent.
+    let ctx = eframe::egui::Context::default();
+    for _ in 0..3 {
+        dialog.0.dispatch_frame(&[QwenAction::Send(id)], &ctx);
+        assert!(
+            !dialog.0.restore_runtime_snapshot().runtime_present,
+            "normal old Send must not create its independent runtime"
+        );
+        assert_ne!(dialog.0.controller.view().phase, ReadingPhase::Running);
+        assert_eq!(wire.count(), 0);
+    }
+    dialog.0.dispatch_frame(&[QwenAction::Restart], &ctx);
+    assert_eq!(wire.count(), 0);
+    assert!(!dialog.0.restore_runtime_snapshot().runtime_present);
+    assert_eq!(dialog.0.raw_audio.as_deref(), Some(audio().as_slice()));
 }
