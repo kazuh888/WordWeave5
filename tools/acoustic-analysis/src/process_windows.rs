@@ -38,6 +38,15 @@ fn failure(reason: ProcessFailureReason) -> ProcessFailure {
 
 struct Handle(HANDLE);
 
+#[cfg(test)]
+impl Handle {
+    fn borrowed(&self) -> BorrowedHandle<'_> {
+        let Handle(raw) = self;
+        // SAFETY: the owning Handle stays live throughout this shared borrow.
+        unsafe { BorrowedHandle::borrow_raw(raw.0 as _) }
+    }
+}
+
 impl Drop for Handle {
     fn drop(&mut self) {
         // SAFETY: each Handle uniquely owns one valid non-pseudo OS handle.
@@ -68,6 +77,8 @@ struct ChildGuard {
     pid: u32,
     assigned: bool,
     reaped: bool,
+    #[cfg(test)]
+    withhold_first_reap: bool,
 }
 
 impl ChildGuard {
@@ -101,6 +112,12 @@ impl ChildGuard {
             while self.job.active()? != 0 {
                 std::thread::sleep(Duration::from_millis(5));
             }
+        }
+        // Withhold proof once, only after the real wait and Job accounting.
+        // stop() latches the failure even if a later stop succeeds.
+        #[cfg(test)]
+        if std::mem::take(&mut self.withhold_first_reap) {
+            return Err(failure(ProcessFailureReason::Wait));
         }
         self.reaped = true;
         Ok(())
@@ -437,6 +454,8 @@ fn spawn(spec: &ProcessSpec, job: Job) -> Result<ChildGuard, ProcessFailure> {
         pid: process.dwProcessId,
         assigned: true,
         reaped: false,
+        #[cfg(test)]
+        withhold_first_reap: false,
     };
     // Parent copies must close before any reads can reach EOF. Attribute storage
     // is destroyed before either referenced value array goes out of scope.
@@ -581,6 +600,7 @@ pub(super) fn run(
     deadline: Instant,
     cancel: &CancellationToken,
     #[cfg(test)] hook: Option<&dyn Fn(FaultPoint, u32) -> Result<(), ProcessFailure>>,
+    #[cfg(test)] probe: Option<&ProcessProbe<'_>>,
 ) -> Result<ProcessOutput, ProcessFailure> {
     checkpoint(deadline, cancel)?;
     if REAP_FAILED.load(Ordering::SeqCst) {
@@ -598,6 +618,8 @@ pub(super) fn run(
             checkpoint(deadline, cancel)?;
         }};
     }
+    #[cfg(test)]
+    let mut resumed_probe = None;
     let outcome = (|| {
         boundary!(AfterCreate);
         boundary!(BeforeAssign);
@@ -619,11 +641,28 @@ pub(super) fn run(
         if unsafe { ResumeThread(child.thread.0) } != 1 {
             return Err(failure(ProcessFailureReason::Resume));
         }
+        #[cfg(test)]
+        if let Some(probe) = probe {
+            resumed_probe = Some(probe);
+            child.withhold_first_reap = probe.withhold_first_reap;
+            (probe.observe)(ProcPoint::Resumed {
+                process: child.process.borrowed(),
+                job: child.job.handle.borrowed(),
+            });
+        }
         let output = collect(&mut child, limits, deadline, cancel)?;
         boundary!(BeforeCleanup);
         Ok(output)
     })();
     let stopped = child.stop();
+    #[cfg(test)]
+    if let Some(probe) = resumed_probe {
+        (probe.observe)(ProcPoint::Stopped {
+            process: child.process.borrowed(),
+            job: child.job.handle.borrowed(),
+            output: stopped.as_ref().ok().and(outcome.as_ref().ok()),
+        });
+    }
     checkpoint(deadline, cancel)?;
     match outcome {
         Err(error) => Err(error),

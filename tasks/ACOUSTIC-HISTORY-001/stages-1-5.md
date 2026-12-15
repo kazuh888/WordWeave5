@@ -29,7 +29,7 @@
 | [x] **1S 再生終了証拠** | `src/media.rs`, `src/app/qwen_reading_ui.rs`, `src/app/backup_ui.rs` と専用test最大2file。1R所有返却後。M | Speaker停止要求と実解放/完了を分け、close・stop失敗後も同identityの証拠を保持する。世代の異なる再生完了を採用しない。実経路を通す開始/停止/失敗/閉鎖/再開回帰、未知は拒否する負例を通常/early-trialで確認する。 |
 | [x] **1H host全coverageとReady** | `src/app.rs`, `src/app/backup_ui.rs`, `src/app/qwen_reading_ui.rs`, `src/qwen_reading.rs` と設計で特定する媒体境界1file以内。1S後。M | runtime/task、decoder残差、pending/batch/session/ink等の実ownerと未保存内容を網羅し、終了・採用先失効・保全の証拠でReadyを成立させる。未追跡/世代変化/ABA/overflow/未接続を拒否し、観測は非破壊である。C0-01〜05の実host正常Readyと各拒否を独立検証する。 |
 | [x] **2 I3-C backup画面** | `src/app/backup_ui.rs`, `src/app.rs`、必要時新補助 `src/app/history_backup_ui.rs`、専用test最大2file。1H＋既存I3-P後。M | 保存済みsnapshotのexportと未収録範囲を表示する。preview差分確認・適用直前再観測で変化を拒否し、返却された保存値だけをUIへ採用する。v1履歴保持/v2全版union・取消し不変・確認前writer0/engine0/POST0、同期apply前の割込なしをUIからbackendまで確認する。 |
-| [ ] **3 I5残gateとC1** | 解析本体 `tools/acoustic-analysis/src/{praat,process,process_windows}.rs` と既存support/独立試験の必要箇所（最大2file）。C1は1〜2完了後。M、試験だけで足りれば本体dispatchなし | 残gateを既検証/今回実測/非対象に対応付け、起動後取消し・cleanup失敗・wait未確定lease・EXE/script/親dir競合等を既存契約で判定する。資源の実peakと書込bytesを分け、上限/同時1件を維持する。独立runner/Postと保存/backup/process横断C1で阻害指摘を解消する。 |
+| [x] **3 I5残gateとC1** | 解析本体 `tools/acoustic-analysis/src/{praat,process,process_windows}.rs` と既存support/独立試験の必要箇所（最大2file）。C1は1〜2完了後。M、試験だけで足りれば本体dispatchなし | 残gateを既検証/今回実測/非対象に対応付け、起動後取消し・cleanup失敗・wait未確定lease・EXE/script/親dir競合等を既存契約で判定する。資源の実peakと書込bytesを分け、上限/同時1件を維持する。独立runner/Postと保存/backup/process横断C1で阻害指摘を解消する。 |
 | [ ] **4A 保存済み試行と解析job** | 新 `src/audio_history/jobs.rs`、`src/audio_history.rs`, `src/audio_history/results.rs`, `src/app/qwen_reading_ui.rs`、専用test1file。C1後。M | 原音・固定参照を保存してからrun intent→解析を開始する。結果保存失敗から同RunIdの保存だけ再試行し解析回数を増やさない。取消し/終了/遅延結果/再起動Interruptedと、I3境界への実owner登録・未接続拒否を独立fault/mock回帰で検証する。 |
 | [ ] **4B 同試行のQwen評価** | `src/qwen_reading.rs`, `src/audio_history/jobs.rs`, `src/app/qwen_reading_ui.rs`, `src/app/qwen_reading_tests.rs`、必要補助1file。4A後。M | Saved試行の固定音声/参照・接続generation・PreparedIdで毎送信確認とintentを束縛する。ReceivedUnsavedの保存再試行はPOST0、送信後不明は自動再送せず既保存原音/解析を保つ。同意失効・mock POST数・secret sentinel・閉じる/再表示/終了確認・遅延採用五要素を独立回帰する。 |
 | [ ] **5A 履歴詳細と原音再生** | 新 `src/app/audio_history_ui.rs`, `src/app.rs`, `src/app/qwen_reading_ui.rs`、必要表示補助/専用test最大2file。4B＋I7後。M | 保存状態・Run版・欠測/警告・Qwen出所を一覧/詳細へ示す。本人/日時/例文一致の確認を既存比較契約へ接続し、未確認/競合を参考表示に分ける。初回/前回/今回の原音hash・Speaker世代・停止を照合し、1/2件、欠損、失敗後の結果保全を検証する。 |
@@ -58,7 +58,7 @@ Rは全行で固定対象・実在一覧・件数・欠測を変更せず記録�
 ## 検証とチェックポイント
 
 - [ ] 各単位：既存設計の適用範囲と限定deltaを確認→必要な独立設計Pre→独立作者の期待/fixture→本体→固定差分の独立runner/Post。新挙動は可能な範囲で実経路のRED/GREENを残す。既存完成機能の補完試験に偽REDを要求しない。0件・compile失敗・fixture不成立を行動REDに数えない。
-- [ ] 第2〜3段階後C1：I3の原音/metadata保全・復元・旧形式とI5の上限/取消し/回収を独立横断reviewする。保存backendの全再レビューではなく、新境界と既存証拠の接合を確認する。
+- [x] 第2〜3段階後C1：I3の原音/metadata保全・復元・旧形式とI5の上限/取消し/回収を独立横断reviewする。保存backendの全再レビューではなく、新境界と既存証拠の接合を確認する。
 - [ ] 第4段階後：保存→解析→Qwen mock→保存再試行→再表示とI3 Readyの縦断回帰を実施する。第5段階後はその保存結果→同条件系列→表/グラフ/再生を同じ隔離fixtureで確認する。
 - [ ] 最終対象を固定し `cargo test --all-targets --locked` と `cargo build --release --locked --bin wordweave5` を新規実行する。root/変更crateのfmt、`git diff --check`、release EXE hash、source/test/EXE対応、失敗/ignored/filteredを記録する。中間ではfocused検証を基本とし、変更がない合格suiteを単位ごとに反復しない。
 - [ ] 独立crateはroot試験に含まれない。既存I10の `tools/acoustic-analysis`、`tools/practice-history`、`tools/qwen-audio` の対象検証・core-only・release要件を接合し、Praat有効構成、通常/early-trialの影響回帰を保持する。具体コマンド/filterは現manifestと一覧で固定する。共有媒体consumerを変えるため単独hostの回帰は第6以降の機能開発とは別に必要である。

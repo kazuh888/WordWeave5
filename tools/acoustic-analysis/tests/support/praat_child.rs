@@ -95,6 +95,10 @@ fn main() {
             let inherited = unsafe { SetEvent(HANDLE(handle)) }.is_ok();
             print!("{}", if inherited { "inherited" } else { "blocked" });
         }
+        #[cfg(windows)]
+        "stage3-memory-tree" => stage3_memory_tree(&root, args[2].to_str().unwrap() == "pair"),
+        #[cfg(windows)]
+        "stage3-memory-grandchild" => stage3_memory_grandchild(&root),
         _ => panic!("unknown synthetic fixture mode"),
     }
 }
@@ -266,4 +270,133 @@ fn emit(mut stream: impl Write, count: usize, value: u8) {
 fn bounded_sleep() {
     // Second safety net if both supervisor and test watchdog disappear.
     thread::sleep(Duration::from_secs(15));
+}
+
+#[cfg(windows)]
+fn stage3_memory_grandchild(root: &std::path::Path) {
+    const BYTES: usize = 18 * 1024 * 1024;
+    atomic_notice(&root.join("requested.notice"), b"18874368").unwrap();
+    let mut allocation = Vec::<u8>::new();
+    if allocation.try_reserve_exact(BYTES).is_err() {
+        atomic_notice(&root.join("denied.notice"), b"18874368").unwrap();
+        eprint!("Error: Out of memory: stage3 synthetic allocation denied");
+        return;
+    }
+    allocation.resize(BYTES, 0x5a); // Writes every byte, including every page.
+    assert!(allocation.iter().all(|byte| *byte == 0x5a));
+    atomic_notice(&root.join("held.notice"), b"18874368").unwrap();
+    let until = Instant::now() + Duration::from_secs(8);
+    while !root.join("release.notice").exists() {
+        assert!(Instant::now() < until, "fixture release deadline");
+        std::hint::black_box(&allocation);
+        thread::sleep(Duration::from_millis(5));
+    }
+    std::hint::black_box(&allocation);
+    drop(allocation);
+    atomic_notice(&root.join("released.notice"), b"18874368").unwrap();
+}
+
+#[cfg(windows)]
+fn stage3_memory_tree(root: &std::path::Path, pair: bool) {
+    use std::os::windows::{io::AsRawHandle, process::CommandExt};
+    use windows::Win32::{
+        Foundation::{HANDLE, WAIT_TIMEOUT},
+        System::Threading::WaitForSingleObject,
+    };
+    struct OwnedChild(std::process::Child);
+    impl Drop for OwnedChild {
+        fn drop(&mut self) {
+            if !matches!(self.0.try_wait(), Ok(Some(_))) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+    }
+    fn spawn(root: &std::path::Path) -> OwnedChild {
+        fs::create_dir(root).unwrap();
+        let child = Command::new(env::current_exe().unwrap())
+            .arg("stage3-memory-grandchild")
+            .arg(root)
+            .stdin(Stdio::null())
+            .stdout(Stdio::inherit())
+            .stderr(Stdio::inherit())
+            .creation_flags(windows::Win32::System::Threading::CREATE_NO_WINDOW.0)
+            .spawn()
+            .unwrap();
+        let identity = process_identity(HANDLE(child.as_raw_handle() as isize)).unwrap();
+        atomic_notice(
+            &root.join("identity.notice"),
+            format!("{}\t{}", identity.0, identity.1).as_bytes(),
+        )
+        .unwrap();
+        OwnedChild(child)
+    }
+    fn wait_attempt(root: &std::path::Path, child: &mut OwnedChild, until: Instant) -> bool {
+        loop {
+            if root.join("held.notice").exists() {
+                return true;
+            }
+            if root.join("denied.notice").exists() {
+                return false;
+            }
+            let status = child.0.try_wait().unwrap();
+            assert!(
+                status.is_none(),
+                "fixture exited before allocation evidence: root={root:?} status={status:?}"
+            );
+            assert!(Instant::now() < until, "fixture allocation deadline");
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+    fn wait_exit(child: &mut OwnedChild, until: Instant) {
+        loop {
+            if let Some(status) = child.0.try_wait().unwrap() {
+                assert!(status.success(), "fixture child exit failed: {status:?}");
+                return;
+            }
+            assert!(Instant::now() < until, "fixture child exit deadline");
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+    let until = Instant::now() + Duration::from_secs(8);
+    let one = root.join("one");
+    let mut first = spawn(&one);
+    assert!(
+        wait_attempt(&one, &mut first, until),
+        "fixture first individual allocation denied"
+    );
+    if pair {
+        assert_eq!(
+            unsafe { WaitForSingleObject(HANDLE(first.0.as_raw_handle() as isize), 0) },
+            WAIT_TIMEOUT
+        );
+        let two = root.join("two");
+        let mut second = spawn(&two);
+        let allowed = wait_attempt(&two, &mut second, until);
+        assert_eq!(
+            unsafe { WaitForSingleObject(HANDLE(first.0.as_raw_handle() as isize), 0) },
+            WAIT_TIMEOUT
+        );
+        assert!(!one.join("released.notice").exists());
+        atomic_notice(
+            &root.join(if allowed {
+                "simultaneous-success.notice"
+            } else {
+                "aggregate-denied.notice"
+            }),
+            b"first allocation still held",
+        )
+        .unwrap();
+        if allowed {
+            atomic_notice(&two.join("release.notice"), b"release").unwrap();
+        }
+        wait_exit(&mut second, until);
+    }
+    atomic_notice(&one.join("release.notice"), b"release").unwrap();
+    wait_exit(&mut first, until);
+    atomic_notice(
+        &root.join("tree-complete.notice"),
+        b"all owned children joined",
+    )
+    .unwrap();
 }

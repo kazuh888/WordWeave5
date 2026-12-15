@@ -1,5 +1,7 @@
 //! Private bounded child-process interface; never exposes diagnostic bytes on error.
 
+#[cfg(all(test, windows))]
+use std::os::windows::io::BorrowedHandle;
 use std::{ffi::OsString, path::PathBuf, time::Instant};
 use tokio_util::sync::CancellationToken;
 
@@ -93,6 +95,8 @@ pub(crate) fn supervise(
             cancel,
             #[cfg(test)]
             None,
+            #[cfg(test)]
+            None,
         )
     }
     #[cfg(not(windows))]
@@ -103,6 +107,37 @@ pub(crate) fn supervise(
             reason: ProcessFailureReason::Setup,
         })
     }
+}
+
+#[cfg(all(test, windows))]
+pub(crate) enum ProcPoint<'a> {
+    Resumed {
+        process: BorrowedHandle<'a>,
+        job: BorrowedHandle<'a>,
+    },
+    Stopped {
+        process: BorrowedHandle<'a>,
+        job: BorrowedHandle<'a>,
+        output: Option<&'a ProcessOutput>,
+    },
+}
+
+#[cfg(all(test, windows))]
+pub(crate) struct ProcessProbe<'a> {
+    pub(crate) observe: &'a dyn Fn(ProcPoint<'_>),
+    pub(crate) withhold_first_reap: bool,
+}
+
+#[cfg(all(test, windows))]
+pub(crate) fn supervise_observed(
+    spec: &ProcessSpec,
+    limits: &ProcessLimits,
+    deadline: Instant,
+    cancel: &CancellationToken,
+    probe: &ProcessProbe<'_>,
+) -> Result<ProcessOutput, ProcessFailure> {
+    checkpoint(deadline, cancel)?;
+    platform::run(spec, limits, deadline, cancel, None, Some(probe))
 }
 
 #[cfg(test)]
@@ -126,7 +161,7 @@ pub(crate) fn supervise_with_hook(
     checkpoint(deadline, cancel)?;
     #[cfg(windows)]
     {
-        platform::run(spec, limits, deadline, cancel, Some(hook))
+        platform::run(spec, limits, deadline, cancel, Some(hook), None)
     }
     #[cfg(not(windows))]
     {

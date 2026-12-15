@@ -38,6 +38,21 @@ pub(crate) enum WavTestPoint {
 #[cfg(all(test, windows))]
 type WavHook<'a> = dyn Fn(WavTestPoint, &std::path::Path) -> Result<(), AnalysisError> + 'a;
 
+#[cfg(all(test, windows))]
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum HashPoint {
+    InitialExe,
+    LaunchExe,
+    Script,
+}
+
+#[cfg(all(test, windows))]
+pub(crate) struct PraatProbe<'a> {
+    pub(crate) wav: Option<&'a WavHook<'a>>,
+    pub(crate) hash: &'a dyn Fn(HashPoint),
+    pub(crate) process: Option<&'a crate::process::ProcessProbe<'a>>,
+}
+
 static CLEANUP_WARNING: AtomicBool = AtomicBool::new(false);
 fn error(kind: AnalysisErrorKind) -> AnalysisError {
     AnalysisError { kind }
@@ -62,9 +77,42 @@ impl PraatBackend {
         cancel: &CancellationToken,
         hook: &WavHook<'_>,
     ) -> Result<PitchTrack, AnalysisError> {
+        self.extract_with_probe(
+            pcm,
+            profile,
+            deadline,
+            cancel,
+            &PraatProbe {
+                wav: Some(hook),
+                hash: &|_| {},
+                process: None,
+            },
+        )
+    }
+
+    #[cfg(all(test, windows))]
+    pub(crate) fn extract_with_probe(
+        &self,
+        pcm: MonoPcm<'_>,
+        profile: &PitchProfile,
+        deadline: Instant,
+        cancel: &CancellationToken,
+        probe: &PraatProbe<'_>,
+    ) -> Result<PitchTrack, AnalysisError> {
         checkpoint(deadline, cancel)?;
         self.inner
-            .extract(pcm, profile, deadline, cancel, Some(hook))
+            .extract(pcm, profile, deadline, cancel, Some(probe))
+    }
+
+    #[cfg(all(test, windows))]
+    pub(crate) fn new_with_probe(
+        config: PraatConfig,
+        deadline: Instant,
+        cancel: &CancellationToken,
+        probe: &PraatProbe<'_>,
+    ) -> Result<Self, AnalysisError> {
+        checkpoint(deadline, cancel)?;
+        platform::Backend::new(config, deadline, cancel, Some(probe)).map(|inner| Self { inner })
     }
 
     pub fn new(
@@ -75,7 +123,14 @@ impl PraatBackend {
         checkpoint(deadline, cancel)?;
         #[cfg(windows)]
         {
-            platform::Backend::new(config, deadline, cancel).map(|inner| Self { inner })
+            platform::Backend::new(
+                config,
+                deadline,
+                cancel,
+                #[cfg(test)]
+                None,
+            )
+            .map(|inner| Self { inner })
         }
         #[cfg(not(windows))]
         {
@@ -244,6 +299,14 @@ mod platform {
             && a.nFileIndexHigh == b.nFileIndexHigh
             && a.nFileIndexLow == b.nFileIndexLow)
     }
+    #[cfg(test)]
+    fn observe_hash(probe: Option<&PraatProbe<'_>>, point: HashPoint) -> Result<(), AnalysisError> {
+        if let Some(probe) = probe {
+            (probe.hash)(point);
+        }
+        Ok(())
+    }
+
     fn hash(
         file: &File,
         size: u64,
@@ -479,6 +542,7 @@ mod platform {
             config: PraatConfig,
             deadline: Instant,
             cancel: &CancellationToken,
+            #[cfg(test)] probe: Option<&PraatProbe<'_>>,
         ) -> Result<Self, AnalysisError> {
             let _lease = Lease::claim()?;
             if !config.executable.is_absolute() || !config.work_root.is_absolute() {
@@ -497,7 +561,7 @@ mod platform {
                 deadline,
                 cancel,
                 #[cfg(test)]
-                None,
+                Some(&|| observe_hash(probe, HashPoint::InitialExe)),
             )?;
             if format!("{:x}", Sha256::digest(SCRIPT)) != SCRIPT_HASH {
                 return Err(unavailable(()));
@@ -519,6 +583,8 @@ mod platform {
                     work.path(),
                     deadline,
                     cancel,
+                    #[cfg(test)]
+                    probe,
                 )?;
                 if output.stdout != b"Praat 7.0.02 (August 26 2026)\n"
                     && output.stdout != b"Praat 7.0.02 (August 26 2026)\r\n"
@@ -536,6 +602,7 @@ mod platform {
             cwd: &Path,
             deadline: Instant,
             cancel: &CancellationToken,
+            #[cfg(test)] probe: Option<&PraatProbe<'_>>,
         ) -> Result<ProcessOutput, AnalysisError> {
             let _parents = pin_directories(
                 self.config
@@ -556,10 +623,24 @@ mod platform {
                 deadline,
                 cancel,
                 #[cfg(test)]
-                None,
+                Some(&|| observe_hash(probe, HashPoint::LaunchExe)),
             )?;
             checkpoint(deadline, cancel)?;
-            let result = process::supervise(
+            #[cfg(not(test))]
+            use process::supervise;
+            #[cfg(test)]
+            let supervise = |spec: &ProcessSpec,
+                             limits: &ProcessLimits,
+                             deadline,
+                             cancel: &CancellationToken| {
+                match probe.and_then(|probe| probe.process) {
+                    Some(observer) => {
+                        process::supervise_observed(spec, limits, deadline, cancel, observer)
+                    }
+                    None => process::supervise(spec, limits, deadline, cancel),
+                }
+            };
+            let result = supervise(
                 &ProcessSpec {
                     executable: self.config.executable.clone(),
                     args,
@@ -584,9 +665,11 @@ mod platform {
             profile: &PitchProfile,
             deadline: Instant,
             cancel: &CancellationToken,
-            #[cfg(test)] hook: Option<&WavHook<'_>>,
+            #[cfg(test)] probe: Option<&PraatProbe<'_>>,
         ) -> Result<PitchTrack, AnalysisError> {
             let _lease = Lease::claim()?;
+            #[cfg(test)]
+            let hook = probe.and_then(|probe| probe.wav);
             if *profile != AnalysisProfile::v1().pitch {
                 return Err(error(AnalysisErrorKind::UnsupportedProfile));
             }
@@ -682,7 +765,7 @@ mod platform {
                     deadline,
                     cancel,
                     #[cfg(test)]
-                    None,
+                    Some(&|| observe_hash(probe, HashPoint::Script)),
                 )?;
                 work.pins.push(script_pin);
                 wav_boundary!(WavTestPoint::BeforeAnalysisRun, &wav_path);
@@ -698,6 +781,8 @@ mod platform {
                     work.path(),
                     deadline,
                     cancel,
+                    #[cfg(test)]
+                    probe,
                 )?;
                 let track = parse_pitch(
                     &output.stdout,
