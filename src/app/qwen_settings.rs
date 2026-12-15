@@ -195,6 +195,7 @@ mod early_trial_startup_tests {
     }
 }
 
+use super::backup_ui::RestoreRuntimeEvidence;
 use super::{controls::UiControls as _, settings_ui::SettingsSection, ux, Page, WordApp};
 use eframe::egui;
 #[cfg(not(test))]
@@ -203,6 +204,7 @@ use qwen_audio::{
     ApiHost, ApiKey, Connection, CredentialStore, ErrorCode, ProbeError, ProbeSuccess,
     ProbeTransport, Region, ReqwestProbeTransport, SafeError, SendDisposition,
 };
+use std::rc::Rc;
 use std::sync::{mpsc, Arc};
 use tokio_util::sync::CancellationToken;
 use wordweave5::qwen_reading::WORDWEAVE_QWEN_CREDENTIAL_TARGET;
@@ -313,6 +315,9 @@ pub(super) fn default_store() -> Arc<dyn CredentialStore> {
 }
 
 pub(super) struct QwenConnectionEditor {
+    runtime_evidence: Rc<RestoreRuntimeEvidence>,
+    bound: bool,
+    probe_started: bool,
     store: Arc<dyn CredentialStore>,
     baseline: Option<Connection>,
     pub region: Region,
@@ -332,6 +337,33 @@ pub(super) struct QwenConnectionEditor {
 }
 
 impl QwenConnectionEditor {
+    pub(super) fn bind_runtime_evidence(&mut self, evidence: Rc<RestoreRuntimeEvidence>) {
+        if self.bound && Rc::ptr_eq(&self.runtime_evidence, &evidence) {
+            return;
+        }
+        if self.bound
+            || self.probe_started
+            || self.probe_job.is_some()
+            || self.probe_state == ProbeState::Running
+        {
+            self.runtime_evidence.mark_lost();
+            evidence.mark_lost();
+            return;
+        }
+        self.runtime_evidence = evidence;
+        self.bound = true;
+        self.runtime_evidence.host_transition();
+    }
+    fn probe_consistent(&self) -> bool {
+        (self.probe_state == ProbeState::Running) == self.probe_job.is_some()
+            && self
+                .probe_job
+                .as_ref()
+                .is_none_or(|job| job.revision == self.revision && self.probe_started)
+    }
+    pub(super) fn runtime_evidence_matches(&self, evidence: &Rc<RestoreRuntimeEvidence>) -> bool {
+        self.bound && Rc::ptr_eq(&self.runtime_evidence, evidence) && self.probe_consistent()
+    }
     pub fn new(store: Arc<dyn CredentialStore>) -> Result<Self, SafeError> {
         let baseline = store.load()?;
         let region = baseline
@@ -342,6 +374,9 @@ impl QwenConnectionEditor {
             .map(|c| c.host().as_str().to_owned())
             .unwrap_or_default();
         Ok(Self {
+            runtime_evidence: Rc::new(RestoreRuntimeEvidence::new_qwen_scope()),
+            bound: false,
+            probe_started: false,
             store,
             baseline,
             region,
@@ -425,7 +460,11 @@ impl QwenConnectionEditor {
             .map(|c| (c.host().region(), c.host().as_str().to_owned())))
     }
     pub fn invalidate_probe(&mut self) {
+        if !self.probe_consistent() {
+            self.runtime_evidence.mark_lost();
+        }
         if let Some(job) = self.probe_job.take() {
+            self.runtime_evidence.host_transition();
             job.cancel.cancel();
         }
         self.revision = self.revision.wrapping_add(1);
@@ -476,25 +515,25 @@ impl QwenConnectionEditor {
         let (sender, receiver) = mpsc::channel();
         let repaint = ctx.clone();
         // The worker owns its runtime. Neither polling nor dropping the editor joins it.
-        let spawn = std::thread::Builder::new()
-            .name("qwen-connection-probe".into())
-            .spawn(move || {
-                let result = match tokio::runtime::Builder::new_current_thread()
-                    .enable_all()
-                    .build()
-                {
-                    Ok(runtime) => runtime.block_on(qwen_audio::probe_connection(
-                        connection,
-                        transport,
-                        worker_cancel,
-                    )),
-                    Err(_) => Err(ProbeError::Network),
-                };
-                let _ = sender.send(result);
-                repaint.request_repaint();
-            });
+        let spawn = self.runtime_evidence.spawn_host_worker(move || {
+            let result = match tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            {
+                Ok(runtime) => runtime.block_on(qwen_audio::probe_connection(
+                    connection,
+                    transport,
+                    worker_cancel,
+                )),
+                Err(_) => Err(ProbeError::Network),
+            };
+            let _ = sender.send(result);
+            repaint.request_repaint();
+        });
         match spawn {
             Ok(_) => {
+                self.probe_started = true;
+                self.runtime_evidence.host_transition();
                 self.probe_job = Some(ProbeJob {
                     revision: self.revision,
                     cancel,
@@ -519,7 +558,11 @@ impl QwenConnectionEditor {
                 Err(mpsc::TryRecvError::Empty) => None,
             });
         if let Some((revision, result)) = result {
+            if !self.probe_consistent() {
+                self.runtime_evidence.mark_lost();
+            }
             self.probe_job = None;
+            self.runtime_evidence.host_transition();
             if revision == self.revision && self.probe_state == ProbeState::Running {
                 self.probe_state = ProbeState::Completed(result);
             }
@@ -751,7 +794,10 @@ impl WordApp {
                 None => QwenConnectionEditor::new(self.qwen_store.clone()),
             };
             match editor {
-                Ok(editor) => self.qwen_settings = Some(editor),
+                Ok(mut editor) => {
+                    editor.bind_runtime_evidence(self.restore_runtime_evidence.clone());
+                    self.qwen_settings = Some(editor);
+                }
                 Err(error) => self.qwen_summary = Some(Err(error)),
             }
         }
@@ -760,6 +806,10 @@ impl WordApp {
     }
     pub(super) fn finish_qwen_settings(&mut self) {
         if let Some(editor) = self.qwen_settings.take() {
+            if !editor.runtime_evidence_matches(&self.restore_runtime_evidence) {
+                self.restore_runtime_evidence.mark_lost();
+            }
+            self.restore_runtime_evidence.host_transition();
             self.qwen_summary = Some(editor.summary());
             self.qwen_settings_focus = true;
             if editor.saved {

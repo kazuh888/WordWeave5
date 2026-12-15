@@ -161,13 +161,198 @@ fn resolve_volta_launcher(
     Err("Volta用のcodex.cmdを確認しましたが、同じフォルダー・起動時PATH・システムPATH・ユーザーPATHにvolta.exeが見つかりません。Volta本体のインストール先とPATHの設定を確認してください。".into())
 }
 
+/// Stop evidence for one synchronous host operation. Only the host collector
+/// polls it, independently of the worker's own JoinHandle and result channel.
+#[derive(Clone, Default)]
+pub struct CodexWorkerWitness(Arc<std::sync::Mutex<WorkerState>>);
+
+#[derive(Default)]
+struct WorkerState {
+    started: bool,
+    returned: bool,
+    lost: bool,
+    children: usize,
+    readers: Vec<std::thread::JoinHandle<()>>,
+    #[cfg(test)]
+    fail_wait: bool,
+    #[cfg(test)]
+    fail_stdout_spawn: bool,
+    #[cfg(test)]
+    hold_reader: [Option<mpsc::Receiver<()>>; 2],
+}
+
+thread_local! {
+    static ACTIVE_WORKER: std::cell::RefCell<Option<CodexWorkerWitness>> = const { std::cell::RefCell::new(None) };
+}
+
+struct WorkerScope;
+impl Drop for WorkerScope {
+    fn drop(&mut self) {
+        if let Some(witness) = ACTIVE_WORKER.take() {
+            if let Ok(mut state) = witness.0.lock() {
+                state.returned = true;
+                state.lost |= std::thread::panicking();
+            }
+        }
+    }
+}
+
+impl CodexWorkerWitness {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// One use only. Nested scopes cannot safely attribute children.
+    pub fn run_tracked(&self, work: impl FnOnce()) {
+        if let Some(active) = ACTIVE_WORKER.with_borrow(Clone::clone) {
+            active.lose();
+            self.lose();
+            return;
+        }
+        {
+            let Ok(mut state) = self.0.lock() else { return };
+            if state.started || state.lost {
+                state.lost = true;
+                return;
+            }
+            state.started = true;
+        }
+        ACTIVE_WORKER.set(Some(self.clone()));
+        let _scope = WorkerScope;
+        work();
+    }
+
+    fn lose(&self) {
+        if let Ok(mut state) = self.0.lock() {
+            state.lost = true;
+        }
+    }
+
+    pub fn poll_stopped(&self) -> Option<bool> {
+        let mut state = match self.0.try_lock() {
+            Ok(state) => state,
+            Err(std::sync::TryLockError::WouldBlock) => return Some(false),
+            Err(std::sync::TryLockError::Poisoned(_)) => return None,
+        };
+        if state.returned && state.children != 0 {
+            state.lost = true;
+        }
+        let mut i = 0;
+        while i < state.readers.len() {
+            if state.readers[i].is_finished() {
+                let handle = state.readers.swap_remove(i);
+                state.lost |= handle.join().is_err();
+            } else {
+                i += 1;
+            }
+        }
+        (!state.lost).then_some(state.returned && state.readers.is_empty())
+    }
+
+    #[cfg(test)]
+    fn test_fail_wait(&self, fail: bool) {
+        self.0.lock().unwrap().fail_wait = fail;
+    }
+    #[cfg(test)]
+    fn test_fail_stdout_spawn(&self, fail: bool) {
+        self.0.lock().unwrap().fail_stdout_spawn = fail;
+    }
+    #[cfg(test)]
+    fn test_hold_reader(&self, stderr: bool, release: mpsc::Receiver<()>) {
+        self.0.lock().unwrap().hold_reader[stderr as usize] = Some(release);
+    }
+}
+
+// Keep the wait obligation with the exact child even on partial construction.
+struct ServerChild {
+    child: Child,
+    witness: Option<CodexWorkerWitness>,
+}
+impl ServerChild {
+    fn new(child: Child) -> Self {
+        let witness = ACTIVE_WORKER.with_borrow(Clone::clone);
+        if let Some(w) = &witness {
+            if let Ok(mut state) = w.0.lock() {
+                if let Some(next) = state.children.checked_add(1) {
+                    state.children = next;
+                } else {
+                    state.lost = true;
+                }
+            }
+        }
+        Self { child, witness }
+    }
+
+    fn start_reader(
+        &self,
+        stderr: bool,
+        read: impl FnOnce() + Send + 'static,
+    ) -> Result<(), String> {
+        #[cfg(test)]
+        let hold = if let Some(w) = &self.witness {
+            let mut state = w.0.lock().unwrap();
+            if !stderr && state.fail_stdout_spawn {
+                return Err("injected stdout reader spawn failure".into());
+            }
+            state.hold_reader[stderr as usize].take()
+        } else {
+            None
+        };
+        let reader = std::thread::Builder::new()
+            .name(
+                if stderr {
+                    "codex-stderr"
+                } else {
+                    "codex-stdout"
+                }
+                .into(),
+            )
+            .spawn(move || {
+                read();
+                #[cfg(test)]
+                if let Some(release) = hold {
+                    let _ = release.recv_timeout(Duration::from_secs(5));
+                }
+            })
+            .map_err(|_| "Codexの出力読み取りを開始できません。")?;
+        if let Some(w) = &self.witness {
+            w.0.lock()
+                .map_err(|_| "Codexの終了確認を記録できません。")?
+                .readers
+                .push(reader);
+        }
+        Ok(())
+    }
+}
+impl Drop for ServerChild {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let waited = self.child.wait();
+        if let Some(w) = &self.witness {
+            if let Ok(mut state) = w.0.lock() {
+                #[cfg(test)]
+                let waited = if state.fail_wait {
+                    Err(std::io::Error::other("injected wait failure"))
+                } else {
+                    waited
+                };
+                if waited.is_ok() && state.children != 0 {
+                    state.children -= 1;
+                } else {
+                    state.lost = true;
+                }
+            }
+        }
+    }
+}
+
 struct Server {
     trace: Trace,
     operation: Operation,
     diagnostic_stage: Stage,
     stage: &'static str,
     stderr_done: mpsc::Receiver<()>,
-    child: Child,
+    child: ServerChild,
     input: Option<ChildStdin>,
     rx: mpsc::Receiver<Result<Value, String>>,
     cancel: Arc<AtomicBool>,
@@ -197,8 +382,6 @@ impl Drop for Server {
     fn drop(&mut self) {
         self.trace.note("cleanup: 通信を閉じて子プロセスを回収");
         self.input.take();
-        let _ = self.child.kill();
-        let _ = self.child.wait();
     }
 }
 impl Server {
@@ -299,19 +482,33 @@ impl Server {
             use std::os::windows::process::CommandExt;
             cmd.creation_flags(0x08000000);
         }
-        let mut child = cmd
+        #[cfg(test)]
+        if exe == std::env::current_exe().expect("current lib test executable") {
+            // Validate the final command before a test executable can recurse.
+            assert_eq!(cmd.get_program(), exe.as_os_str());
+            assert!(
+                cmd.get_args().eq([std::ffi::OsStr::new("app-server")]),
+                "self-test child must receive only the zero-match app-server filter"
+            );
+        }
+        let child = cmd
             .spawn()
             .map_err(|e| {
                 trace.note(&format!("spawn失敗: OS {:?}", e.raw_os_error()));
                 format!("codex app-serverを起動できません（OSエラー {:?}）。設定の診断情報を確認してください。", e.raw_os_error())
             })?;
+        let mut child = ServerChild::new(child);
         trace.note("spawn成功（Codex初期化の成功ではない）");
-        let input = child.stdin.take();
-        let output = child.stdout.take().ok_or("Codex stdoutがありません。")?;
+        let input = child.child.stdin.take();
+        let output = child
+            .child
+            .stdout
+            .take()
+            .ok_or("Codex stdoutがありません。")?;
         let (stderr_tx, stderr_done) = mpsc::channel();
-        if let Some(stderr) = child.stderr.take() {
+        if let Some(stderr) = child.child.stderr.take() {
             let stderr_trace = trace.clone();
-            std::thread::spawn(move || {
+            child.start_reader(true, move || {
                 let mut reader = BufReader::new(stderr);
                 loop {
                     let mut bytes = Vec::new();
@@ -325,10 +522,10 @@ impl Server {
                     }
                 }
                 let _ = stderr_tx.send(());
-            });
+            })?;
         }
         let (tx, rx) = mpsc::sync_channel(128);
-        std::thread::spawn(move || {
+        child.start_reader(false, move || {
             let mut reader = BufReader::new(output);
             loop {
                 let mut bytes = Vec::new();
@@ -350,7 +547,7 @@ impl Server {
                     break;
                 }
             }
-        });
+        })?;
         Ok(Self {
             trace,
             operation: operation.clone(),
@@ -451,7 +648,7 @@ impl Server {
                         .fail(self.diagnostic_stage, ErrorClass::Unavailable);
                     let _ = self.stderr_done.recv_timeout(Duration::from_millis(200));
                     let status = match wait_for_exit(
-                        &mut self.child,
+                        &mut self.child.child,
                         Duration::from_secs(2),
                         &self.cancel,
                     ) {
@@ -1136,5 +1333,172 @@ mod tests {
     fn failed_turn_does_not_register_partial_output() {
         let mut o = Output::default();
         assert!(o.event(&json!({"method":"turn/completed","params":{"threadId":"t","turn":{"id":"u","status":"failed","error":"limit"}}}),"t","u").is_err());
+    }
+
+    mod hw_lifetime_tests {
+        use super::*;
+
+        struct LocalServerFixture {
+            dir: PathBuf,
+            exe: PathBuf,
+        }
+        impl LocalServerFixture {
+            fn new() -> Self {
+                static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                let dir = std::env::temp_dir().join(format!(
+                    "ww-hw-server-{}-{}-{}",
+                    std::process::id(),
+                    chrono::Utc::now().timestamp_nanos_opt().unwrap(),
+                    NEXT.fetch_add(1, Ordering::Relaxed)
+                ));
+                let exe = std::env::current_exe().unwrap();
+                assert!(exe.is_absolute() && exe.is_file());
+                // Listing never executes tests, including a future matching test.
+                static CHECKED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+                CHECKED.get_or_init(|| {
+                    let mut list = Command::new(&exe);
+                    list.args(["app-server", "--list"]);
+                    #[cfg(windows)]
+                    {
+                        use std::os::windows::process::CommandExt;
+                        list.creation_flags(0x08000000);
+                    }
+                    let output = list
+                        .output()
+                        .expect("list this build's lib test executable");
+                    assert!(output.status.success(), "test harness list failed");
+                    assert!(output.stderr.is_empty(), "unexpected list diagnostic");
+                    assert_eq!(
+                        std::str::from_utf8(&output.stdout).unwrap().trim(),
+                        "0 tests, 0 benchmarks",
+                        "app-server must never select a test or recurse"
+                    );
+                });
+                std::fs::create_dir(&dir).unwrap();
+                Self { dir, exe }
+            }
+            fn start(&self) -> Result<Server, String> {
+                Server::start(
+                    &self.exe,
+                    &self.dir,
+                    Arc::new(AtomicBool::new(false)),
+                    &Operation::begin(EntryPoint::Codex),
+                )
+            }
+        }
+        impl Drop for LocalServerFixture {
+            fn drop(&mut self) {
+                std::fs::remove_dir_all(&self.dir).unwrap();
+            }
+        }
+        fn stopped(w: &CodexWorkerWitness) {
+            let until = Instant::now() + Duration::from_secs(3);
+            loop {
+                match w.poll_stopped() {
+                    Some(true) => break,
+                    Some(false) => {
+                        assert!(Instant::now() < until);
+                        std::thread::yield_now();
+                    }
+                    None => panic!("known local server lost completion evidence"),
+                }
+            }
+        }
+
+        #[test]
+        fn hw_wait_failure_is_sticky_after_real_child_cleanup_and_unrelated_success() {
+            let f = LocalServerFixture::new();
+            let w = CodexWorkerWitness::new();
+            w.test_fail_wait(true);
+            w.run_tracked(|| drop(f.start().unwrap()));
+            assert_eq!(w.poll_stopped(), None);
+            let other = CodexWorkerWitness::new();
+            other.run_tracked(|| drop(f.start().unwrap()));
+            stopped(&other);
+            assert_eq!(w.poll_stopped(), None);
+        }
+
+        #[test]
+        fn hw_both_real_readers_must_finish_after_wait_and_scope_return() {
+            for first_stderr in [false, true] {
+                let f = LocalServerFixture::new();
+                let w = CodexWorkerWitness::new();
+                let (out_tx, out_rx) = mpsc::channel();
+                let (err_tx, err_rx) = mpsc::channel();
+                w.test_hold_reader(false, out_rx);
+                w.test_hold_reader(true, err_rx);
+                w.run_tracked(|| drop(f.start().unwrap()));
+                assert_eq!(w.poll_stopped(), Some(false));
+                let (first, second) = if first_stderr {
+                    (err_tx, out_tx)
+                } else {
+                    (out_tx, err_tx)
+                };
+                first.send(()).unwrap();
+                assert_eq!(w.poll_stopped(), Some(false));
+                second.send(()).unwrap();
+                stopped(&w);
+            }
+        }
+
+        #[test]
+        fn hw_stdout_spawn_failure_still_waits_for_started_stderr_reader() {
+            let f = LocalServerFixture::new();
+            let w = CodexWorkerWitness::new();
+            let (release, held) = mpsc::channel();
+            w.test_fail_stdout_spawn(true);
+            w.test_hold_reader(true, held);
+            w.run_tracked(|| assert!(f.start().is_err()));
+            assert_eq!(w.poll_stopped(), Some(false));
+            release.send(()).unwrap();
+            stopped(&w);
+        }
+
+        #[test]
+        fn hw_failed_wait_during_construction_cannot_be_repaired_by_reader_completion() {
+            let f = LocalServerFixture::new();
+            let w = CodexWorkerWitness::new();
+            w.test_fail_stdout_spawn(true);
+            w.test_fail_wait(true);
+            w.run_tracked(|| assert!(f.start().is_err()));
+            for _ in 0..3 {
+                assert_eq!(w.poll_stopped(), None);
+            }
+        }
+
+        #[test]
+        fn hw_reentry_rejects_closure_marks_both_and_restores_tls() {
+            for same in [false, true] {
+                let outer = CodexWorkerWitness::new();
+                let inner = if same {
+                    outer.clone()
+                } else {
+                    CodexWorkerWitness::new()
+                };
+                let called = std::cell::Cell::new(false);
+                outer.run_tracked(|| inner.run_tracked(|| called.set(true)));
+                assert!(!called.get());
+                assert_eq!(outer.poll_stopped(), None);
+                assert_eq!(inner.poll_stopped(), None);
+                let clean = CodexWorkerWitness::new();
+                clean.run_tracked(|| {});
+                assert_eq!(clean.poll_stopped(), Some(true));
+                assert_eq!(outer.poll_stopped(), None);
+            }
+        }
+
+        #[test]
+        fn hw_unwind_restores_tls_without_erasing_the_panicked_owner() {
+            let w = CodexWorkerWitness::new();
+            assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+                || w.run_tracked(|| panic!("synthetic worker panic"))
+            ))
+            .is_err());
+            assert_eq!(w.poll_stopped(), None);
+            let next = CodexWorkerWitness::new();
+            next.run_tracked(|| {});
+            assert_eq!(next.poll_stopped(), Some(true));
+            assert_eq!(w.poll_stopped(), None);
+        }
     }
 }

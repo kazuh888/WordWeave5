@@ -53,7 +53,10 @@ impl WordApp {
             Err(e) => self.notify_error(e),
         }
     }
-    fn recover_run(&mut self, id: String) {
+    pub(super) fn recover_run(&mut self, id: String) {
+        if self.pending.is_some() {
+            return;
+        }
         let config = match ai::Config::from_settings(&self.progress.settings) {
             Ok(c) => c,
             Err(e) => {
@@ -62,16 +65,21 @@ impl WordApp {
             }
         };
         let (tx, rx) = mpsc::channel();
-        self.pending = Some(Pending {
-            kind: Activity::Recovery,
-            key: self.key(),
-            rx,
-            cancel: Some(config.cancel.clone()),
-        });
-        std::thread::spawn(move || {
-            let result: Result<RunRecord, String> =
-                codex::recover(&config.exe, &config.cwd, &id, config.cancel);
-            let _ = tx.send(result.map(AiResult::Recovered));
-        });
+        let cancel = config.cancel.clone();
+        if !self.spawn_pending(
+            Pending {
+                kind: Activity::Recovery,
+                key: self.key(),
+                rx,
+                cancel: Some(cancel),
+            },
+            move || {
+                let result: Result<RunRecord, String> =
+                    codex::recover(&config.exe, &config.cwd, &id, config.cancel);
+                let _ = tx.send(result.map(AiResult::Recovered));
+            },
+        ) {
+            return;
+        }
     }
 }

@@ -1333,6 +1333,7 @@ impl WordApp {
             match result {
                 Ok(r) => {
                     let pending = self.pending.take().unwrap();
+                    self.restore_runtime_evidence.host_transition();
                     if matches!(pending.kind, Activity::Connection) || pending.key == self.key() {
                         self.message.clear();
                         match r {
@@ -1398,14 +1399,14 @@ impl WordApp {
                             Ok(AiResult::Words(text)) => match self.cache_words(&text) {
                                 Ok(()) => {
                                     if self.fetch_then_generate {
-                                        self.fetch_then_generate = false;
+                                        self.set_fetch_then_generate(false);
                                         self.begin_batch(
                                             learning::parse_words(&text).unwrap_or_default(),
                                         );
                                     }
                                 }
                                 Err(e) => {
-                                    self.fetch_then_generate = false;
+                                    self.set_fetch_then_generate(false);
                                     self.notify_error(e);
                                 }
                             },
@@ -1465,8 +1466,8 @@ impl WordApp {
                                 }
                             }
                             Ok(AiResult::MaterialFailure(failure)) => {
-                                self.batch_running = false;
-                                self.fetch_then_generate = false;
+                                self.set_batch_running(false);
+                                self.set_fetch_then_generate(false);
                                 match failure {
                                     wordweave5::material::MaterialFailure::Evidence(detail) => {
                                         self.notify_material_diagnostic(detail)
@@ -1495,7 +1496,7 @@ impl WordApp {
                             Ok(AiResult::Generated(e)) => {
                                 let saved_word = e.base.clone();
                                 if let Err(err) = self.import_deck(vec![e]) {
-                                    self.batch_running = false;
+                                    self.set_batch_running(false);
                                     self.notify_error(err);
                                 } else {
                                     if !self.saved_generated_words.contains(&saved_word) {
@@ -1503,7 +1504,7 @@ impl WordApp {
                                     }
                                     self.batch_queue.pop_front();
                                     if let Err(err) = self.save_queue() {
-                                        self.batch_running = false;
+                                        self.set_batch_running(false);
                                         self.notify_error(err);
                                     } else {
                                         self.message = format!(
@@ -1528,8 +1529,8 @@ impl WordApp {
                             }
                             Ok(AiResult::Played) => {}
                             Err(e) => {
-                                self.batch_running = false;
-                                self.fetch_then_generate = false;
+                                self.set_batch_running(false);
+                                self.set_fetch_then_generate(false);
                                 self.notify_error(e);
                             }
                         }
@@ -1537,8 +1538,9 @@ impl WordApp {
                 }
                 Err(TryRecvError::Disconnected) => {
                     self.pending = None;
-                    self.batch_running = false;
-                    self.fetch_then_generate = false;
+                    self.restore_runtime_evidence.host_transition();
+                    self.set_batch_running(false);
+                    self.set_fetch_then_generate(false);
                     self.notify_error("処理が終了したが結果を取得できなかった。入力は保持している。Codexの処理は実行記録から状態と再取得可否を確認してから再試行する。".into());
                 }
                 Err(TryRecvError::Empty) => {}
@@ -1547,6 +1549,25 @@ impl WordApp {
         if self.batch_running && self.pending.is_none() && self.fatal.is_none() {
             self.launch_next_word();
         }
+    }
+    fn spawn_pending(&mut self, pending: Pending, work: impl FnOnce() + Send + 'static) -> bool {
+        if self.pending.is_some() {
+            return false;
+        }
+        if self
+            .restore_runtime_evidence
+            .spawn_host_worker(work)
+            .is_err()
+        {
+            // A reservation has already been persisted. Do not retry it on every tick.
+            self.set_batch_running(false);
+            self.set_fetch_then_generate(false);
+            self.notify_error("処理を開始できなかった。入力と未処理の語は保持している。再試行するには、もう一度操作してください。".into());
+            return false;
+        }
+        self.pending = Some(pending);
+        self.restore_runtime_evidence.host_transition();
+        true
     }
     fn launch_ai(&mut self, action: u8) {
         if self.pending.is_some() || self.recorder.is_some() || self.fatal.is_some() {
@@ -1615,26 +1636,53 @@ impl WordApp {
         let (tx, rx) = mpsc::channel();
         let key = self.key();
         let cancel = config.cancel.clone();
-        std::thread::spawn(move || {
-            let result = match action {
-                1 => config.read_ink(png.unwrap()).map(AiResult::Text),
-                2 => config.transcribe(wav.unwrap()).map(AiResult::Text),
-                3 => config.exercise(&entry).map(AiResult::Exercise),
-                _ => match exercise {
-                    Some(e) => config.assess_exercise(&entry, &e, &answer),
-                    None => config.feedback(&entry, task.skill.label(), &answer),
-                }
-                .map(AiResult::Feedback),
-            };
-            let _ = tx.send(result);
-        });
-        self.pending = Some(Pending {
-            key,
-            kind: Activity::Study,
-            rx,
-            cancel: Some(cancel),
-        });
+        if !self.spawn_pending(
+            Pending {
+                key,
+                kind: Activity::Study,
+                rx,
+                cancel: Some(cancel),
+            },
+            move || {
+                let result = match action {
+                    1 => config.read_ink(png.unwrap()).map(AiResult::Text),
+                    2 => config.transcribe(wav.unwrap()).map(AiResult::Text),
+                    3 => config.exercise(&entry).map(AiResult::Exercise),
+                    _ => match exercise {
+                        Some(e) => config.assess_exercise(&entry, &e, &answer),
+                        None => config.feedback(&entry, task.skill.label(), &answer),
+                    }
+                    .map(AiResult::Feedback),
+                };
+                let _ = tx.send(result);
+            },
+        ) {
+            return;
+        }
         self.message = "AIに送信中…（待ち時間は学習タイマーに含めない）".into();
+    }
+    fn launch_recorded_playback(&mut self) {
+        if self.pending.is_some() {
+            return;
+        }
+        if let (Some(wav), Some(storage)) = (self.wav.clone(), self.storage.as_ref()) {
+            let dir = storage.dir.clone();
+            let (tx, rx) = mpsc::channel();
+            let key = self.key();
+            if !self.spawn_pending(
+                Pending {
+                    key,
+                    kind: Activity::Playback,
+                    rx,
+                    cancel: None,
+                },
+                move || {
+                    let _ = tx.send(media::playback(wav, dir).map(|_| AiResult::Played));
+                },
+            ) {
+                return;
+            }
+        }
     }
     fn stop_recording(&mut self) {
         self.recording_cancel_confirm = false;
@@ -2013,24 +2061,7 @@ impl WordApp {
                                     )
                                     .clicked()
                                 {
-                                    if let (Some(wav), Some(storage)) =
-                                        (self.wav.clone(), self.storage.as_ref())
-                                    {
-                                        let dir = storage.dir.clone();
-                                        let (tx, rx) = mpsc::channel();
-                                        let key = self.key();
-                                        std::thread::spawn(move || {
-                                            let _ = tx.send(
-                                                media::playback(wav, dir).map(|_| AiResult::Played),
-                                            );
-                                        });
-                                        self.pending = Some(Pending {
-                                            key,
-                                            kind: Activity::Playback,
-                                            rx,
-                                            cancel: None,
-                                        });
-                                    }
+                                    self.launch_recorded_playback();
                                 }
                             });
                         }
@@ -2124,6 +2155,18 @@ impl WordApp {
             &serde_json::to_vec(&self.batch_queue).map_err(|e| e.to_string())?,
         )
     }
+    fn set_batch_running(&mut self, running: bool) {
+        if self.batch_running != running {
+            self.batch_running = running;
+            self.restore_runtime_evidence.host_transition();
+        }
+    }
+    fn set_fetch_then_generate(&mut self, enabled: bool) {
+        if self.fetch_then_generate != enabled {
+            self.fetch_then_generate = enabled;
+            self.restore_runtime_evidence.host_transition();
+        }
+    }
     fn begin_batch(&mut self, words: Vec<String>) {
         if self.pending.is_some() || self.session.is_some() || self.fatal.is_some() {
             return;
@@ -2160,12 +2203,15 @@ impl WordApp {
             self.notify_error(e);
             return;
         }
-        self.batch_running = true;
+        self.set_batch_running(true);
         self.message = format!("{}語の生成・登録を開始する。", self.batch_queue.len());
     }
     fn launch_next_word(&mut self) {
+        if self.pending.is_some() {
+            return;
+        }
         let Some(word) = self.batch_queue.front().cloned() else {
-            self.batch_running = false;
+            self.set_batch_running(false);
             self.message = "選択した語の生成・登録が完了した。".into();
             return;
         };
@@ -2177,7 +2223,7 @@ impl WordApp {
         }) {
             self.batch_queue.pop_front();
             if let Err(e) = self.save_queue() {
-                self.batch_running = false;
+                self.set_batch_running(false);
                 self.notify_error(e);
             }
             return;
@@ -2185,13 +2231,13 @@ impl WordApp {
         let config = match ai::Config::from_settings(&self.progress.settings) {
             Ok(c) => c,
             Err(e) => {
-                self.batch_running = false;
+                self.set_batch_running(false);
                 self.notify_error(e);
                 return;
             }
         };
         if !self.reserve_generation() {
-            self.batch_running = false;
+            self.set_batch_running(false);
             return;
         }
         let source = if learning::BUNDLED_NGSL.lines().any(|w| w == word) {
@@ -2202,23 +2248,28 @@ impl WordApp {
         .to_string();
         let cancel = config.cancel.clone();
         let (tx, rx) = mpsc::channel();
-        self.message = format!(
+        let started = format!(
             "{word}：言い換えと{}例文を生成中（残り{}語）",
             config.examples,
             self.batch_queue.len()
         );
-        std::thread::spawn(move || {
-            let _ = tx.send(config.draft_word(&word).map(|mut e| {
-                e.tag = source;
-                AiResult::Generated(e)
-            }));
-        });
-        self.pending = Some(Pending {
-            key: String::new(),
-            kind: Activity::Generate,
-            rx,
-            cancel: Some(cancel),
-        });
+        if !self.spawn_pending(
+            Pending {
+                key: String::new(),
+                kind: Activity::Generate,
+                rx,
+                cancel: Some(cancel),
+            },
+            move || {
+                let _ = tx.send(config.draft_word(&word).map(|mut e| {
+                    e.tag = source;
+                    AiResult::Generated(e)
+                }));
+            },
+        ) {
+            return;
+        }
+        self.message = started;
     }
     fn reserve_generation(&mut self) -> bool {
         if self.progress.ai_calls.get(&today()).copied().unwrap_or(0)
@@ -2270,36 +2321,40 @@ impl WordApp {
         }
         let cancel = config.cancel.clone();
         let (tx, rx) = mpsc::channel();
-        std::thread::spawn(move || {
-            let result = if action == 0 {
-                config.check().map(AiResult::Connection)
-            } else if let Some(mut e) = entry {
-                if action == 1 {
-                    config.more_examples(&e).map(|examples| {
-                        e.examples.extend(examples);
-                        AiResult::Updated(e, false)
-                    })
+        if !self.spawn_pending(
+            Pending {
+                key: String::new(),
+                rx,
+                kind: if action == 0 {
+                    Activity::Connection
                 } else {
-                    config.translate(&e, &japanese).map(|x| {
-                        e.examples.push(x);
-                        AiResult::Updated(e, true)
-                    })
-                }
-            } else {
-                Err("教材を選択してください。".into())
-            };
-            let _ = tx.send(result);
-        });
-        self.pending = Some(Pending {
-            key: String::new(),
-            rx,
-            kind: if action == 0 {
-                Activity::Connection
-            } else {
-                Activity::Generate
+                    Activity::Generate
+                },
+                cancel: Some(cancel),
             },
-            cancel: Some(cancel),
-        });
+            move || {
+                let result = if action == 0 {
+                    config.check().map(AiResult::Connection)
+                } else if let Some(mut e) = entry {
+                    if action == 1 {
+                        config.more_examples(&e).map(|examples| {
+                            e.examples.extend(examples);
+                            AiResult::Updated(e, false)
+                        })
+                    } else {
+                        config.translate(&e, &japanese).map(|x| {
+                            e.examples.push(x);
+                            AiResult::Updated(e, true)
+                        })
+                    }
+                } else {
+                    Err("教材を選択してください。".into())
+                };
+                let _ = tx.send(result);
+            },
+        ) {
+            return;
+        }
         self.message = "Codexで処理中…".into();
     }
     fn launch_chat(&mut self) {
@@ -2402,22 +2457,26 @@ impl WordApp {
         }
         let cancel = config.cancel.clone();
         let (tx, rx) = mpsc::channel();
-        std::thread::spawn(move || {
-            let result = config
-                .chat(context.payload, images)
-                .map(|reply| AiResult::Chat {
-                    id,
-                    question,
-                    reply,
-                });
-            let _ = tx.send(result);
-        });
-        self.pending = Some(Pending {
-            key: String::new(),
-            rx,
-            cancel: Some(cancel),
-            kind: Activity::Chat,
-        });
+        if !self.spawn_pending(
+            Pending {
+                key: String::new(),
+                rx,
+                cancel: Some(cancel),
+                kind: Activity::Chat,
+            },
+            move || {
+                let result = config
+                    .chat(context.payload, images)
+                    .map(|reply| AiResult::Chat {
+                        id,
+                        question,
+                        reply,
+                    });
+                let _ = tx.send(result);
+            },
+        ) {
+            return;
+        }
         self.message = "Codexに質問中…".into();
     }
     fn launch_material(&mut self) {
@@ -2480,19 +2539,23 @@ impl WordApp {
         }
         let cancel = config.cancel.clone();
         let (tx, rx) = mpsc::channel();
-        std::thread::spawn(move || {
-            let result = match config.material_detailed(request, images) {
-                Ok(draft) => AiResult::Material(draft),
-                Err(failure) => AiResult::MaterialFailure(failure),
-            };
-            let _ = tx.send(Ok(result));
-        });
-        self.pending = Some(Pending {
-            key: String::new(),
-            rx,
-            cancel: Some(cancel),
-            kind: Activity::Material,
-        });
+        if !self.spawn_pending(
+            Pending {
+                key: String::new(),
+                rx,
+                cancel: Some(cancel),
+                kind: Activity::Material,
+            },
+            move || {
+                let result = match config.material_detailed(request, images) {
+                    Ok(draft) => AiResult::Material(draft),
+                    Err(failure) => AiResult::MaterialFailure(failure),
+                };
+                let _ = tx.send(Ok(result));
+            },
+        ) {
+            return;
+        }
         self.message = "選択したチャットから教材案を作成中…".into();
     }
     fn material_panel(&mut self, ui: &mut egui::Ui) {
@@ -2935,6 +2998,13 @@ impl WordApp {
     // Host transition bookkeeping, deliberately separate from read-only snapshots.
     // This runs before a dialog can be removed or a frame can return early.
     fn note_qwen_host_coverage(&mut self) {
+        if self
+            .qwen_settings
+            .as_ref()
+            .is_some_and(|editor| !editor.runtime_evidence_matches(&self.restore_runtime_evidence))
+        {
+            self.restore_runtime_evidence.mark_lost();
+        }
         if self
             .qwen_dialog
             .as_ref()
@@ -4107,6 +4177,384 @@ pub(super) mod c0_app_lifetime_tests {
             assert!(!evidence_test::probe(&evidence).lost);
             assert!(!evidence_test::probe(&evidence).never_started);
             evidence_test::observe_unknown(&f.app);
+        }
+    }
+
+    mod hw_pending_tests {
+        use super::*;
+        use std::sync::{atomic::AtomicBool, Arc};
+
+        fn fail_spawns(f: &mut Fixture) {
+            // Resolves only this inert local file; the fail-all spawn seam prevents execution.
+            let exe = f.root.join("never-executed-codex.exe");
+            fs::write(&exe, b"synthetic inert fixture").unwrap();
+            f.app.progress.settings.codex_path = exe.to_string_lossy().into_owned();
+            f.app.progress.settings.ai_daily_limit = 100;
+            f.app.restore_runtime_evidence.test_fail_host_spawns(true);
+        }
+
+        #[test] // C0-03/04/05: actual tick -> reservation -> failed spawn -> repeated tick.
+        fn hw_batch_spawn_failure_stops_quota_and_persistence_loop() {
+            let mut f = Fixture::new();
+            fail_spawns(&mut f);
+            f.app.batch_queue = ["synthetic-unregistered-word".to_owned()].into();
+            f.app.save_queue().unwrap();
+            f.app.provided_words = "preserved source".into();
+            f.app.draft_text = "preserved draft".into();
+            f.app.batch_running = true;
+            f.app.fetch_then_generate = true;
+            let initial = f.app.progress.ai_calls.get(&today()).copied().unwrap_or(0);
+            let queue = f.app.batch_queue.clone();
+            let epoch = evidence_test::probe(&f.app.restore_runtime_evidence).epoch;
+            f.app.tick(&f.ctx);
+            assert!(!f.app.batch_running && !f.app.fetch_then_generate);
+            assert!(f.app.pending.is_none());
+            assert_eq!(f.app.batch_queue, queue);
+            assert_eq!(f.app.progress.ai_calls[&today()], initial + 1);
+            assert_eq!(
+                f.app.storage.as_ref().unwrap().load().unwrap().ai_calls[&today()],
+                initial + 1
+            );
+            assert!(!f.app.message.is_empty());
+            assert!(!f.app.message.contains("生成中"));
+            assert!(evidence_test::probe(&f.app.restore_runtime_evidence).epoch > epoch);
+            let after = disk_tree(&f.root, f.app.storage.as_ref().unwrap());
+            for _ in 0..4 {
+                f.app.tick(&f.ctx);
+            }
+            assert_eq!(f.app.restore_runtime_evidence.test_host_spawn_attempts(), 1);
+            assert_eq!(f.app.progress.ai_calls[&today()], initial + 1);
+            assert_eq!(disk_tree(&f.root, f.app.storage.as_ref().unwrap()), after);
+            assert_eq!(f.app.batch_queue, queue);
+            assert_eq!(f.app.provided_words, "preserved source");
+            assert_eq!(f.app.draft_text, "preserved draft");
+            // Manual resumption is the only permitted new attempt, and retains queue on failure.
+            f.app.batch_running = true;
+            f.app.tick(&f.ctx);
+            assert_eq!(f.app.restore_runtime_evidence.test_host_spawn_attempts(), 2);
+            assert_eq!(f.app.progress.ai_calls[&today()], initial + 2);
+            assert!(!f.app.batch_running);
+            assert_eq!(f.app.batch_queue, queue);
+        }
+
+        #[test]
+        fn hw_fetch_spawn_failure_does_not_autoretry_or_overwrite_input() {
+            let mut f = Fixture::new();
+            fail_spawns(&mut f);
+            f.app.provided_words = "keep source".into();
+            f.app.draft_text = "keep draft".into();
+            let calls = f.app.progress.ai_calls.clone();
+            let disk = disk_tree(&f.root, f.app.storage.as_ref().unwrap());
+            f.app.start_ngsl_fetch(); // Same handler used by vocabulary_ngsl button.
+            assert!(f.app.pending.is_none());
+            assert!(!f.app.batch_running && !f.app.fetch_then_generate);
+            assert!(!f.app.message.is_empty());
+            assert!(!f.app.message.contains("取得中"));
+            for _ in 0..4 {
+                f.app.tick(&f.ctx);
+            }
+            assert_eq!(f.app.restore_runtime_evidence.test_host_spawn_attempts(), 1);
+            assert_eq!(f.app.progress.ai_calls, calls);
+            assert_eq!(disk_tree(&f.root, f.app.storage.as_ref().unwrap()), disk);
+            assert_eq!(f.app.provided_words, "keep source");
+            assert_eq!(f.app.draft_text, "keep draft");
+        }
+
+        #[test]
+        fn hw_pending_is_preserved_when_another_start_is_rejected() {
+            let mut f = Fixture::new();
+            fail_spawns(&mut f);
+            let (tx, rx) = mpsc::channel();
+            let cancel = Arc::new(AtomicBool::new(false));
+            f.app.pending = Some(Pending {
+                key: "original".into(),
+                kind: Activity::Connection,
+                rx,
+                cancel: Some(cancel.clone()),
+            });
+            f.app.start_ngsl_fetch();
+            f.app.launch_content(0, None);
+            assert_eq!(f.app.restore_runtime_evidence.test_host_spawn_attempts(), 0);
+            assert_eq!(f.app.pending.as_ref().unwrap().key, "original");
+            assert!(Arc::ptr_eq(
+                f.app.pending.as_ref().unwrap().cancel.as_ref().unwrap(),
+                &cancel
+            ));
+            tx.send(Ok(AiResult::Played)).unwrap();
+            f.app.tick(&f.ctx);
+            assert!(f.app.pending.is_none());
+        }
+
+        #[test]
+        fn hw_sent_result_does_not_prove_worker_stopped_and_observation_does_not_collect() {
+            let mut f = Fixture::new();
+            let evidence = f.app.restore_runtime_evidence.clone();
+            let (tx, rx) = mpsc::channel();
+            let (ready_tx, ready_rx) = mpsc::channel();
+            let (release_tx, release_rx) = mpsc::channel();
+            evidence
+                .spawn_host_worker(move || {
+                    tx.send(Ok(AiResult::Played)).unwrap();
+                    ready_tx.send(()).unwrap();
+                    release_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+                })
+                .unwrap();
+            ready_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+            f.app.pending = Some(Pending {
+                key: String::new(),
+                kind: Activity::Connection,
+                rx,
+                cancel: None,
+            });
+            f.app.tick(&f.ctx);
+            assert!(f.app.pending.is_none());
+            assert_eq!(evidence.test_host_workers(), (1, false));
+            let before = evidence_test::probe(&evidence);
+            for _ in 0..3 {
+                let _ = f.app.observe_restore_runtime();
+            }
+            assert_eq!(evidence_test::probe(&evidence), before);
+            assert_eq!(evidence.test_host_workers(), (1, false));
+            release_tx.send(()).unwrap();
+            let until = Instant::now() + Duration::from_secs(3);
+            while evidence.test_host_workers().0 != 0 {
+                assert!(
+                    Instant::now() < until,
+                    "worker must finish through normal collector"
+                );
+                evidence.collect_finished();
+                std::thread::yield_now();
+            }
+            assert!(!evidence.test_host_workers().1);
+        }
+
+        #[test]
+        fn hw_worker_finished_does_not_consume_pending_receiver() {
+            let mut f = Fixture::new();
+            let evidence = f.app.restore_runtime_evidence.clone();
+            let (tx, rx) = mpsc::channel();
+            evidence
+                .spawn_host_worker(move || {
+                    tx.send(Ok(AiResult::Played)).unwrap();
+                })
+                .unwrap();
+            f.app.pending = Some(Pending {
+                key: String::new(),
+                kind: Activity::Connection,
+                rx,
+                cancel: None,
+            });
+            let until = Instant::now() + Duration::from_secs(3);
+            while evidence.test_host_workers().0 != 0 {
+                assert!(Instant::now() < until);
+                evidence.collect_finished();
+                std::thread::yield_now();
+            }
+            let _ = f.app.observe_restore_runtime();
+            assert!(f.app.pending.is_some());
+            f.app.tick(&f.ctx);
+            assert!(f.app.pending.is_none());
+        }
+
+        #[test]
+        fn hw_both_cancel_actions_advance_epoch_without_collecting_pending() {
+            for generation_cancel in [true, false] {
+                let mut f = Fixture::new();
+                let evidence = f.app.restore_runtime_evidence.clone();
+                let (release, held) = mpsc::channel();
+                evidence.test_hold_host_worker(held);
+                evidence.spawn_host_worker(|| {}).unwrap();
+                let (tx, rx) = mpsc::channel();
+                let cancel = Arc::new(AtomicBool::new(false));
+                f.app.pending = Some(Pending {
+                    key: "original".into(),
+                    rx,
+                    kind: if generation_cancel {
+                        Activity::Generate
+                    } else {
+                        Activity::Download
+                    },
+                    cancel: generation_cancel.then(|| cancel.clone()),
+                });
+                f.app.fetch_then_generate = true;
+                let before = evidence_test::probe(&f.app.restore_runtime_evidence).epoch;
+                if generation_cancel {
+                    f.app.request_pending_cancel();
+                } else {
+                    f.app.cancel_fetch_then_generate();
+                }
+                assert!(evidence_test::probe(&f.app.restore_runtime_evidence).epoch > before);
+                assert!(!f.app.fetch_then_generate);
+                assert_eq!(cancel.load(Ordering::Relaxed), generation_cancel);
+                assert_eq!(f.app.pending.as_ref().unwrap().key, "original");
+                // Sender still live: receiver removal would turn this into SendError.
+                tx.send(Err("synthetic cancellation completion".into()))
+                    .unwrap();
+                f.app.tick(&f.ctx);
+                assert!(f.app.pending.is_none());
+                evidence.collect_finished();
+                assert_eq!(evidence.test_host_workers(), (1, false));
+                release.send(()).unwrap();
+                let until = Instant::now() + Duration::from_secs(3);
+                while evidence.test_host_workers().0 != 0 {
+                    assert!(Instant::now() < until);
+                    evidence.collect_finished();
+                    std::thread::yield_now();
+                }
+            }
+        }
+    }
+
+    mod hw_entry_tests {
+        use super::*;
+        #[derive(Clone, Copy, Debug)]
+        enum Route {
+            Study,
+            Playback,
+            Batch,
+            Content,
+            Chat,
+            Material,
+            Recognition,
+            Models,
+            Recovery,
+            Download,
+        }
+        const ROUTES: [Route; 10] = [
+            Route::Study,
+            Route::Playback,
+            Route::Batch,
+            Route::Content,
+            Route::Chat,
+            Route::Material,
+            Route::Recognition,
+            Route::Models,
+            Route::Recovery,
+            Route::Download,
+        ];
+
+        fn setup(f: &mut Fixture) {
+            let exe = f.root.join("never-executed-codex.exe");
+            fs::write(&exe, b"inert local fixture").unwrap();
+            f.app.progress.settings.codex_path = exe.to_string_lossy().into_owned();
+            f.app.progress.settings.ai_daily_limit = 100;
+            f.app.restore_runtime_evidence.test_fail_host_spawns(true);
+            f.app.current = f.app.study_queue(5).into_iter().next();
+            assert!(f.app.current.is_some());
+            f.app.answer = "synthetic answer".into();
+            f.app.wav = Some(b"RIFF\0\0\0\0WAVEsynthetic".to_vec());
+            f.app.batch_queue = ["synthetic-unregistered-word".to_owned()].into();
+            f.app.save_queue().unwrap();
+            f.app.provided_words = "preserved source".into();
+            f.app.draft_text = "preserved draft".into();
+            let chat = &mut f.app.progress.chats[0];
+            chat.complete(
+                "synthetic question".into(),
+                "synthetic answer".into(),
+                wordweave5::execution::Execution::default(),
+            )
+            .unwrap();
+            chat.exchanges[0].for_material = true;
+            chat.draft = "preserved question".into();
+            f.app.material_mode = wordweave5::material::Mode::New;
+            f.app.material_base = "synthetic material".into();
+        }
+        fn launch(f: &mut Fixture, route: Route) {
+            match route {
+                Route::Study => f.app.launch_ai(0),
+                Route::Playback => f.app.launch_recorded_playback(),
+                Route::Batch => f.app.launch_next_word(),
+                Route::Content => f.app.launch_content(0, None),
+                Route::Chat => f.app.launch_chat(),
+                Route::Material => f.app.launch_material(),
+                Route::Recognition => {
+                    let reference = wordweave5::assets::AssetStore::new(
+                        f.app.storage.as_ref().unwrap().dir.clone(),
+                    )
+                    .put(
+                        wordweave5::assets::AssetKind::AudioWav,
+                        f.app.wav.as_ref().unwrap(),
+                    )
+                    .unwrap();
+                    f.app.recognize_chat(
+                        f.app.progress.chats[0].id.clone(),
+                        reference.clone(),
+                        reference.id,
+                    );
+                }
+                Route::Models => f.app.load_effort_catalog(),
+                Route::Recovery => f.app.recover_run("synthetic-unexecuted-run".into()),
+                Route::Download => f.app.start_ngsl_fetch(),
+            }
+        }
+        #[test]
+        fn hw_all_ten_real_entrypoints_handle_spawn_error_without_losing_input_or_retrying() {
+            for route in ROUTES {
+                let mut f = Fixture::new();
+                setup(&mut f);
+                let queue = f.app.batch_queue.clone();
+                let wav = f.app.wav.clone();
+                let epoch = evidence_test::probe(&f.app.restore_runtime_evidence).epoch;
+                launch(&mut f, route);
+                assert_eq!(
+                    f.app.restore_runtime_evidence.test_host_spawn_attempts(),
+                    1,
+                    "{route:?}: fixture must reach actual spawn boundary"
+                );
+                assert!(f.app.pending.is_none(), "{route:?}");
+                assert!(
+                    !f.app.batch_running && !f.app.fetch_then_generate,
+                    "{route:?}"
+                );
+                assert!(!f.app.message.is_empty(), "{route:?}");
+                assert!(evidence_test::probe(&f.app.restore_runtime_evidence).epoch > epoch);
+                let calls = f.app.progress.ai_calls.clone();
+                let disk = disk_tree(&f.root, f.app.storage.as_ref().unwrap());
+                for _ in 0..3 {
+                    f.app.tick(&f.ctx);
+                }
+                assert_eq!(
+                    f.app.restore_runtime_evidence.test_host_spawn_attempts(),
+                    1,
+                    "{route:?}"
+                );
+                assert_eq!(f.app.progress.ai_calls, calls);
+                assert_eq!(disk_tree(&f.root, f.app.storage.as_ref().unwrap()), disk);
+                assert_eq!(f.app.batch_queue, queue);
+                assert_eq!(f.app.wav, wav);
+                assert_eq!(f.app.provided_words, "preserved source");
+                assert_eq!(f.app.draft_text, "preserved draft");
+                assert_eq!(f.app.progress.chats[0].draft, "preserved question");
+            }
+        }
+        #[test]
+        fn hw_all_ten_real_entrypoints_reject_existing_pending_without_replacing_receiver() {
+            for route in ROUTES {
+                let mut f = Fixture::new();
+                setup(&mut f);
+                let (tx, rx) = mpsc::channel();
+                f.app.pending = Some(Pending {
+                    key: "original".into(),
+                    kind: Activity::Connection,
+                    rx,
+                    cancel: None,
+                });
+                let calls = f.app.progress.ai_calls.clone();
+                launch(&mut f, route);
+                assert_eq!(
+                    f.app.restore_runtime_evidence.test_host_spawn_attempts(),
+                    0,
+                    "{route:?}"
+                );
+                assert_eq!(f.app.pending.as_ref().unwrap().key, "original");
+                assert_eq!(
+                    f.app.progress.ai_calls, calls,
+                    "{route:?}: rejected start must not reserve quota"
+                );
+                tx.send(Ok(AiResult::Played)).unwrap();
+                f.app.tick(&f.ctx);
+                assert!(f.app.pending.is_none());
+            }
         }
     }
 }

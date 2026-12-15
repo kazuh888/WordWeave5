@@ -273,7 +273,7 @@ impl WordApp {
         }
     }
 
-    fn load_effort_catalog(&mut self) {
+    pub(super) fn load_effort_catalog(&mut self) {
         if self.pending.is_some() || self.recorder.is_some() || self.fatal.is_some() {
             return;
         }
@@ -285,21 +285,25 @@ impl WordApp {
             }
         };
         let path = self.settings_for_ui().codex_path.trim().to_string();
-        self.effort_catalog = None;
         let cancel = config.cancel.clone();
         let (tx, rx) = mpsc::channel();
-        std::thread::spawn(move || {
-            let result =
-                wordweave5::codex::list_model_efforts(&config.exe, &config.cwd, config.cancel)
-                    .map(|models| AiResult::ModelChoices { path, models });
-            let _ = tx.send(result);
-        });
-        self.pending = Some(Pending {
-            key: self.key(),
-            rx,
-            cancel: Some(cancel),
-            kind: Activity::Models,
-        });
+        if !self.spawn_pending(
+            Pending {
+                key: self.key(),
+                rx,
+                cancel: Some(cancel),
+                kind: Activity::Models,
+            },
+            move || {
+                let result =
+                    wordweave5::codex::list_model_efforts(&config.exe, &config.cwd, config.cancel)
+                        .map(|models| AiResult::ModelChoices { path, models });
+                let _ = tx.send(result);
+            },
+        ) {
+            return;
+        }
+        self.effort_catalog = None;
         self.message = "ChatGPT認証を確認し、Codexからモデル・effort候補を取得中…".into();
     }
 

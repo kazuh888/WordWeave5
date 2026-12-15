@@ -355,7 +355,7 @@ impl WordApp {
                     )
                     .clicked()
             {
-                self.batch_running = true;
+                self.set_batch_running(true);
             }
             if !idle {
                 ui.horizontal_wrapped(|ui| {
@@ -398,19 +398,30 @@ impl WordApp {
             self.begin_batch(learning::parse_words(learning::BUNDLED_NGSL).unwrap_or_default());
         }
         if fetch {
-            self.fetch_then_generate = true;
-            let (tx, rx) = mpsc::channel();
-            std::thread::spawn(move || {
-                let _ = tx.send(ai::download_words().map(AiResult::Words));
-            });
-            self.pending = Some(Pending {
+            self.start_ngsl_fetch();
+        }
+    }
+
+    pub(super) fn start_ngsl_fetch(&mut self) {
+        if self.pending.is_some() {
+            return;
+        }
+        let (tx, rx) = mpsc::channel();
+        if !self.spawn_pending(
+            Pending {
                 key: String::new(),
                 rx,
                 cancel: None,
                 kind: Activity::Download,
-            });
-            self.message = "NGSL公式CSVを取得中…".into();
+            },
+            move || {
+                let _ = tx.send(ai::download_words().map(AiResult::Words));
+            },
+        ) {
+            return;
         }
+        self.set_fetch_then_generate(true);
+        self.message = "NGSL公式CSVを取得中…".into();
     }
 
     fn vocabulary_provided(&mut self, ui: &mut egui::Ui) {

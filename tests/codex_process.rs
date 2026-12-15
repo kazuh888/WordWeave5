@@ -752,3 +752,87 @@ fn audio_can_reach_a_capable_mock_model() {
     );
     assert_eq!(result.unwrap(), "{\"answer\":\"ok\"}");
 }
+
+fn hw_wait_codex_stopped(witness: &codex::CodexWorkerWitness) {
+    let until = Instant::now() + Duration::from_secs(3);
+    loop {
+        match witness.poll_stopped() {
+            Some(true) => return,
+            Some(false) => {
+                assert!(Instant::now() < until);
+                std::thread::yield_now();
+            }
+            None => panic!("known local process lost stop evidence"),
+        }
+    }
+}
+
+#[test]
+fn hw_codex_no_child_worker_finishes_but_scope_exit_is_required() {
+    let witness = codex::CodexWorkerWitness::new();
+    let tracked = witness.clone();
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+    let (exit_tx, exit_rx) = std::sync::mpsc::channel();
+    let worker = std::thread::spawn(move || {
+        tracked.run_tracked(|| {
+            entered_tx.send(()).unwrap();
+            exit_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        })
+    });
+    entered_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+    assert_eq!(witness.poll_stopped(), Some(false));
+    exit_tx.send(()).unwrap();
+    worker.join().unwrap();
+    hw_wait_codex_stopped(&witness);
+}
+
+#[test]
+fn hw_codex_real_success_waits_and_reaps_readers_without_extra_turn() {
+    let f = Fixture::new("ok");
+    let witness = codex::CodexWorkerWitness::new();
+    let mut response = None;
+    witness.run_tracked(|| response = Some(f.run(Arc::new(AtomicBool::new(false)))));
+    assert_eq!(response.unwrap().unwrap(), "{\"answer\":\"ok\"}");
+    hw_wait_codex_stopped(&witness);
+    assert_eq!(
+        f.requests()
+            .iter()
+            .filter(|r| r.as_str() == "turn/start")
+            .count(),
+        1
+    );
+    let lock = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(f.dir.join("process.lock"))
+        .unwrap();
+    lock.try_lock_exclusive()
+        .expect("mock process must release its actual file lock");
+}
+
+#[test]
+fn hw_codex_protocol_failure_still_reaps_same_child() {
+    for mode in ["early_exit", "bad_json"] {
+        let f = Fixture::new(mode);
+        let witness = codex::CodexWorkerWitness::new();
+        let mut result = None;
+        witness.run_tracked(|| result = Some(f.run(Arc::new(AtomicBool::new(false)))));
+        assert!(result.unwrap().is_err());
+        hw_wait_codex_stopped(&witness);
+    }
+}
+
+#[test]
+fn hw_codex_cancel_before_start_never_starts_a_turn_and_reaps_child() {
+    let f = Fixture::new("ok");
+    let witness = codex::CodexWorkerWitness::new();
+    let mut result = None;
+    witness.run_tracked(|| result = Some(f.run(Arc::new(AtomicBool::new(true)))));
+    assert!(result.unwrap().is_err());
+    hw_wait_codex_stopped(&witness);
+    match fs::read_to_string(f.dir.join("requests.log")) {
+        Ok(requests) => assert!(!requests.lines().any(|method| method == "turn/start")),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => panic!("cannot inspect mock request log: {error}"),
+    }
+}

@@ -790,7 +790,7 @@ impl WordApp {
             Err(e) => self.notify_error(e),
         }
     }
-    fn recognize_chat(&mut self, id: String, reference: AssetRef, original_id: String) {
+    pub(super) fn recognize_chat(&mut self, id: String, reference: AssetRef, original_id: String) {
         if self.pending.is_some() || self.recorder.is_some() || self.fatal.is_some() {
             return;
         }
@@ -816,26 +816,30 @@ impl WordApp {
         }
         let cancel = config.cancel.clone();
         let (tx, rx) = mpsc::channel();
-        std::thread::spawn(move || {
-            let recognized = if reference.kind == AssetKind::ImagePng {
-                config.read_ink(bytes)
-            } else {
-                config.transcribe(bytes)
-            };
-            let result = recognized.map(|text| AiResult::ChatRecognized {
-                id,
-                expected,
-                asset_id: original_id,
-                text,
-            });
-            let _ = tx.send(result);
-        });
-        self.pending = Some(Pending {
-            kind: Activity::Recognition,
-            key: String::new(),
-            rx,
-            cancel: Some(cancel),
-        });
+        if !self.spawn_pending(
+            Pending {
+                kind: Activity::Recognition,
+                key: String::new(),
+                rx,
+                cancel: Some(cancel),
+            },
+            move || {
+                let recognized = if reference.kind == AssetKind::ImagePng {
+                    config.read_ink(bytes)
+                } else {
+                    config.transcribe(bytes)
+                };
+                let result = recognized.map(|text| AiResult::ChatRecognized {
+                    id,
+                    expected,
+                    asset_id: original_id,
+                    text,
+                });
+                let _ = tx.send(result);
+            },
+        ) {
+            return;
+        }
         self.message =
             "選択した録音または画像をCodexへ送って文字起こし中。自動でチャット送信はしない。"
                 .into();

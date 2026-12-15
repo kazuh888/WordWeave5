@@ -607,25 +607,31 @@ impl WordApp {
                     if (cancellable || self.batch_running)
                         && ui.ww_button("生成・通信の中断を要求").clicked()
                     {
-                        self.batch_running = false;
-                        self.fetch_then_generate = false;
-                        if let Some(cancel) = self.pending.as_ref().and_then(|p| p.cancel.as_ref())
-                        {
-                            cancel.store(true, Ordering::Relaxed);
-                        }
-                        self.message = "中断中… 登録済み教材と未処理の語は保持する。".into();
+                        self.request_pending_cancel();
                     }
                     if self.fetch_then_generate
                         && !cancellable
                         && ui.ww_button("取得後の自動生成を取り消す").clicked()
                     {
-                        self.fetch_then_generate = false;
-                        self.message =
-                            "語彙一覧の取得は続ける。取得後の自動生成は取り消した。".into();
+                        self.cancel_fetch_then_generate();
                     }
                 });
             }
         });
+    }
+    pub(super) fn request_pending_cancel(&mut self) {
+        self.set_batch_running(false);
+        self.set_fetch_then_generate(false);
+        if let Some(cancel) = self.pending.as_ref().and_then(|p| p.cancel.as_ref()) {
+            if !cancel.swap(true, Ordering::Relaxed) {
+                self.restore_runtime_evidence.host_transition();
+            }
+        }
+        self.message = "中断中… 登録済み教材と未処理の語は保持する。".into();
+    }
+    pub(super) fn cancel_fetch_then_generate(&mut self) {
+        self.set_fetch_then_generate(false);
+        self.message = "語彙一覧の取得は続ける。取得後の自動生成は取り消した。".into();
     }
 }
 

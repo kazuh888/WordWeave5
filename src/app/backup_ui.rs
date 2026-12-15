@@ -96,6 +96,7 @@ struct RuntimeOwnerRecord {
 }
 struct RuntimeEvidenceState {
     epoch: u64,
+    host_workers: BTreeMap<u64, HostWorker>,
     owners: BTreeMap<u64, RuntimeOwnerRecord>,
     // Actual custody awaiting collection. Completed owner history remains in
     // owners, but does not participate in the per-frame collection scan.
@@ -380,6 +381,12 @@ pub(super) struct RestoreRuntimeEvidence {
     state: RefCell<RuntimeEvidenceState>,
     coverage_lost: Cell<bool>,
     last_epoch: Cell<u64>,
+    #[cfg(test)]
+    host_attempts: Cell<usize>,
+    #[cfg(test)]
+    host_fail: Cell<bool>,
+    #[cfg(test)]
+    host_release: Cell<Option<std::sync::mpsc::Receiver<()>>>,
 }
 #[derive(Clone)]
 pub(super) struct RuntimeEvidenceSnapshot {
@@ -387,6 +394,7 @@ pub(super) struct RuntimeEvidenceSnapshot {
     epoch: u64,
     coverage_lost: bool,
     qwen_never_started: bool,
+    host_workers_pending: bool,
     owners: BTreeMap<u64, RuntimeOwnerSnapshot>,
     speakers: HashMap<SpeakerIdentity, SpeakerRecord>,
     recorders: HashMap<RecorderIdentity, RecorderRecord>,
@@ -426,12 +434,125 @@ pub(super) enum RetirementRecordOutcome {
     AlreadyRecorded,
     Lost,
 }
+struct HostWorker {
+    handle: Option<std::thread::JoinHandle<()>>,
+    codex: wordweave5::codex::CodexWorkerWitness,
+}
+impl HostWorker {
+    // Checked only by the ordinary UI collector. Reading a snapshot never joins.
+    fn collect(&mut self) -> Option<bool> {
+        if let Some(handle) = &self.handle {
+            if !handle.is_finished() {
+                return Some(false);
+            }
+            if self.handle.take()?.join().is_err() {
+                return None;
+            }
+        }
+        self.codex.poll_stopped()
+    }
+}
+
+impl RestoreRuntimeEvidence {
+    pub(super) fn host_transition(&self) {
+        let Ok(mut state) = self.state.try_borrow_mut() else {
+            self.mark_lost();
+            return;
+        };
+        if !self.advance(&mut state) || state.epoch == u64::MAX {
+            self.mark_lost();
+        }
+    }
+
+    pub(super) fn spawn_host_worker(
+        &self,
+        work: impl FnOnce() + Send + 'static,
+    ) -> std::io::Result<()> {
+        let mut state = self.state.try_borrow_mut().map_err(|_| {
+            self.mark_lost();
+            std::io::Error::other("host evidence unavailable")
+        })?;
+        if !self.advance(&mut state)
+            || state.epoch == u64::MAX
+            || state.host_workers.contains_key(&state.epoch)
+        {
+            self.mark_lost();
+            return Err(std::io::Error::other("host worker identity unavailable"));
+        }
+        let id = state.epoch;
+        let codex = wordweave5::codex::CodexWorkerWitness::new();
+        let witness = codex.clone();
+        #[cfg(test)]
+        let release = self.host_release.take();
+        // Hold exclusive access across spawn and registration so a successfully
+        // started thread can never race a second borrow for its table entry.
+        let spawn = || {
+            std::thread::Builder::new().spawn(move || {
+                witness.run_tracked(work);
+                #[cfg(test)]
+                if let Some(release) = release {
+                    let _ = release.recv_timeout(Duration::from_secs(5));
+                }
+            })
+        };
+        #[cfg(test)]
+        let spawn = || {
+            self.host_attempts.set(self.host_attempts.get() + 1);
+            if self.host_fail.get() {
+                return Err(std::io::Error::other("injected host spawn failure"));
+            }
+            spawn()
+        };
+        match spawn() {
+            Ok(handle) => {
+                state.host_workers.insert(
+                    id,
+                    HostWorker {
+                        handle: Some(handle),
+                        codex,
+                    },
+                );
+                Ok(())
+            }
+            Err(error) => {
+                if !self.advance(&mut state) || state.epoch == u64::MAX {
+                    self.mark_lost();
+                }
+                Err(error)
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn test_fail_host_spawns(&self, fail: bool) {
+        self.host_fail.set(fail);
+    }
+    #[cfg(test)]
+    pub(super) fn test_host_spawn_attempts(&self) -> usize {
+        self.host_attempts.get()
+    }
+    #[cfg(test)]
+    pub(super) fn test_hold_host_worker(&self, release: std::sync::mpsc::Receiver<()>) {
+        self.host_release.set(Some(release));
+    }
+    #[cfg(test)]
+    pub(super) fn test_host_workers(&self) -> (usize, bool) {
+        self.state.try_borrow().map_or((0, true), |s| {
+            (
+                s.host_workers.len(),
+                self.coverage_lost.get() || s.epoch == u64::MAX,
+            )
+        })
+    }
+}
+
 impl RestoreRuntimeEvidence {
     pub(super) fn new_qwen_scope() -> Self {
         Self {
             scope: Rc::new(()),
             state: RefCell::new(RuntimeEvidenceState {
                 epoch: 0,
+                host_workers: BTreeMap::new(),
                 owners: BTreeMap::new(),
                 witnesses: BTreeMap::new(),
                 runtime_releases: BTreeMap::new(),
@@ -444,6 +565,12 @@ impl RestoreRuntimeEvidence {
             }),
             coverage_lost: Cell::new(false),
             last_epoch: Cell::new(0),
+            #[cfg(test)]
+            host_attempts: Cell::new(0),
+            #[cfg(test)]
+            host_fail: Cell::new(false),
+            #[cfg(test)]
+            host_release: Cell::new(None),
         }
     }
     pub(super) fn mark_lost(&self) {
@@ -1118,6 +1245,25 @@ impl RestoreRuntimeEvidence {
         let Ok(mut state) = self.state.try_borrow_mut() else {
             return;
         };
+        let finished_workers: Vec<_> = state
+            .host_workers
+            .iter_mut()
+            .filter_map(|(&id, worker)| match worker.collect() {
+                Some(true) => Some(id),
+                Some(false) => None,
+                None => {
+                    self.mark_lost();
+                    None
+                }
+            })
+            .collect();
+        for id in finished_workers {
+            if !self.advance(&mut state) || state.epoch == u64::MAX {
+                self.mark_lost();
+                return;
+            }
+            state.host_workers.remove(&id);
+        }
         let finished_runtimes: Vec<_> = state
             .runtime_releases
             .iter()
@@ -1285,6 +1431,7 @@ impl RestoreRuntimeEvidence {
                 epoch: self.last_epoch.get(),
                 coverage_lost: true,
                 qwen_never_started: false,
+                host_workers_pending: false,
                 owners: BTreeMap::new(),
                 speakers: HashMap::new(),
                 recorders: HashMap::new(),
@@ -1397,6 +1544,7 @@ impl RestoreRuntimeEvidence {
             epoch: state.epoch,
             coverage_lost: lost,
             qwen_never_started: state.owners.is_empty() && !lost,
+            host_workers_pending: !state.host_workers.is_empty(),
             owners,
             speakers,
             recorders,
@@ -1415,7 +1563,19 @@ impl WordApp {
             "Other host workers and media stop acknowledgements are not covered",
             "Ink point coverage is not established",
         ];
+        if self
+            .qwen_settings
+            .as_ref()
+            .is_some_and(|editor| !editor.runtime_evidence_matches(&self.restore_runtime_evidence))
+        {
+            unknown.push("Untracked Qwen settings editor");
+        }
         for (present, reason) in [
+            (
+                evidence.host_workers_pending,
+                "Host worker awaiting collection",
+            ),
+            (self.fetch_then_generate, "Generation after download"),
             (self.pending.is_some(), "Pending AI work"),
             (self.batch_running, "Batch work"),
             (self.session.is_some(), "Study session"),
@@ -3417,5 +3577,76 @@ mod h_q_runtime_key_tests {
             assert!(!e.state.borrow().recorder_witnesses.contains_key(&id));
             e.collect_finished();
         }
+    }
+}
+
+#[cfg(test)]
+mod hw_evidence_tests {
+    use super::*;
+    fn collect_empty(e: &RestoreRuntimeEvidence) {
+        let until = Instant::now() + Duration::from_secs(3);
+        while e.test_host_workers().0 != 0 {
+            assert!(Instant::now() < until);
+            e.collect_finished();
+            std::thread::yield_now();
+        }
+    }
+    #[test]
+    fn hw_equal_worker_counts_and_idle_aba_have_distinct_epochs() {
+        let e = RestoreRuntimeEvidence::new_qwen_scope();
+        let initial = e.snapshot().epoch;
+        let mut starts = Vec::new();
+        for _ in 0..2 {
+            let (release, held) = std::sync::mpsc::channel();
+            e.test_hold_host_worker(held);
+            e.spawn_host_worker(|| {}).unwrap();
+            assert_eq!(e.test_host_workers(), (1, false));
+            starts.push(e.snapshot().epoch);
+            release.send(()).unwrap();
+            collect_empty(&e);
+            assert_eq!(e.test_host_workers(), (0, false));
+            assert!(e.snapshot().epoch > *starts.last().unwrap());
+        }
+        assert!(starts[0] > initial);
+        assert!(starts[1] > starts[0]);
+        assert!(e.snapshot().epoch > starts[1]);
+    }
+    #[test]
+    fn hw_read_conflict_is_retryable_but_lost_start_is_sticky() {
+        let e = RestoreRuntimeEvidence::new_qwen_scope();
+        let initial = e.snapshot().epoch;
+        {
+            let _held = e.state.borrow_mut();
+            assert!(e.snapshot().coverage_lost);
+        }
+        assert!(!e.snapshot().coverage_lost);
+        assert_eq!(e.snapshot().epoch, initial);
+        {
+            let _held = e.state.borrow_mut();
+            assert!(e
+                .spawn_host_worker(|| panic!("unregistered closure must not run"))
+                .is_err());
+        }
+        assert!(e.snapshot().coverage_lost);
+        e.host_transition();
+        e.collect_finished();
+        assert!(e.snapshot().coverage_lost);
+    }
+    #[test]
+    fn hw_overflow_rejects_start_without_executing_work_or_resetting_loss() {
+        let e = RestoreRuntimeEvidence::new_qwen_scope();
+        e.state.borrow_mut().epoch = u64::MAX - 1;
+        let ran = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let capture = ran.clone();
+        assert!(e
+            .spawn_host_worker(move || capture.store(true, std::sync::atomic::Ordering::SeqCst))
+            .is_err());
+        assert!(!ran.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(e.snapshot().coverage_lost);
+        assert_eq!(e.test_host_workers().0, 0);
+        e.host_transition();
+        e.collect_finished();
+        assert_eq!(e.snapshot().epoch, u64::MAX);
+        assert!(e.snapshot().coverage_lost);
     }
 }

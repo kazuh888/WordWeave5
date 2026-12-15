@@ -1491,3 +1491,127 @@ fn codex_and_daily_limit_notice_clicks_preserve_dirty_qwen_editor_and_general_dr
         std::fs::remove_dir_all(root).unwrap();
     }
 }
+
+#[test]
+fn hw_probe_spawn_failure_preserves_draft_and_requires_manual_retry() {
+    use super::backup_ui::RestoreRuntimeEvidence;
+    use super::qwen_settings::ProbeState;
+    let ctx = eframe::egui::Context::default();
+    let store = configured_store();
+    let transport = EditorProbe::new(&[200]);
+    let evidence = std::rc::Rc::new(RestoreRuntimeEvidence::new_qwen_scope());
+    let mut editor =
+        QwenConnectionEditor::new_with_transport(store.clone(), transport.clone()).unwrap();
+    editor.bind_runtime_evidence(evidence.clone());
+    *editor.key = "synthetic-preserved-draft".into();
+    evidence.test_fail_host_spawns(true);
+    editor.start_probe(&ctx).unwrap();
+    assert_eq!(
+        editor.probe_state,
+        ProbeState::Completed(Err(qwen_audio::ProbeError::Network))
+    );
+    for _ in 0..4 {
+        editor.poll_probe();
+        evidence.collect_finished();
+    }
+    assert_eq!(evidence.test_host_spawn_attempts(), 1);
+    assert_eq!(evidence.test_host_workers(), (0, false));
+    assert_eq!(transport.count(), 0);
+    assert_eq!(editor.key.as_str(), "synthetic-preserved-draft");
+    assert_eq!(store.saves.load(Ordering::SeqCst), 0);
+    assert_eq!(stored_host(&store).as_deref(), Some(TOKYO));
+    evidence.test_fail_host_spawns(false);
+    editor.start_probe(&ctx).unwrap();
+    wait_for_probe_start(&transport, 1);
+    assert_eq!(evidence.test_host_workers(), (1, false));
+    editor.start_probe(&ctx).unwrap();
+    assert_eq!(
+        evidence.test_host_spawn_attempts(),
+        2,
+        "running double click must not spawn"
+    );
+    transport.complete_one();
+    settle_probe(&mut editor);
+    assert_eq!(
+        editor.probe_state,
+        ProbeState::Completed(Ok(qwen_audio::ProbeSuccess))
+    );
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    while evidence.test_host_workers().0 != 0 {
+        assert!(std::time::Instant::now() < until);
+        evidence.collect_finished();
+        std::thread::yield_now();
+    }
+    assert_eq!(transport.count(), 1);
+    assert_eq!(store.saves.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn hw_probe_cancel_and_editor_drop_do_not_collect_live_thread_or_adopt_late_result() {
+    use super::backup_ui::RestoreRuntimeEvidence;
+    use super::qwen_settings::ProbeState;
+    for drop_editor in [false, true] {
+        let ctx = eframe::egui::Context::default();
+        let store = configured_store();
+        let transport = EditorProbe::new(&[200]);
+        let evidence = std::rc::Rc::new(RestoreRuntimeEvidence::new_qwen_scope());
+        let mut editor =
+            QwenConnectionEditor::new_with_transport(store.clone(), transport.clone()).unwrap();
+        editor.bind_runtime_evidence(evidence.clone());
+        let (release, held) = std::sync::mpsc::channel();
+        evidence.test_hold_host_worker(held);
+        editor.start_probe(&ctx).unwrap();
+        wait_for_probe_start(&transport, 1);
+        transport.complete_one();
+        editor.cancel_probe();
+        let mut editor = if drop_editor {
+            drop(editor);
+            None
+        } else {
+            Some(editor)
+        };
+        for _ in 0..3 {
+            if let Some(editor) = &mut editor {
+                editor.poll_probe();
+                assert_eq!(
+                    editor.probe_state,
+                    ProbeState::Completed(Err(qwen_audio::ProbeError::Cancelled))
+                );
+            }
+            evidence.collect_finished();
+            assert_eq!(evidence.test_host_workers(), (1, false));
+        }
+        assert_eq!(transport.count(), 1);
+        assert_eq!(store.saves.load(Ordering::SeqCst), 0);
+        assert_eq!(stored_host(&store).as_deref(), Some(TOKYO));
+        release.send(()).unwrap();
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while evidence.test_host_workers().0 != 0 {
+            assert!(std::time::Instant::now() < until);
+            evidence.collect_finished();
+            std::thread::yield_now();
+        }
+        assert!(!evidence.test_host_workers().1);
+    }
+}
+
+#[test]
+fn hw_unbound_running_probe_cannot_be_rebound_into_known_host_scope() {
+    use super::backup_ui::RestoreRuntimeEvidence;
+    let ctx = eframe::egui::Context::default();
+    let store = configured_store();
+    let transport = EditorProbe::new(&[200]);
+    let evidence = std::rc::Rc::new(RestoreRuntimeEvidence::new_qwen_scope());
+    let mut editor =
+        QwenConnectionEditor::new_with_transport(store.clone(), transport.clone()).unwrap();
+    editor.start_probe(&ctx).unwrap();
+    wait_for_probe_start(&transport, 1);
+    assert!(!editor.runtime_evidence_matches(&evidence));
+    editor.bind_runtime_evidence(evidence.clone());
+    assert!(!editor.runtime_evidence_matches(&evidence));
+    transport.complete_one();
+    settle_probe(&mut editor);
+    assert!(!editor.runtime_evidence_matches(&evidence));
+    assert_eq!(store.saves.load(Ordering::SeqCst), 0);
+    assert_eq!(transport.count(), 1);
+}
