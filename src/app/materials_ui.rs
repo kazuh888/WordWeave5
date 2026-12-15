@@ -302,7 +302,6 @@ impl WordApp {
                         self.dirty = true;
                     }
                     if ui.ww_button("日本文を登録し、英文を生成・登録").clicked() {
-                        self.persist();
                         self.launch_content(2, Some(entry.clone()));
                     }
                     ui.small("日本語原文を先に保存する。生成失敗時も原文は残り、再試行できる。");
@@ -329,6 +328,7 @@ impl WordApp {
                 ui.separator();
                 let mut suspended = self.progress.suspended.contains(&entry.id);
                 if ui.checkbox(&mut suspended, "この教材を学習対象から外す（記録は保持）").changed() {
+                    if self.refuse_progress_conflict() { return; }
                     if suspended { self.progress.suspended.insert(entry.id.clone()); }
                     else { self.progress.suspended.remove(&entry.id); }
                     self.dirty = true;

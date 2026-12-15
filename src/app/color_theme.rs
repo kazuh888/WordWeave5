@@ -334,6 +334,7 @@ impl WordApp {
     }
 
     pub(super) fn save_color_editor(&mut self) -> Result<(), String> {
+        self.ensure_progress_writer_available()?;
         let editor = self
             .color_editor
             .as_ref()
@@ -558,7 +559,7 @@ impl WordApp {
         }
         match action {
             1 => match self.save_color_editor() {
-                Ok(()) => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+                Ok(()) => self.reissue_close(ctx),
                 Err(error) => {
                     if let Some(editor) = &mut self.color_editor {
                         editor.save_error = Some(error);
@@ -567,7 +568,7 @@ impl WordApp {
             },
             2 => {
                 self.cancel_color_editor();
-                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                self.reissue_close(ctx);
             }
             3 => {
                 if let Some(editor) = &mut self.color_editor {

@@ -784,9 +784,22 @@ pub(crate) mod c0_recorder_tests {
         pub(crate) fail_pause: AtomicBool,
         guards: Mutex<Vec<CallbackGuard>>,
         buffers: Mutex<Option<Arc<Mutex<CaptureBuffer>>>>,
+        live_error: Mutex<Option<std::sync::Weak<Mutex<Option<String>>>>>,
         during_drop: Mutex<Option<RecorderSnapshot>>,
     }
     impl Probe {
+        /// Simulates the live error callback without retaining the input owner.
+        /// Case.warning independently controls the existing final Drop warning.
+        pub(crate) fn set_live_error(&self, message: &str) {
+            let error = self
+                .live_error
+                .lock()
+                .unwrap()
+                .as_ref()
+                .and_then(std::sync::Weak::upgrade)
+                .expect("synthetic recorder must still own its error buffer");
+            *error.lock().unwrap() = Some(message.to_owned());
+        }
         pub(crate) fn calls(&self) -> (usize, usize, usize) {
             (
                 self.plays.load(Ordering::SeqCst),
@@ -890,6 +903,7 @@ pub(crate) mod c0_recorder_tests {
             }));
             let error = Arc::new(Mutex::new(None));
             *case.probe.buffers.lock().unwrap() = Some(samples.clone());
+            *case.probe.live_error.lock().unwrap() = Some(Arc::downgrade(&error));
             let sample_rate = case.sample_rate;
             Ok(PreparedInput {
                 backend: InputBackend::Fixture(Box::new(Input {

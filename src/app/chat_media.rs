@@ -658,6 +658,7 @@ impl WordApp {
         Ok(texts)
     }
     fn add_chat_attachment(&mut self, id: &str, attachment: Attachment) -> Result<(), String> {
+        self.ensure_progress_writer_available()?;
         let mut next = self.progress.clone();
         let chat = next
             .chats
@@ -681,6 +682,10 @@ impl WordApp {
         Ok(())
     }
     pub(super) fn save_chat_recording(&mut self, id: &str, wav: Vec<u8>) {
+        if self.refuse_progress_conflict() {
+            self.unsaved_chat_audio = Some((id.into(), wav));
+            return;
+        }
         let operation = DiagnosticOperation::begin(DiagnosticEntry::Storage);
         let result = (|| {
             let original = self.asset_store()?.put(AssetKind::AudioWav, &wav)?;
@@ -924,6 +929,9 @@ impl WordApp {
             return;
         }
         if approve {
+            if self.refuse_progress_conflict() {
+                return;
+            }
             let pending = self.pending_chat_file_send.take().unwrap();
             let unchanged = self
                 .progress
@@ -945,6 +953,7 @@ impl WordApp {
         id: &str,
         path: &std::path::Path,
     ) -> Result<(), String> {
+        self.ensure_progress_writer_available()?;
         use std::io::Read;
         let name = path
             .file_name()
@@ -1041,6 +1050,7 @@ impl WordApp {
         Ok(())
     }
     pub(super) fn export_chat_annotation(&mut self, dest: &std::path::Path) -> Result<(), String> {
+        self.ensure_progress_writer_available()?;
         let (ink, background, composite) = self.annotation.files()?;
         let files = [
             ("ink.json", ink),
@@ -1078,7 +1088,7 @@ impl WordApp {
         self.exit_media_requested = false;
         self.exit_media_scroll_to_warning = false;
         self.chat_media_open = false;
-        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        self.reissue_close(ctx);
     }
     fn chat_annotation_discard_controls(&mut self, ui: &mut egui::Ui) {
         if !self.annotation.frozen() && self.annotation.text.is_empty() {
@@ -1595,11 +1605,17 @@ impl WordApp {
             }
         }
         if retry {
+            if self.refuse_progress_conflict() {
+                return;
+            }
             if let Some((id, bytes)) = self.unsaved_chat_audio.take() {
                 self.save_chat_recording(&id, bytes);
             }
         }
         if let Some((id, index)) = detach {
+            if self.refuse_progress_conflict() {
+                return;
+            }
             let operation = DiagnosticOperation::begin(DiagnosticEntry::Chat);
             let mut next = self.progress.clone();
             if let Some(chat) = next.chats.iter_mut().find(|c| c.id == id) {
@@ -1644,6 +1660,7 @@ impl WordApp {
         }
         if attach {
             let result = (|| {
+                self.ensure_progress_writer_available()?;
                 let id = self
                     .progress
                     .chats
@@ -1686,7 +1703,7 @@ impl WordApp {
             self.exit_media_requested = false;
             self.exit_media_scroll_to_warning = false;
             self.chat_media_open = false;
-            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            self.reissue_close(ctx);
         }
     }
 }

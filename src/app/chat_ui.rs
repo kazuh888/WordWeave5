@@ -496,6 +496,9 @@ impl WordApp {
     }
 
     fn confirm_chat_drop(&mut self) {
+        if self.refuse_progress_conflict() {
+            return;
+        }
         let Some(proposal) = self.pending_chat_drop.take() else {
             return;
         };
@@ -1142,6 +1145,9 @@ impl WordApp {
     }
 
     fn set_chat_entry_deleted(&mut self, id: &str, deleted: bool) -> bool {
+        if self.refuse_progress_conflict() {
+            return false;
+        }
         let mut next = self.progress.clone();
         if deleted {
             next.deleted_entries.insert(id.to_owned());

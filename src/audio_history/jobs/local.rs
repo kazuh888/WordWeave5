@@ -155,6 +155,10 @@ pub struct StartedLocal {
 }
 
 impl StartedLocal {
+    pub fn saved(&self) -> &SavedTrial {
+        &self.saved
+    }
+
     pub fn run(&self) -> &AnalysisRun {
         &self.running
     }
@@ -369,6 +373,8 @@ impl HistoryWorker {
         let budget = control.available(&[])?;
         #[cfg(test)]
         event(LocalEvent::DecodeStart { deadline, budget });
+        #[cfg(debug_assertions)]
+        debug_worker::event(debug_worker::Event::Decode);
         let (decoded, stopped, warning) = AudioInput::decode_observed(
             original,
             &control.token,
@@ -724,6 +730,8 @@ impl StartedLocal {
             profile: &self.running.profile,
             limits: &limits,
         };
+        #[cfg(debug_assertions)]
+        debug_worker::event(debug_worker::Event::Analyze);
         let report = analyze(request, &pitch, &control.token).map_err(|e| e.kind)?;
         report.validate().map_err(|e| e.kind)?;
         Ok(report)

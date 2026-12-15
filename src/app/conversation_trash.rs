@@ -226,6 +226,7 @@ impl WordApp {
     }
 
     pub(super) fn create_conversation(&mut self) -> Result<(), String> {
+        self.ensure_progress_writer_available()?;
         self.chat_change_allowed()?;
         let mut next = self.progress.clone();
         next.chats.push(wordweave5::chat::Conversation::new());
@@ -245,6 +246,7 @@ impl WordApp {
         id: &str,
         deleted: bool,
     ) -> Result<(), String> {
+        self.ensure_progress_writer_available()?;
         self.chat_change_allowed()?;
         let operation = DiagnosticOperation::begin(DiagnosticEntry::Chat);
         let mut next = self.progress.clone();
@@ -321,6 +323,9 @@ impl WordApp {
                     });
                 });
             if apply {
+                if self.refuse_progress_conflict() {
+                    return;
+                }
                 match self.set_conversation_deleted(&id, true) {
                     Ok(()) => self.pending_chat_delete = None,
                     Err(error) => {

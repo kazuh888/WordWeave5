@@ -36,7 +36,8 @@ pub(super) struct RestoreRuntimeSnapshot {
     shared_speaker: media::SharedSpeakerObservation,
     qwen: Option<QwenRuntimeSnapshot>,
     progress_drafts_in_preservation_scope: bool,
-    i6_not_installed: bool,
+    #[cfg(not(feature = "early-trial"))]
+    history: history_jobs::HistoryObservation,
 }
 impl RestoreRuntimeSnapshot {
     pub(super) fn decision(&self) -> RestoreRuntimeDecision {
@@ -51,7 +52,7 @@ impl RestoreRuntimeSnapshot {
             && self.evidence.recorders == other.evidence.recorders
             && self.evidence.audio_loads == other.evidence.audio_loads
             && self.shared_speaker == other.shared_speaker
-            && self.i6_not_installed == other.i6_not_installed
+            && self.same_history(other)
             && self.evidence.owners.len() == other.evidence.owners.len()
             && self.evidence.owners.iter().all(|(id, a)| {
                 other.evidence.owners.get(id).is_some_and(|b| {
@@ -488,6 +489,13 @@ impl HostWorker {
 }
 
 impl RestoreRuntimeEvidence {
+    #[cfg(not(feature = "early-trial"))]
+    pub(super) fn history_transition(&self) -> bool {
+        let before = self.last_epoch.get();
+        self.host_transition();
+        self.last_epoch.get() > before && self.last_epoch.get() < u64::MAX
+    }
+
     pub(super) fn host_transition(&self) {
         let Ok(mut state) = self.state.try_borrow_mut() else {
             self.mark_lost();
@@ -1636,6 +1644,20 @@ impl WordApp {
         let mut busy = Vec::new();
         let mut unsaved = Vec::new();
         let mut unknown = Vec::new();
+        #[cfg(not(feature = "early-trial"))]
+        let history = {
+            let history = self.observe_history_jobs();
+            if let Some(reason) = history.loss {
+                unknown.push(reason);
+            }
+            if history.busy {
+                busy.push("History job");
+            }
+            if history.unsaved {
+                unsaved.push("Unsaved history");
+            }
+            history
+        };
         let shared_speaker = self.speaker.restore_observation();
         if shared_speaker.lost {
             unknown.push("Shared playback or synthesis evidence is unavailable or lost");
@@ -1946,7 +1968,8 @@ impl WordApp {
             evidence,
             qwen,
             progress_drafts_in_preservation_scope: true,
-            i6_not_installed: true,
+            #[cfg(not(feature = "early-trial"))]
+            history,
         }
     }
 }
@@ -1963,6 +1986,18 @@ const RESTORE_CHANGED: &str = "確認中に処理の状態が変わった。";
 const BACKUP_EXCLUSIONS: &str = "未保存の音声原本・評価結果、進行中の処理そのもの、実行記録、認証情報、処理待ちの語彙一覧は含まれない。";
 
 impl RestoreRuntimeSnapshot {
+    fn same_history(&self, other: &Self) -> bool {
+        #[cfg(not(feature = "early-trial"))]
+        {
+            self.history == other.history
+        }
+        #[cfg(feature = "early-trial")]
+        {
+            let _ = other;
+            true
+        }
+    }
+
     fn require_ready(&self) -> Result<(), String> {
         if matches!(self.decision(), RestoreRuntimeDecision::Ready) {
             return Ok(());
@@ -1975,6 +2010,7 @@ impl RestoreRuntimeSnapshot {
         }
         for &reason in self.unsaved_reasons.iter().chain(&self.busy_reasons) {
             let action = match reason {
+                "History job" | "Unsaved history" => "音声履歴の処理と未保存の内容を確認してください。",
                 "Unsaved settings" => "未保存の設定がある。変更を残すには設定の「保存」を、変更を取り消すには「キャンセル」を選んでください。",
                 "Color editor draft" => "配色の保存かキャンセルを終えてください。",
                 "Unsaved chat audio" | "Unsaved recording" => "未保存の録音を確認してください。",
@@ -2032,6 +2068,7 @@ fn omissions_text(omissions: &backup::BackupOmissions) -> String {
 
 impl WordApp {
     pub(super) fn export_backup_to(&self, dest: &std::path::Path) -> Result<String, String> {
+        self.ensure_progress_writer_available()?;
         let storage = self.storage.as_ref().ok_or("保存先がありません。")?;
         #[cfg(feature = "early-trial")]
         let coverage = {
@@ -2053,6 +2090,7 @@ impl WordApp {
     }
 
     pub(super) fn prepare_restore_from(&mut self, path: PathBuf) -> Result<(), String> {
+        self.ensure_progress_writer_available()?;
         let prepared = backup::prepare(path)?;
         #[cfg(not(feature = "early-trial"))]
         let prepared = prepared.preview(
@@ -2289,6 +2327,8 @@ impl WordApp {
             Ok((deck, progress)) => {
                 self.deck = deck;
                 self.progress = progress;
+                #[cfg(not(feature = "early-trial"))]
+                self.history_jobs.restored();
                 self.dirty = false;
                 self.fatal = None;
                 self.reset_chat_view_after_restore();

@@ -1233,19 +1233,23 @@ impl QwenDialog {
             actions.push(QwenAction::Restart);
         }
     }
-    pub(super) fn render(&mut self, ctx: &egui::Context) -> bool {
-        #[cfg(test)]
-        ctx.data_mut(|data| data.remove::<String>(egui::Id::new("qwen-disposition-text")));
+    pub(super) fn poll_recording_limit(&mut self) {
         if self.recorder.as_ref().is_some_and(|r| {
-            recording_stop_due(
+            let elapsed = r.elapsed().max(
                 self.recording_started
                     .map(|t| t.elapsed())
-                    .unwrap_or_else(|| r.elapsed()),
-                r.error().is_some(),
-            )
+                    .unwrap_or_default(),
+            );
+            recording_stop_due(elapsed, r.error().is_some())
         }) {
             self.finish_recording();
         }
+    }
+
+    pub(super) fn render(&mut self, ctx: &egui::Context) -> bool {
+        #[cfg(test)]
+        ctx.data_mut(|data| data.remove::<String>(egui::Id::new("qwen-disposition-text")));
+        self.poll_recording_limit();
         let mut playing = false;
         if let Some(speaker) = self.speaker.as_mut() {
             match speaker.snapshot() {

@@ -25,6 +25,50 @@ pub use local::{
     measure_local, JobControl, LocalCompletion, LocalFailure, LocalStop, StartedLocal,
 };
 
+// The Windows binary's tests link this library without cfg(test). Scope the
+// observer to one debug worker. It sees only event kinds, never request data.
+#[cfg(debug_assertions)]
+#[doc(hidden)]
+pub mod debug_worker {
+    use std::cell::RefCell;
+
+    #[derive(Clone, Copy)]
+    pub enum Event {
+        WriterHeld,
+        Decode,
+        Analyze,
+        RunningBeforeCommit,
+        RunningAfterCommit,
+        TerminalBeforeCommit,
+        TerminalAfterCommit,
+    }
+
+    type Observer = Box<dyn Fn(Event) -> bool>;
+    thread_local! {
+        static OBSERVER: RefCell<Option<Observer>> = const { RefCell::new(None) };
+    }
+
+    pub struct Scope(std::marker::PhantomData<std::rc::Rc<()>>);
+
+    impl Drop for Scope {
+        fn drop(&mut self) {
+            OBSERVER.with(|cell| cell.take());
+        }
+    }
+
+    pub fn observe(f: impl Fn(Event) -> bool + 'static) -> Scope {
+        OBSERVER.with(|cell| {
+            assert!(cell.borrow().is_none());
+            cell.replace(Some(Box::new(f)));
+        });
+        Scope(std::marker::PhantomData)
+    }
+
+    pub(crate) fn event(event: Event) -> bool {
+        OBSERVER.with(|cell| cell.borrow().as_ref().is_some_and(|f| f(event)))
+    }
+}
+
 #[cfg(test)]
 mod local_tests;
 
@@ -91,8 +135,28 @@ fn recorded_now() -> RecordedAt {
 
 pub struct HistoryWorker {
     storage: Storage,
+    next_write: Option<WriteObservation>,
 }
 
+// Display identities only. The observation carries no payload, completion
+// signal or authority to publish, commit, recover or execute an operation.
+#[derive(Clone)]
+pub struct WriteObservation(Arc<std::sync::OnceLock<WriteIdentity>>);
+
+impl WriteObservation {
+    pub fn get(&self) -> Option<&WriteIdentity> {
+        self.0.get()
+    }
+}
+
+#[derive(Clone)]
+pub struct WriteIdentity {
+    pub trial: TrialId,
+    pub run: Option<RunId>,
+    pub operation: OperationId,
+}
+
+#[derive(Clone)]
 pub struct DraftMetadata {
     pub source: SourceTag,
     pub reference: String,
@@ -102,6 +166,7 @@ pub struct DraftMetadata {
     pub claim: PracticeClaim,
 }
 
+#[derive(Clone)]
 pub struct SaveDraft {
     audio: AudioInput,
     metadata: DraftMetadata,
@@ -147,6 +212,19 @@ pub struct SaveAttempt {
 }
 
 impl SaveAttempt {
+    pub fn identity(&self) -> WriteIdentity {
+        let mutation = self.request.mutation();
+        WriteIdentity {
+            trial: mutation.affected().clone(),
+            run: match mutation {
+                HistoryMutation::AddAnalysisRun { run, .. } => Some(run.id.clone()),
+                HistoryMutation::AddAdviceRun { run, .. } => Some(run.id.clone()),
+                _ => None,
+            },
+            operation: self.operation.clone(),
+        }
+    }
+
     pub fn operation(&self) -> &OperationId {
         &self.operation
     }
@@ -235,7 +313,14 @@ impl HistoryWorker {
     pub fn for_store(storage: &Storage) -> Result<Self, HistoryError> {
         Ok(Self {
             storage: storage.try_clone_for_history()?,
+            next_write: None,
         })
+    }
+
+    pub fn observe_next_write(&mut self) -> WriteObservation {
+        self.next_write
+            .get_or_insert_with(|| WriteObservation(Arc::default()))
+            .clone()
     }
 
     fn writer(&mut self) -> Result<HistoryWriter<'_>, HistoryError> {
@@ -732,6 +817,9 @@ impl HistoryWorker {
         resolution: Option<&InterruptedResolution>,
     ) -> PersistReport {
         use PersistOutcome::*;
+        if let Some(observation) = self.next_write.take() {
+            let _ = observation.0.set(attempt.identity());
+        }
         let committed = match self.publish(attempt, cancel) {
             Err(err) if attempt.confirm_only.load(Ordering::Acquire) => {
                 return Unconfirmed(err).into()
@@ -746,7 +834,32 @@ impl HistoryWorker {
                         return Failed(err).into();
                     }
                 }
+                #[cfg(debug_assertions)]
+                let after = {
+                    use debug_worker::{event, Event::*};
+                    match attempt.request.mutation() {
+                        HistoryMutation::AddAnalysisRun { run, .. }
+                            if run.state == AnalysisRunState::Running =>
+                        {
+                            event(RunningBeforeCommit);
+                            Some(RunningAfterCommit)
+                        }
+                        HistoryMutation::AddAnalysisRun { .. } => {
+                            if event(TerminalBeforeCommit) {
+                                return Failed(error(HistoryErrorKind::Io)).into();
+                            }
+                            Some(TerminalAfterCommit)
+                        }
+                        _ => None,
+                    }
+                };
                 let result = self.commit(&published, cancel);
+                #[cfg(debug_assertions)]
+                if matches!(result, Ok(HistoryCommitOutcome::Committed(_))) {
+                    if let Some(event) = after {
+                        debug_worker::event(event);
+                    }
+                }
                 if matches!(result, Ok(HistoryCommitOutcome::CancelledBeforeCommit)) {
                     return CancelledBeforeCommit.into();
                 }
@@ -907,6 +1020,12 @@ pub struct InterruptedResolution {
     plan: InterruptedPlan,
     attempt: Option<SaveAttempt>,
     started: AtomicBool,
+}
+
+impl InterruptedResolution {
+    pub fn operation(&self) -> Option<&OperationId> {
+        self.attempt.as_ref().map(SaveAttempt::operation)
+    }
 }
 
 impl HistoryWorker {

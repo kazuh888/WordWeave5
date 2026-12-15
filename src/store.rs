@@ -713,6 +713,10 @@ pub(crate) enum ProgressGateError {
 static PROGRESS_WRITE: Mutex<()> = Mutex::new(());
 // Only a holder of PROGRESS_WRITE may inspect or change this flag.
 static PROGRESS_WRITE_BLOCKED: AtomicBool = AtomicBool::new(false);
+// A one-way notification for the history host. Absence is never authority
+// to write: writers must still acquire the guard and call ensure_writable.
+#[cfg(all(windows, not(feature = "early-trial")))]
+static WRITES_STOPPED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
 thread_local! {
     static PROGRESS_WRITE_HELD: Cell<bool> = const { Cell::new(false) };
 }
@@ -737,6 +741,11 @@ pub(crate) struct ProgressWriteGuard {
 pub(crate) fn acquire_progress_write() -> Result<ProgressWriteGuard, ProgressGateError> {
     let guard = acquire_progress_exclusion()?;
     guard.ensure_writable()?;
+    #[cfg(all(windows, not(feature = "early-trial"), debug_assertions))]
+    {
+        use crate::audio_history::jobs::debug_worker;
+        debug_worker::event(debug_worker::Event::WriterHeld);
+    }
     Ok(guard)
 }
 
@@ -762,6 +771,8 @@ impl ProgressWriteGuard {
 
     pub(crate) fn block_writes(&self) {
         PROGRESS_WRITE_BLOCKED.store(true, Ordering::Relaxed);
+        #[cfg(all(windows, not(feature = "early-trial")))]
+        let _ = WRITES_STOPPED.set(());
     }
 }
 
@@ -2147,6 +2158,11 @@ fn history_commit_pending(root: &Path) -> Result<(), HistoryError> {
 }
 
 impl Storage {
+    #[cfg(all(windows, not(feature = "early-trial")))]
+    pub fn progress_writes_blocked(&self) -> bool {
+        WRITES_STOPPED.get().is_some() || PROGRESS_WRITE.is_poisoned()
+    }
+
     pub fn save_progress(&self, candidate: &Progress) -> Result<Progress, String> {
         self.save_progress_with_limit_and_faults(
             candidate,
@@ -11855,14 +11871,22 @@ pub(crate) mod i2_gate_tests {
                 let temp = Temp::new();
                 let storage = Storage::at(temp.root.join("host")).unwrap();
                 let before = tree(&temp.root);
+                #[cfg(not(feature = "early-trial"))]
+                assert!(!storage.progress_writes_blocked());
                 let guard = acquire_progress_write().expect("valid guard before deliberate poison");
                 assert_eq!(guard.ensure_writable(), Ok(()));
+                #[cfg(not(feature = "early-trial"))]
+                assert!(!storage.progress_writes_blocked());
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
                     let _guard = guard;
                     panic!("deliberate private gate poison");
                 }));
                 assert!(result.is_err());
+                #[cfg(not(feature = "early-trial"))]
+                assert!(storage.progress_writes_blocked());
                 for _ in 0..2 {
+                    #[cfg(not(feature = "early-trial"))]
+                    assert!(storage.progress_writes_blocked());
                     assert!(matches!(
                         acquire_progress_write(),
                         Err(ProgressGateError::Poisoned)
@@ -13281,12 +13305,22 @@ mod i2_progress_tests {
             )
             .unwrap();
             let before = tree(&temp.root);
+            #[cfg(not(feature = "early-trial"))]
+            assert!(!storage.progress_writes_blocked());
             let guard = acquire_progress_write().unwrap();
+            #[cfg(not(feature = "early-trial"))]
+            assert!(!storage.progress_writes_blocked());
             guard.block_writes();
+            #[cfg(not(feature = "early-trial"))]
+            assert!(storage.progress_writes_blocked());
             drop(guard);
+            #[cfg(not(feature = "early-trial"))]
+            assert!(storage.progress_writes_blocked());
             assert_eq!(storage.read_progress().unwrap().version, 2);
             assert_eq!(ProgressHistoryHead.read_current(&storage).unwrap(), None);
             assert!(storage.load().is_err());
+            #[cfg(not(feature = "early-trial"))]
+            assert!(storage.progress_writes_blocked());
             assert!(tree(&temp.root) == before);
             println!("WW5_PROGRESS_CHILD_OK");
             return;

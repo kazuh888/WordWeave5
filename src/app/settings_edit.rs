@@ -529,6 +529,7 @@ impl WordApp {
     }
 
     pub(super) fn save_settings(&mut self, ctx: &egui::Context) -> Result<(), String> {
+        self.ensure_progress_writer_available()?;
         if self.color_editor.is_some() {
             return Err("配色の保存かキャンセルを終えてから通常設定を保存してください。".into());
         }
@@ -651,7 +652,7 @@ impl WordApp {
             self.settings_editor = SettingsEditor::default();
             match destination {
                 Destination::Page(page) => self.page = page,
-                Destination::Close => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+                Destination::Close => self.reissue_close(ctx),
                 Destination::ColorEditor => self.begin_color_editor(),
             }
         }

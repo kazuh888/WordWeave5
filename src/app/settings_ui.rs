@@ -1253,6 +1253,12 @@ impl WordApp {
         dest: &std::path::Path,
         bytes: &[u8],
     ) -> Result<(), String> {
+        // Only this external copy is available after a stopped, joined writer.
+        // write_external_file still checks the export gate and destination.
+        #[cfg(not(feature = "early-trial"))]
+        if !self.history_jobs.can_rescue_externally() {
+            self.ensure_progress_writer_available()?;
+        }
         match &self.storage {
             Some(storage) => store::write_external_file(&storage.dir, dest, bytes),
             None => store::write_external_file(&store::resolve_storage_root()?, dest, bytes),

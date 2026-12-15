@@ -427,6 +427,10 @@ mod dashboard;
 mod gfm_tests;
 #[cfg(test)]
 mod harness_tests;
+#[cfg(all(windows, not(feature = "early-trial")))]
+mod history_jobs;
+#[cfg(all(test, windows, not(feature = "early-trial")))]
+mod history_jobs_tests;
 mod home_art;
 #[cfg(test)]
 mod home_render_tests;
@@ -665,6 +669,10 @@ pub struct WordApp {
     recorder: Option<Recorder>,
     qwen_dialog: Option<qwen_reading_ui::QwenDialog>,
     restore_runtime_evidence: std::rc::Rc<backup_ui::RestoreRuntimeEvidence>,
+    #[cfg(not(feature = "early-trial"))]
+    history_owner: Option<u64>,
+    #[cfg(not(feature = "early-trial"))]
+    history_jobs: history_jobs::HistoryJobs,
     qwen_settings: Option<qwen_settings::QwenConnectionEditor>,
     qwen_probe_transport: Option<std::sync::Arc<dyn qwen_audio::ProbeTransport>>,
     qwen_store: std::sync::Arc<dyn qwen_audio::CredentialStore>,
@@ -991,6 +999,11 @@ impl WordApp {
         {
             fatal = Some(error);
         }
+        let restore_runtime_evidence =
+            std::rc::Rc::new(backup_ui::RestoreRuntimeEvidence::new_qwen_scope());
+        #[cfg(not(feature = "early-trial"))]
+        let (history_jobs, history_owner) =
+            history_jobs::HistoryJobs::register(&restore_runtime_evidence);
         Self {
             storage,
             fatal,
@@ -1016,9 +1029,11 @@ impl WordApp {
             speech_operation: None,
             recorder: None,
             qwen_dialog: None,
-            restore_runtime_evidence: std::rc::Rc::new(
-                backup_ui::RestoreRuntimeEvidence::new_qwen_scope(),
-            ),
+            restore_runtime_evidence,
+            #[cfg(not(feature = "early-trial"))]
+            history_jobs,
+            #[cfg(not(feature = "early-trial"))]
+            history_owner,
             qwen_settings: None,
             qwen_probe_transport: None,
             qwen_store: qwen_settings::default_store(),
@@ -1109,8 +1124,29 @@ impl WordApp {
             discard_annotation_confirm: false,
         }
     }
+    fn ensure_progress_writer_available(&self) -> Result<(), String> {
+        #[cfg(not(feature = "early-trial"))]
+        if self.history_jobs.writer_pending() {
+            return Err("履歴を保存中です。完了後にもう一度操作してください".into());
+        }
+        Ok(())
+    }
+
+    fn refuse_progress_conflict(&mut self) -> bool {
+        if let Err(error) = self.ensure_progress_writer_available() {
+            self.notify_blocked(error);
+            return true;
+        }
+        false
+    }
+
     fn persist(&mut self) {
         if self.fatal.is_some() {
+            return;
+        }
+        #[cfg(not(feature = "early-trial"))]
+        if self.history_jobs.defer_progress_save() {
+            self.dirty = true;
             return;
         }
         if let Some(storage) = &self.storage {
@@ -1119,6 +1155,8 @@ impl WordApp {
                 Ok(saved) => {
                     self.progress = saved;
                     operation.event(DiagnosticStage::Save, DiagnosticEvent::Completed);
+                    #[cfg(all(test, not(feature = "early-trial")))]
+                    self.history_jobs.note_progress_commit();
                     self.dirty = false;
                     self.last_save = Instant::now();
                 }
@@ -1240,6 +1278,9 @@ impl WordApp {
         if self.session.is_none() || self.pending.is_some() || self.recorder.is_some() {
             return;
         }
+        if self.current.is_some() && self.refuse_progress_conflict() {
+            return;
+        }
         self.credit_time();
         self.persist();
         if self.fatal.is_some() {
@@ -1268,6 +1309,9 @@ impl WordApp {
         let Some(task) = self.current.clone() else {
             return;
         };
+        if self.refuse_progress_conflict() {
+            return;
+        }
         let key = task.key(&self.deck);
         let recently_seen = self
             .session
@@ -1304,6 +1348,16 @@ impl WordApp {
             self.next();
         }
     }
+    fn poll_recording_limit(&mut self) {
+        if self
+            .recorder
+            .as_ref()
+            .is_some_and(|r| qwen_reading_ui::recording_stop_due(r.elapsed(), r.error().is_some()))
+        {
+            self.stop_recording();
+        }
+    }
+
     fn tick(&mut self, ctx: &egui::Context) {
         let delta = self.last_frame.elapsed().min(Duration::from_secs(1));
         self.last_frame = Instant::now();
@@ -1319,20 +1373,22 @@ impl WordApp {
                 }
             }
         }
-        if self
-            .recorder
-            .as_ref()
-            .is_some_and(|r| r.elapsed() >= Duration::from_secs(30) || r.error().is_some())
-        {
-            self.stop_recording();
-        }
+        self.poll_recording_limit();
         if self.last_save.elapsed() > Duration::from_secs(20) {
             self.credit_time();
             if self.dirty {
                 self.persist();
             }
         }
-        let outcome = self.pending.as_ref().map(|p| p.rx.try_recv());
+        // A generated entry is imported transactionally. Leave its completed
+        // message in the existing receiver until import can run without blocking.
+        let outcome = self
+            .pending
+            .as_ref()
+            .filter(|p| {
+                p.kind != Activity::Generate || self.ensure_progress_writer_available().is_ok()
+            })
+            .map(|p| p.rx.try_recv());
         if let Some(result) = outcome {
             match result {
                 Ok(r) => {
@@ -1488,9 +1544,12 @@ impl WordApp {
                                     self.chat_target.clear();
                                     self.dirty = true;
                                     self.persist();
-                                    if self.fatal.is_none() {
+                                    if self.fatal.is_none() && !self.dirty {
                                         self.message =
                                             "回答を会話履歴に保存した。続けて質問できる。".into();
+                                    } else if self.fatal.is_none() {
+                                        self.message =
+                                            "回答を受け取りました。会話履歴は保存待ちです。".into();
                                     }
                                 }
                                 Err(e) => {
@@ -1550,7 +1609,11 @@ impl WordApp {
                 Err(TryRecvError::Empty) => {}
             }
         }
-        if self.batch_running && self.pending.is_none() && self.fatal.is_none() {
+        if self.batch_running
+            && self.pending.is_none()
+            && self.fatal.is_none()
+            && self.ensure_progress_writer_available().is_ok()
+        {
             self.launch_next_word();
         }
     }
@@ -1575,6 +1638,9 @@ impl WordApp {
     }
     fn launch_ai(&mut self, action: u8) {
         if self.pending.is_some() || self.recorder.is_some() || self.fatal.is_some() {
+            return;
+        }
+        if self.refuse_progress_conflict() {
             return;
         }
         let config = match ai::Config::from_settings(&self.progress.settings) {
@@ -2204,6 +2270,9 @@ impl WordApp {
         if self.pending.is_some() || self.session.is_some() || self.fatal.is_some() {
             return;
         }
+        if self.refuse_progress_conflict() {
+            return;
+        }
         let deck = &self.deck;
         let existing = |w: &str| {
             deck.iter().any(|e| {
@@ -2305,6 +2374,9 @@ impl WordApp {
         self.message = started;
     }
     fn reserve_generation(&mut self) -> bool {
+        if self.refuse_progress_conflict() {
+            return false;
+        }
         if self.progress.ai_calls.get(&today()).copied().unwrap_or(0)
             >= self.progress.settings.ai_daily_limit
         {
@@ -2323,6 +2395,15 @@ impl WordApp {
             || self.fatal.is_some()
         {
             return;
+        }
+        if action == 2 {
+            if self.refuse_progress_conflict() {
+                return;
+            }
+            self.persist();
+            if self.fatal.is_some() || self.storage.is_none() {
+                return;
+            }
         }
         let request_settings = if action == 0 {
             self.settings_for_ui()
@@ -2794,6 +2875,9 @@ impl WordApp {
                 }
             }
         }
+        if commit && self.refuse_progress_conflict() {
+            return;
+        }
         if discard {
             self.progress.material_draft = None;
             self.material_selection_epoch = self.material_selection_epoch.wrapping_add(1);
@@ -2855,6 +2939,7 @@ impl WordApp {
         }
     }
     fn import_deck(&mut self, items: Vec<Entry>) -> Result<(), String> {
+        self.ensure_progress_writer_available()?;
         if self.session.is_some() || self.pending.is_some() || self.recorder.is_some() {
             return Err("学習・録音・通信を終了してから取り込んでください。".into());
         }
@@ -2889,6 +2974,7 @@ impl WordApp {
         Ok(())
     }
     fn restore(&mut self, mut progress: Progress) -> Result<(), String> {
+        self.ensure_progress_writer_available()?;
         #[cfg(feature = "early-trial")]
         if self.early_trial && progress.audio_history.is_some() {
             return Err(
@@ -2993,6 +3079,9 @@ impl WordApp {
                     });
                 });
             if apply {
+                if self.refuse_progress_conflict() {
+                    return;
+                }
                 let items = self.pending_import.take().unwrap();
                 if let Err(e) = self.import_deck(items) {
                     self.notify_error(e);
@@ -3016,6 +3105,9 @@ impl WordApp {
                 });
             });
             if apply {
+                if self.refuse_progress_conflict() {
+                    return;
+                }
                 let p = self.pending_restore.take().unwrap();
                 if let Err(e) = self.restore(p) {
                     self.notify_error(e);
@@ -3047,6 +3139,8 @@ impl WordApp {
         }
     }
     fn update_ui(&mut self, ctx: &egui::Context) {
+        #[cfg(not(feature = "early-trial"))]
+        self.poll_history_jobs();
         if self.backup_confirmation_open() {
             self.backup_confirmation(ctx);
             return;
@@ -3062,49 +3156,84 @@ impl WordApp {
         if self.page == Page::Settings {
             self.begin_settings_edit();
         }
-        if ctx.input(|i| i.viewport().close_requested()) {
-            if let Some(dialog) = self.qwen_dialog.as_mut() {
-                dialog.close();
-            }
-            self.qwen_dialog = None;
-            if self.qwen_settings.is_some() {
+        #[cfg(not(feature = "early-trial"))]
+        if self.history_close_frame(ctx) {
+            return;
+        }
+        if ctx.input(|i| i.viewport().close_requested()) && self.handle_close(ctx) {
+            return;
+        }
+        self.render_app(ctx);
+    }
+
+    // Reissued Close commands can bypass a native close event. Check all
+    // remaining editors and live history before sending the command.
+    fn reissue_close(&mut self, ctx: &egui::Context) {
+        #[cfg(not(feature = "early-trial"))]
+        if self.history_jobs.intercept_close() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            ctx.request_repaint();
+            return;
+        }
+        if self.handle_close(ctx) {
+            #[cfg(not(feature = "early-trial"))]
+            if !self.history_jobs.release_close() {
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-                if self
-                    .qwen_settings
-                    .as_mut()
-                    .is_some_and(|editor| editor.request_close())
-                {
-                    self.finish_qwen_settings();
-                }
-            } else if self
-                .color_editor
-                .as_ref()
-                .is_some_and(|editor| editor.dirty())
+                ctx.request_repaint();
+                return;
+            }
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+    }
+
+    fn handle_close(&mut self, ctx: &egui::Context) -> bool {
+        if let Some(dialog) = self.qwen_dialog.as_mut() {
+            dialog.close();
+        }
+        self.qwen_dialog = None;
+        if self.qwen_settings.is_some() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            if self
+                .qwen_settings
+                .as_mut()
+                .is_some_and(|editor| editor.request_close())
+            {
+                self.finish_qwen_settings();
+            }
+        } else if self
+            .color_editor
+            .as_ref()
+            .is_some_and(|editor| editor.dirty())
+        {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            if let Some(editor) = &mut self.color_editor {
+                editor.leave_close = true;
+            }
+        } else if self.settings_changed() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.settings_editor.leave = Some(settings_edit::Destination::Close);
+        } else {
+            if self.chat_recording_id.is_some() {
+                self.stop_recording();
+            }
+            if self.unsaved_chat_audio.is_some()
+                || self.annotation.frozen()
+                || !self.annotation.text.is_empty()
             {
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-                if let Some(editor) = &mut self.color_editor {
-                    editor.leave_close = true;
-                }
-            } else if self.settings_changed() {
-                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-                self.settings_editor.leave = Some(settings_edit::Destination::Close);
+                self.page = Page::Chat;
+                self.chat_media_open = true;
+                self.exit_media_requested = true;
+                self.exit_media_scroll_to_warning = true;
+                self.notify_blocked("終了前に未保存の録音・手書き注釈を確認してください。");
             } else {
-                if self.chat_recording_id.is_some() {
-                    self.stop_recording();
-                }
-                if self.unsaved_chat_audio.is_some()
-                    || self.annotation.frozen()
-                    || !self.annotation.text.is_empty()
-                {
-                    ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-                    self.page = Page::Chat;
-                    self.chat_media_open = true;
-                    self.exit_media_requested = true;
-                    self.exit_media_scroll_to_warning = true;
-                    self.notify_blocked("終了前に未保存の録音・手書き注釈を確認してください。");
-                }
+                return true;
             }
         }
+        false
+    }
+
+    fn render_app(&mut self, ctx: &egui::Context) {
         if self.qwen_settings.is_some()
             && ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
             && self
@@ -3176,11 +3305,23 @@ impl WordApp {
             && !self.batch_running
             && !confirming;
         self.chat_media_windows(ctx, media_idle);
+        #[cfg(not(feature = "early-trial"))]
+        if self.history_jobs.closing() {
+            return;
+        }
         self.chat_file_send_confirmation(ctx);
         self.media_preview_window(ctx);
         self.file_preview_window(ctx);
         self.settings_leave_dialog(ctx);
+        #[cfg(not(feature = "early-trial"))]
+        if self.history_jobs.closing() {
+            return;
+        }
         self.color_editor_window(ctx);
+        #[cfg(not(feature = "early-trial"))]
+        if self.history_jobs.closing() {
+            return;
+        }
         self.qwen_reading_window(ctx);
         if !confirming && self.color_editor.is_none() {
             self.settings_zoom_panel(ctx);
@@ -3212,6 +3353,8 @@ impl eframe::App for WordApp {
         self.update_ui(ctx);
     }
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        #[cfg(not(feature = "early-trial"))]
+        self.history_jobs.stop_on_exit();
         self.note_qwen_host_coverage();
         if let Some(dialog) = self.qwen_dialog.as_mut() {
             dialog.close();
@@ -3926,6 +4069,9 @@ pub(super) mod c0_app_lifetime_tests {
         let p = evidence_test::probe(&app.restore_runtime_evidence);
         assert!(p.never_started);
         assert!(!p.lost);
+        #[cfg(not(feature = "early-trial"))]
+        assert_eq!(p.epoch, 1);
+        #[cfg(feature = "early-trial")]
         assert_eq!(p.epoch, 0);
         assert!(p.owners.is_empty());
         evidence_test::observe_ready(app);
