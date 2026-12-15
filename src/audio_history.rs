@@ -12,6 +12,8 @@ mod backup;
 mod closure;
 #[path = "audio_history/compare.rs"]
 mod comparison_adapter;
+#[cfg(all(windows, not(feature = "early-trial")))]
+pub mod jobs;
 mod mutation;
 mod recovery;
 mod results;

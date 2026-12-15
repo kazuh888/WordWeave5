@@ -313,8 +313,12 @@ where
                         continue;
                     }
                 };
-                let state = match classify_with_reader(&reader, &intent, &current) {
-                    Ok((state, _)) => state,
+                let state = match classify_with_reader(&reader, &intent, &current, false) {
+                    Ok(IntentDisposition::Candidate(state, _)) => state,
+                    Ok(IntentDisposition::Superseded(_)) => {
+                        snapshot.diagnostics.push(error(HistoryErrorKind::Conflict));
+                        RecoveryState::Conflict
+                    }
                     Err(err) => {
                         let state = if err.kind == HistoryErrorKind::Conflict {
                             RecoveryState::Conflict
@@ -359,6 +363,15 @@ struct CurrentHistory {
     reference: Option<RootRef>,
     document: HistoryRoot,
     closure: Vec<BlobRef>,
+}
+
+/// Only the interruption inspector separates these from ordinary conflicts.
+/// Bind the exact on-disk intent to the current head of its own trial.
+pub(super) type SupersededIntents = BTreeMap<OperationId, (Sha256, TrialTarget)>;
+
+enum IntentDisposition {
+    Candidate(RecoveryState, Vec<BlobRef>),
+    Superseded(TrialTarget),
 }
 
 impl<'a> HistoryWriter<'a> {
@@ -615,6 +628,14 @@ impl<'a> HistoryWriter<'a> {
 
     /// A bounded read-only snapshot; candidate states never grant write authority.
     pub fn recover(&self, after: Option<&OperationId>) -> RecoveryView {
+        self.recover_page(after, None)
+    }
+
+    pub(super) fn recover_page(
+        &self,
+        after: Option<&OperationId>,
+        mut superseded: Option<&mut SupersededIntents>,
+    ) -> RecoveryView {
         let mut view = RecoveryView {
             candidates: Vec::new(),
             next_after: None,
@@ -635,8 +656,8 @@ impl<'a> HistoryWriter<'a> {
                 .filter(|id| after.is_none_or(|after| *id > after))
                 .collect();
             for operation in remaining.iter().take(32) {
-                let intent = match self.required_intent(operation) {
-                    Ok((intent, _)) => intent,
+                let (intent, bytes) = match self.required_intent(operation) {
+                    Ok(pair) => pair,
                     Err(err) => {
                         view.diagnostics.push(err);
                         continue;
@@ -648,8 +669,21 @@ impl<'a> HistoryWriter<'a> {
                     state: RecoveryState::Damaged,
                     missing: vec![],
                 };
-                match self.classify(&intent, &current) {
-                    Ok((state, missing)) => {
+                match classify_with_reader(
+                    &self.reader(u64::MAX)?,
+                    &intent,
+                    &current,
+                    superseded.is_some(),
+                ) {
+                    Ok(IntentDisposition::Superseded(head)) => {
+                        let records = superseded
+                            .as_deref_mut()
+                            .ok_or_else(|| error(HistoryErrorKind::Conflict))?;
+                        let observation = (hash_bytes(&bytes)?, head);
+                        conflict(records.insert(intent.operation, observation).is_none())?;
+                        continue;
+                    }
+                    Ok(IntentDisposition::Candidate(state, missing)) => {
                         candidate.state = state;
                         candidate.missing = missing;
                     }
@@ -840,14 +874,6 @@ impl<'a> HistoryWriter<'a> {
         checked_old_plan_with_reader(&self.reader(u64::MAX)?, intent, request)
     }
 
-    fn classify(
-        &self,
-        intent: &RecoveryIntent,
-        current: &CurrentHistory,
-    ) -> Result<(RecoveryState, Vec<BlobRef>), HistoryError> {
-        classify_with_reader(&self.reader(u64::MAX)?, intent, current)
-    }
-
     fn check_nodes(
         &self,
         closure: &[BlobRef],
@@ -940,11 +966,49 @@ fn publication_reader(storage: &Storage) -> Result<HistoryReader<'_>, HistoryErr
     )
 }
 
+/// A different expected head alone does not establish ancestry. Walk the
+/// bounded, validated revision chain, excluding the current revision itself.
+fn superseded_head(
+    reader: &HistoryReader<'_>,
+    mutation: &HistoryMutation,
+    current: &HistoryRoot,
+) -> Result<Option<TrialTarget>, HistoryError> {
+    let target = match mutation {
+        HistoryMutation::CreateTrial { .. } => return Ok(None),
+        HistoryMutation::ConfirmPractice { target, .. }
+        | HistoryMutation::AddAnalysisRun { target, .. }
+        | HistoryMutation::AddAdviceRun { target, .. }
+        | HistoryMutation::AddReflection { target, .. }
+        | HistoryMutation::AddMatchEvidence { target, .. }
+        | HistoryMutation::SetTrash { target, .. } => target,
+    };
+    let head = current
+        .trials
+        .get(&target.id)
+        .ok_or_else(|| error(HistoryErrorKind::Conflict))?;
+    if head.document == target.expected {
+        return Ok(None);
+    }
+    let mut reads = ReadSession::new(reader);
+    let mut trial = reads.trial(&head.document, &target.id)?;
+    while let Some(previous) = reads.previous(&trial)? {
+        if trial.previous.as_ref() == Some(&target.expected) {
+            return Ok(Some(TrialTarget {
+                id: target.id.clone(),
+                expected: head.document.clone(),
+            }));
+        }
+        trial = previous;
+    }
+    Err(error(HistoryErrorKind::Conflict))
+}
+
 fn classify_with_reader(
     reader: &HistoryReader<'_>,
     intent: &RecoveryIntent,
     current: &CurrentHistory,
-) -> Result<(RecoveryState, Vec<BlobRef>), HistoryError> {
+    separate_ancestors: bool,
+) -> Result<IntentDisposition, HistoryError> {
     let request = FrozenHistoryRequest::from_exact(intent.mutation_json.clone(), vec![])?;
     let (_, missing) = checked_old_plan_with_reader(reader, intent, &request)?;
     if HistoryWriter::receipt(
@@ -955,7 +1019,17 @@ fn classify_with_reader(
     )?
     .is_some()
     {
-        return Ok((RecoveryState::AlreadyCommitted, missing));
+        return Ok(IntentDisposition::Candidate(
+            RecoveryState::AlreadyCommitted,
+            missing,
+        ));
+    }
+    // Never discard a diagnostic after classification. This branch requires
+    // both a valid original plan and a verified absence of a current receipt.
+    if separate_ancestors {
+        if let Some(head) = superseded_head(reader, request.mutation(), &current.document)? {
+            return Ok(IntentDisposition::Superseded(head));
+        }
     }
     if matches!(
         mutation::recovery_plan(
@@ -985,7 +1059,7 @@ fn classify_with_reader(
     } else {
         RecoveryState::AssociationReady
     };
-    Ok((state, missing))
+    Ok(IntentDisposition::Candidate(state, missing))
 }
 
 fn read_history_at(

@@ -1879,6 +1879,31 @@ pub enum HistoryCommitOutcome {
 }
 
 impl Storage {
+    #[cfg(all(windows, not(feature = "early-trial")))]
+    pub(crate) fn try_clone_for_history(&self) -> Result<Self, HistoryError> {
+        Ok(Self {
+            dir: self.dir.clone(),
+            _lock: self._lock.try_clone().map_err(|_| HistoryError {
+                kind: HistoryErrorKind::Io,
+            })?,
+        })
+    }
+
+    #[cfg(all(test, windows, not(feature = "early-trial")))]
+    pub(crate) fn commit_history_test(
+        &self,
+        published: &crate::audio_history::PublishedHistory,
+        cancel: Option<&std::sync::atomic::AtomicBool>,
+        faults: &dyn ProgressFaults,
+    ) -> Result<HistoryCommitOutcome, HistoryError> {
+        self.commit_history_with_limit_and_faults(
+            published,
+            cancel,
+            crate::commit::PROGRESS_LIMIT,
+            faults,
+        )
+    }
+
     pub fn commit_history(
         &self,
         published: &crate::audio_history::PublishedHistory,
