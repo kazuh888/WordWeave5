@@ -412,6 +412,8 @@ impl AudioLoadRecord {
     }
 }
 pub(super) struct RestoreRuntimeEvidence {
+    #[cfg(not(feature = "early-trial"))]
+    pub(super) advice_owner: RefCell<std::rc::Weak<history_jobs::AdviceConsent>>,
     scope: Rc<()>,
     state: RefCell<RuntimeEvidenceState>,
     coverage_lost: Cell<bool>,
@@ -591,6 +593,8 @@ impl RestoreRuntimeEvidence {
 impl RestoreRuntimeEvidence {
     pub(super) fn new_qwen_scope() -> Self {
         Self {
+            #[cfg(not(feature = "early-trial"))]
+            advice_owner: RefCell::default(),
             scope: Rc::new(()),
             state: RefCell::new(RuntimeEvidenceState {
                 epoch: 0,

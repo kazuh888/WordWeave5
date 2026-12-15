@@ -100,6 +100,38 @@ impl StartedAdvice {
         self.proof.0.control()
     }
 
+    /// The host still owns the one-use permission because no dispatch worker
+    /// took it. No runtime, credential lookup or storage access is needed.
+    pub fn into_not_started(self) -> Result<(AdviceCompletion, JobControl), HistoryError> {
+        let gate = self.control();
+        let cancelled = gate.cancelled() || self.control.is_cancelled();
+        gate.cancel();
+        conflict(!gate.started())?;
+        drop(self.proof);
+        let code = if cancelled {
+            ErrorCode::Cancelled
+        } else {
+            ErrorCode::InvalidState
+        };
+        let mut terminal = self.run.clone();
+        terminal.ended_at = Some(recorded_now());
+        fail_run(&mut terminal, code, false);
+        let completion = AdviceCompletion {
+            saved: self.saved,
+            sending: self.run,
+            control: self.control.clone(),
+            gate,
+            started: false,
+            operation: self.terminal,
+            terminal,
+            result: None,
+            encoded: OnceLock::new(),
+            storage_error: None,
+            failure: Some(code),
+        };
+        Ok((completion, self.control))
+    }
+
     pub fn cleanup_warning(&self) -> bool {
         self.warning
     }

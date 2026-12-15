@@ -36,6 +36,9 @@ pub(super) struct Retained {
 }
 #[derive(Clone, Copy, Debug)]
 pub(super) enum Phase {
+    AdvicePrepare,
+    AdviceBegin,
+    SendingVerified,
     WriterHeld,
     CompletionSent,
     RunningBeforeCommit,
@@ -52,6 +55,7 @@ pub(super) struct Gate {
 pub(super) enum Fault {
     None,
     SpawnOnce,
+    DispatchSpawnOnce,
     TerminalSaveOnce,
 }
 #[derive(Clone, Copy, Debug)]
@@ -363,11 +367,18 @@ fn ready(app: &WordApp) {
         Decision::Ready
     ));
 }
+#[track_caller]
 fn blocked(app: &WordApp) {
-    assert!(matches!(
-        app.observe_restore_runtime().decision(),
-        Decision::Blocked
-    ));
+    let decision = app.observe_restore_runtime().decision();
+    assert!(
+        matches!(decision, Decision::Blocked),
+        "expected Blocked, observed {}",
+        match decision {
+            Decision::Ready => "Ready",
+            Decision::Blocked => "Blocked",
+            Decision::Unknown => "Unknown",
+        }
+    );
 }
 fn unknown(app: &WordApp) {
     assert!(matches!(
@@ -1976,5 +1987,667 @@ mod r2 {
             h::choose_exit(&mut f.app, ExitChoice::Cancel);
             assert!(h::probe(&f.app).retained == Some(retained));
         }
+    }
+}
+
+#[path = "../../tools/qwen-audio/tests/fixtures/reuse/mod.rs"]
+mod advice_wire;
+
+#[cfg(all(debug_assertions, not(feature = "early-trial")))]
+mod saved_advice_host {
+    use super::*;
+    use std::sync::{atomic::Ordering, Arc};
+    use wordweave5::audio_history::jobs::{HistoryWorker, SavedTrial};
+    use wordweave5::audio_history::{
+        AdviceRunState, AdviceView, HistoryReader, SendCertainty, TrialId,
+    };
+    use wordweave5::qwen_reading::PreparedId;
+
+    // One existing lease, one real WordApp. Never construct a second Fixture while this lives.
+    // Keep these helpers in one module; B-U/5A can use explicitly widened cfg(test) visibility later.
+    struct AdviceFixture {
+        host: Fixture,
+        credentials: Arc<advice_wire::Store>,
+        wire: Arc<advice_wire::Wire>,
+        saved: SavedTrial,
+        original_analysis: Vec<DiskTrial>,
+    }
+    impl AdviceFixture {
+        fn new(reply: advice_wire::Reply) -> Self {
+            let mut host = Fixture::new();
+            let credentials = advice_wire::Store::configured();
+            let wire = advice_wire::Wire::new(reply);
+            h::install_advice(&mut host.app, credentials.clone(), wire.clone());
+            start_synthetic(
+                &mut host.app,
+                wav(),
+                advice_wire::REFERENCE,
+                None,
+                Fault::None,
+            )
+            .unwrap();
+            host.settle();
+            let original_analysis = read_trials(&host.app);
+            assert_eq!(original_analysis.len(), 1);
+            assert_eq!(original_analysis[0].runs.len(), 1);
+            assert!(
+                original_analysis[0].runs[0].report.is_some(),
+                "FIXTURE: prior local result required"
+            );
+            let saved = HistoryWorker::for_store(host.app.storage.as_ref().unwrap())
+                .unwrap()
+                .load_saved(&TrialId::parse(&original_analysis[0].trial).unwrap())
+                .unwrap();
+            ready(&host.app);
+            Self {
+                host,
+                credentials,
+                wire,
+                saved,
+                original_analysis,
+            }
+        }
+        fn prepare(&mut self) -> PreparedId {
+            self.host
+                .app
+                .prepare_saved_advice(self.saved.clone())
+                .unwrap();
+            blocked(&self.host.app);
+            self.host.settle();
+            blocked(&self.host.app);
+            let preview = h::preview(&self.host.app)
+                .expect("FIXTURE: genuine preparation must expose confirmation");
+            assert_eq!(preview.reference, advice_wire::REFERENCE);
+            self.posts(0);
+            preview.id
+        }
+        fn send(&mut self, id: PreparedId) {
+            self.host.app.send_saved_advice(id, &self.saved).unwrap();
+        }
+        fn posts(&self, count: usize) {
+            assert_eq!(self.wire.count(), count);
+            assert_eq!(h::probe(&self.host.app).posts, Some(count));
+        }
+        fn advice(&self) -> Vec<AdviceView> {
+            let storage = self.host.app.storage.as_ref().unwrap();
+            let current = HistoryWorker::for_store(storage)
+                .unwrap()
+                .load_saved(self.saved.trial_id())
+                .unwrap();
+            let reader = HistoryReader::new(storage);
+            current
+                .trial()
+                .advice
+                .keys()
+                .map(|id| reader.read_advice(current.trial(), id).unwrap())
+                .collect()
+        }
+        fn preserved(&self) {
+            assert_eq!(read_trials(&self.host.app), self.original_analysis);
+        }
+        fn editor(&mut self) {
+            let mut editor = super::super::qwen_settings::QwenConnectionEditor::new(
+                self.host.app.qwen_store.clone(),
+            )
+            .unwrap();
+            editor.bind_runtime_evidence(self.host.app.restore_runtime_evidence.clone());
+            *editor.key = "synthetic-new-host-key-never-real".into();
+            self.host.app.qwen_settings = Some(editor);
+        }
+        fn wait_posts(&mut self, count: usize) {
+            let until = Instant::now() + Duration::from_secs(10);
+            while self.wire.count() != count {
+                self.host.app.poll_history_jobs();
+                assert!(
+                    Instant::now() < until,
+                    "FIXTURE: transport entry not reached"
+                );
+                wait_for_progress(until);
+            }
+            self.posts(count);
+        }
+    }
+    fn at_phase<T>(
+        f: &mut AdviceFixture,
+        phase: Phase,
+        start: impl FnOnce(&mut AdviceFixture),
+        action: impl FnOnce(&mut AdviceFixture) -> T,
+    ) -> T {
+        at_phase_with_fault(f, phase, Fault::None, start, action)
+    }
+    fn at_phase_with_fault<T>(
+        f: &mut AdviceFixture,
+        phase: Phase,
+        fault: Fault,
+        start: impl FnOnce(&mut AdviceFixture),
+        action: impl FnOnce(&mut AdviceFixture) -> T,
+    ) -> T {
+        let (entered, rx) = mpsc::channel();
+        let (release, released) = mpsc::channel();
+        h::install(
+            &mut f.host.app,
+            Some(Gate {
+                phase,
+                entered,
+                release: released,
+            }),
+            fault,
+        );
+        // An unwind drops release, allowing the fixture worker to unwind/join instead of deadlocking.
+        start(f);
+        let until = Instant::now() + Duration::from_secs(10);
+        loop {
+            if wait_for_gate(&rx, until) {
+                break;
+            }
+            f.host.app.poll_history_jobs();
+            assert!(
+                Instant::now() < until,
+                "FIXTURE: advice worker did not reach requested phase"
+            );
+        }
+        let (done, done_rx) = mpsc::channel();
+        let watchdog = thread::spawn(move || {
+            let responsive = done_rx.recv_timeout(Duration::from_secs(2)).is_ok();
+            let _ = release.send(());
+            responsive
+        });
+        let result = action(f);
+        let _ = done.send(());
+        assert!(
+            watchdog.join().unwrap(),
+            "BEHAVIOR RED: host action blocked on worker"
+        );
+        result
+    }
+    fn terminal_success(f: &AdviceFixture) {
+        f.posts(1);
+        f.preserved();
+        let runs = f.advice();
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0].run.state, AdviceRunState::Assessed);
+        assert_eq!(runs[0].run.send, SendCertainty::ResponseReceived);
+        assert!(runs[0].result.is_some());
+        assert!(h::probe(&f.host.app).retained.is_none());
+        ready(&f.host.app);
+    }
+
+    #[test]
+    fn bh01_real_saved_path_preserves_analysis_and_joins_before_ready() {
+        let mut f = AdviceFixture::new(advice_wire::Reply::Feedback(advice_wire::ASSESSED));
+        let id = f.prepare();
+        let before = h::probe(&f.host.app);
+        at_phase(
+            &mut f,
+            Phase::CompletionSent,
+            |f| f.send(id),
+            |f| {
+                f.posts(1);
+                assert_eq!(
+                    f.wire.dropped.load(Ordering::SeqCst),
+                    1,
+                    "transport future released before host adoption"
+                );
+                blocked(&f.host.app);
+                assert!(h::probe(&f.host.app).worker);
+                assert!(!h::probe(&f.host.app).writer_pending);
+                let disk = files(&f.host.root.join("data"));
+                for _ in 0..3 {
+                    blocked(&f.host.app);
+                }
+                assert_eq!(files(&f.host.root.join("data")), disk);
+                assert_eq!(f.advice()[0].run.state, AdviceRunState::Sending);
+                h::hide(&mut f.host.app);
+            },
+        );
+        f.host.settle();
+        terminal_success(&f);
+        let after = h::probe(&f.host.app);
+        assert_eq!(after.analyses, before.analyses);
+        assert_eq!(after.decodes, before.decodes);
+        f.wire.assert_request(0, advice_wire::HOST, &wav());
+        assert!(f.host.app.send_saved_advice(id, &f.saved).is_err());
+        f.posts(1);
+    }
+
+    #[test]
+    fn bh02_editor_failure_retains_confirmation_success_invalidates_before_finish() {
+        for saved in [false, true] {
+            let mut f = AdviceFixture::new(advice_wire::Reply::Feedback(advice_wire::ASSESSED));
+            let id = f.prepare();
+            let generation = h::connection_generation(&f.host.app);
+            f.editor();
+            f.host.app.finish_qwen_settings();
+            assert_eq!(h::connection_generation(&f.host.app), generation);
+            assert_eq!(h::preview(&f.host.app).unwrap().id, id);
+            f.editor();
+            assert!(f.host.app.send_saved_advice(id, &f.saved).is_err());
+            f.credentials.fail_save.store(!saved, Ordering::SeqCst);
+            let result = f.host.app.qwen_settings.as_mut().unwrap().save();
+            assert_eq!(result.is_ok(), saved);
+            assert_eq!(
+                h::connection_generation(&f.host.app),
+                generation + u64::from(saved)
+            );
+            assert_eq!(
+                h::preview(&f.host.app).map(|p| p.id),
+                if saved { None } else { Some(id) }
+            );
+            f.host.app.finish_qwen_settings();
+            assert_eq!(
+                h::connection_generation(&f.host.app),
+                generation + u64::from(saved)
+            );
+            if saved {
+                assert!(f.host.app.send_saved_advice(id, &f.saved).is_err());
+            } else {
+                f.send(id);
+                f.host.settle();
+                terminal_success(&f);
+            }
+            f.posts(usize::from(!saved));
+            f.preserved();
+        }
+    }
+
+    #[test]
+    fn bh02_send_acceptance_locks_settings_until_start_then_pending_unlocks() {
+        for phase in [Phase::AdviceBegin, Phase::SendingVerified] {
+            let mut f = AdviceFixture::new(advice_wire::Reply::Pending);
+            let id = f.prepare();
+            let generation = h::connection_generation(&f.host.app);
+            at_phase(
+                &mut f,
+                phase,
+                |f| f.send(id),
+                |f| {
+                    f.posts(0);
+                    blocked(&f.host.app);
+                    assert!(h::settings_locked(&f.host.app));
+                    f.editor();
+                    let saves = f.credentials.saves.load(Ordering::SeqCst);
+                    assert!(f.host.app.qwen_settings.as_mut().unwrap().save().is_err());
+                    assert_eq!(f.credentials.saves.load(Ordering::SeqCst), saves);
+                    assert_eq!(h::connection_generation(&f.host.app), generation);
+                    f.host.app.finish_qwen_settings();
+                },
+            );
+            f.wait_posts(1);
+            f.host.app.poll_history_jobs();
+            assert!(!h::settings_locked(&f.host.app));
+            assert!(!h::probe(&f.host.app).writer_pending);
+            blocked(&f.host.app);
+            f.editor();
+            f.host.app.qwen_settings.as_mut().unwrap().save().unwrap();
+            assert_eq!(h::connection_generation(&f.host.app), generation + 1);
+            f.host.app.finish_qwen_settings();
+            h::cancel(&mut f.host.app);
+            f.host.settle();
+            f.posts(1);
+            let runs = f.advice();
+            assert_eq!(runs.len(), 1);
+            assert_eq!(runs[0].run.state, AdviceRunState::Failed);
+            assert_eq!(runs[0].run.send, SendCertainty::MayHaveBeenSent);
+            f.preserved();
+        }
+    }
+
+    #[test]
+    fn bh03_hide_discards_unaccepted_confirmation_and_delayed_preparation() {
+        for preparing in [false, true] {
+            let mut f = AdviceFixture::new(advice_wire::Reply::Feedback(advice_wire::ASSESSED));
+            if preparing {
+                at_phase(
+                    &mut f,
+                    Phase::AdvicePrepare,
+                    |f| f.host.app.prepare_saved_advice(f.saved.clone()).unwrap(),
+                    |f| {
+                        blocked(&f.host.app);
+                        h::hide(&mut f.host.app);
+                    },
+                );
+                f.host.settle();
+            } else {
+                let id = f.prepare();
+                h::hide(&mut f.host.app);
+                assert!(f.host.app.send_saved_advice(id, &f.saved).is_err());
+            }
+            assert!(h::preview(&f.host.app).is_none());
+            f.posts(0);
+            assert!(f.advice().is_empty());
+            f.preserved();
+            ready(&f.host.app);
+        }
+    }
+
+    #[test]
+    fn bh04_late_result_identity_mismatches_are_sticky_unknown_and_never_saved() {
+        for corruption in [
+            Corruption::Trial,
+            Corruption::Run,
+            Corruption::OriginalHash,
+            Corruption::ReferenceHash,
+            Corruption::Generation,
+            Corruption::Inactive,
+        ] {
+            let mut f = AdviceFixture::new(advice_wire::Reply::Feedback(advice_wire::ASSESSED));
+            let id = f.prepare();
+            let (run, before) = at_phase(
+                &mut f,
+                Phase::CompletionSent,
+                |f| f.send(id),
+                |f| {
+                    let run = f.advice()[0].run.id.clone();
+                    let before = read_trials(&f.host.app);
+                    h::corrupt(&mut f.host.app, corruption);
+                    (run, before)
+                },
+            );
+            f.host.settle();
+            f.posts(1);
+            unknown(&f.host.app);
+            let first = h::probe(&f.host.app)
+                .first_loss
+                .expect("identity loss must be recorded");
+            for _ in 0..3 {
+                f.host.frame();
+                unknown(&f.host.app);
+            }
+            assert_eq!(
+                h::probe(&f.host.app).first_loss.as_deref(),
+                Some(first.as_str())
+            );
+            let runs = f.advice();
+            assert_eq!(runs.len(), 1);
+            assert_eq!(runs[0].run.id, run);
+            assert!(runs[0].result.is_none());
+            assert_eq!(read_trials(&f.host.app), before);
+        }
+    }
+
+    #[test]
+    fn bh05_cancel_before_dispatch_has_notsent_after_transport_has_mayhavebeensent() {
+        for started in [false, true] {
+            let mut f = AdviceFixture::new(advice_wire::Reply::Pending);
+            let id = f.prepare();
+            if started {
+                f.send(id);
+                f.wait_posts(1);
+                h::cancel(&mut f.host.app);
+            } else {
+                at_phase(
+                    &mut f,
+                    Phase::SendingVerified,
+                    |f| f.send(id),
+                    |f| {
+                        f.posts(0);
+                        h::cancel(&mut f.host.app);
+                    },
+                );
+            }
+            f.host.settle();
+            f.posts(usize::from(started));
+            let runs = f.advice();
+            assert_eq!(runs.len(), 1);
+            assert_eq!(runs[0].run.state, AdviceRunState::Failed);
+            assert_eq!(
+                runs[0].run.send,
+                if started {
+                    SendCertainty::MayHaveBeenSent
+                } else {
+                    SendCertainty::NotSent
+                }
+            );
+            assert!(runs[0].result.is_none());
+            f.preserved();
+            ready(&f.host.app);
+        }
+    }
+
+    #[test]
+    fn bh06_terminal_failure_exit_cancel_retry_keeps_exact_result_and_no_new_work() {
+        let mut f = AdviceFixture::new(advice_wire::Reply::Feedback(advice_wire::ASSESSED));
+        let id = f.prepare();
+        h::install(&mut f.host.app, None, Fault::TerminalSaveOnce);
+        f.send(id);
+        f.host.settle();
+        f.posts(1);
+        let before = h::probe(&f.host.app);
+        let retained = before
+            .retained
+            .clone()
+            .expect("real save failure must retain AdviceResult");
+        assert_eq!(retained.trial, f.saved.trial_id().as_str());
+        assert!(!retained.report.is_empty() && !retained.request.is_empty());
+        blocked(&f.host.app);
+        let output = harness_tests::frame(&f.host.ctx, &mut f.host.app, true);
+        assert!(output.viewport_output.values().any(|v| v
+            .commands
+            .iter()
+            .any(|c| matches!(c, egui::ViewportCommand::CancelClose))));
+        let mut text = String::new();
+        for shape in &output.shapes {
+            harness_tests::shape_text(&shape.shape, &mut text);
+        }
+        assert!(text.contains(&retained.trial) && text.contains(&retained.run));
+        let closing = h::probe(&f.host.app);
+        h::choose_exit(&mut f.host.app, ExitChoice::Cancel);
+        let kept = h::probe(&f.host.app);
+        assert_eq!(kept.retained, Some(retained.clone()));
+        assert_eq!(kept.generation, closing.generation);
+        assert_eq!(kept.cancel_requested, closing.cancel_requested);
+        harness_tests::frame(&f.host.ctx, &mut f.host.app, true);
+        h::choose_exit(&mut f.host.app, ExitChoice::RetrySave);
+        f.host.settle();
+        f.posts(1);
+        let after = h::probe(&f.host.app);
+        assert_eq!(after.analyses, before.analyses);
+        assert_eq!(after.decodes, before.decodes);
+        assert!(after.retained.is_none());
+        let runs = f.advice();
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0].run.id.as_str(), retained.run);
+        let raw = HistoryReader::new(f.host.app.storage.as_ref().unwrap())
+            .read_original(runs[0].run.result.as_ref().unwrap())
+            .unwrap();
+        assert_eq!(raw, retained.report);
+        f.preserved();
+    }
+
+    #[test]
+    fn bh06_explicit_exit_discard_loses_only_unsaved_advice_and_never_resends() {
+        let mut f = AdviceFixture::new(advice_wire::Reply::Feedback(advice_wire::ASSESSED));
+        let id = f.prepare();
+        h::install(&mut f.host.app, None, Fault::TerminalSaveOnce);
+        f.send(id);
+        f.host.settle();
+        let retained = h::probe(&f.host.app)
+            .retained
+            .expect("FIXTURE: pending result");
+        let disk = files(&f.host.root.join("data"));
+        harness_tests::frame(&f.host.ctx, &mut f.host.app, true);
+        h::choose_exit(&mut f.host.app, ExitChoice::Discard);
+        assert!(!h::probe(&f.host.app).accepting);
+        f.host.settle();
+        f.posts(1);
+        assert!(h::probe(&f.host.app).retained.is_none());
+        assert_eq!(files(&f.host.root.join("data")), disk);
+        let runs = f.advice();
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0].run.id.as_str(), retained.run);
+        assert!(runs[0].result.is_none());
+        f.preserved();
+    }
+
+    #[test]
+    fn bh07_prepare_confirmation_and_pending_block_restore_reservation() {
+        let mut f = AdviceFixture::new(advice_wire::Reply::Pending);
+        let backup = f.host.root.join("synthetic-advice.zip");
+        f.host.app.export_backup_to(&backup).unwrap();
+        at_phase(
+            &mut f,
+            Phase::AdvicePrepare,
+            |f| f.host.app.prepare_saved_advice(f.saved.clone()).unwrap(),
+            |f| {
+                blocked(&f.host.app);
+                assert!(f.host.app.prepare_restore_from(backup.clone()).is_err());
+            },
+        );
+        f.host.settle();
+        let id = h::preview(&f.host.app).unwrap().id;
+        assert!(f.host.app.prepare_restore_from(backup.clone()).is_err());
+        f.send(id);
+        f.wait_posts(1);
+        assert!(f.host.app.prepare_restore_from(backup.clone()).is_err());
+        h::cancel(&mut f.host.app);
+        f.host.settle();
+        ready(&f.host.app);
+        // spec.md §R04: an existing trial ID with different content stops the whole import.
+        let before_conflict = files(&f.host.root.join("data"));
+        let conflict = f.host.app.prepare_restore_from(backup).unwrap_err();
+        assert!(
+            conflict.contains("Conflict"),
+            "wrong old-backup rejection: {conflict}"
+        );
+        assert_eq!(files(&f.host.root.join("data")), before_conflict);
+        ready(&f.host.app);
+        let current_backup = f.host.root.join("synthetic-advice-current.zip");
+        f.host.app.export_backup_to(&current_backup).unwrap();
+        f.host.app.prepare_restore_from(current_backup).unwrap();
+        f.host.app.recheck_reserved_restore().unwrap();
+        let disk = files(&f.host.root.join("data"));
+        assert!(f.host.app.prepare_saved_advice(f.saved.clone()).is_err());
+        assert!(f.host.app.send_saved_advice(id, &f.saved).is_err());
+        assert_eq!(files(&f.host.root.join("data")), disk);
+        f.host.app.recheck_reserved_restore().unwrap();
+        f.posts(1);
+    }
+
+    #[test]
+    fn bh08_terminal_writer_excludes_manual_writes_and_committed_result_survives_cancel() {
+        for phase in [Phase::TerminalBeforeCommit, Phase::TerminalAfterCommit] {
+            let mut f = AdviceFixture::new(advice_wire::Reply::Feedback(advice_wire::ASSESSED));
+            let id = f.prepare();
+            at_phase(
+                &mut f,
+                phase,
+                |f| f.send(id),
+                |f| {
+                    f.posts(1);
+                    blocked(&f.host.app);
+                    assert!(h::probe(&f.host.app).writer_pending);
+                    let candidate = f.host.app.progress.clone();
+                    reject(f.host.app.restore(candidate));
+                    if matches!(phase, Phase::TerminalAfterCommit) {
+                        let run = f.advice();
+                        assert_eq!(run[0].run.state, AdviceRunState::Assessed);
+                        assert!(run[0].result.is_some());
+                        h::cancel(&mut f.host.app);
+                    }
+                },
+            );
+            f.host.settle();
+            terminal_success(&f);
+        }
+    }
+    #[test]
+    fn bh07_connection_generation_overflow_is_sticky_unknown_and_revokes_preview() {
+        let mut f = AdviceFixture::new(advice_wire::Reply::Feedback(advice_wire::ASSESSED));
+        let id = f.prepare();
+        h::connection_overflow(&mut f.host.app);
+        unknown(&f.host.app);
+        assert!(h::preview(&f.host.app).is_none());
+        assert!(f.host.app.send_saved_advice(id, &f.saved).is_err());
+        for _ in 0..3 {
+            f.host.frame();
+            unknown(&f.host.app);
+        }
+        f.posts(0);
+        f.preserved();
+    }
+    #[test]
+    fn bh09_dispatch_spawn_failure_after_verified_sending_persists_same_run_notsent_without_post() {
+        let mut f = AdviceFixture::new(advice_wire::Reply::Feedback(advice_wire::ASSESSED));
+        let id = f.prepare();
+        let before = h::probe(&f.host.app);
+        let sending = at_phase_with_fault(
+            &mut f,
+            Phase::SendingVerified,
+            Fault::DispatchSpawnOnce,
+            |f| f.send(id),
+            |f| {
+                f.posts(0);
+                assert!(
+                    h::probe(&f.host.app).worker,
+                    "before dispatch spawn: verified Sending worker is not yet joined"
+                );
+                blocked(&f.host.app);
+                let runs = f.advice();
+                assert_eq!(
+                    runs.len(),
+                    1,
+                    "fixture must have genuinely committed Sending"
+                );
+                assert_eq!(runs[0].run.state, AdviceRunState::Sending);
+                assert_eq!(runs[0].run.send, SendCertainty::NotSent);
+                assert!(runs[0].result.is_none());
+                runs[0].run.clone()
+            },
+        );
+        f.host.settle();
+        f.posts(0);
+        let stopped = h::probe(&f.host.app);
+        assert!(
+            !stopped.worker,
+            "failed spawn cannot leave an unjoined transport worker"
+        );
+        assert!(
+            stopped.first_loss.is_none(),
+            "known local spawn refusal is not missing stop evidence"
+        );
+        assert!(!h::settings_locked(&f.host.app));
+        assert_eq!(stopped.analyses, before.analyses);
+        assert_eq!(stopped.decodes, before.decodes);
+        let initial = f.advice();
+        assert_eq!(initial.len(), 1);
+        assert_eq!(initial[0].run.id, sending.id);
+        if initial[0].run.state == AdviceRunState::Sending {
+            // Only an actual pending terminal save is allowed here; stale Sending alone is not success.
+            assert!(
+                matches!(f.host.app.observe_restore_runtime().decision(), Decision::Blocked),
+                "after dispatch spawn refusal: Sending alone is not a pending NotSent terminal; worker={}, writer_pending={}, first_loss={:?}",
+                stopped.worker, stopped.writer_pending, stopped.first_loss
+            );
+            blocked(&f.host.app);
+            h::retry(&mut f.host.app)
+                .expect("known NotSent completion must retain a save-only retry");
+            f.host.settle();
+        }
+        f.posts(0);
+        let runs = f.advice();
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0].run.id, sending.id);
+        assert_eq!(runs[0].run.trial, sending.trial);
+        assert_eq!(runs[0].run.audio, sending.audio);
+        assert_eq!(runs[0].run.reference, sending.reference);
+        assert_eq!(runs[0].run.confirmation, sending.confirmation);
+        assert_eq!(runs[0].run.started_at, sending.started_at);
+        assert_eq!(runs[0].run.state, AdviceRunState::Failed);
+        assert_eq!(runs[0].run.send, SendCertainty::NotSent);
+        assert!(runs[0].run.ended_at.is_some());
+        assert_eq!(
+            runs[0].run.failure.as_ref().unwrap().domain,
+            wordweave5::audio_history::FailureDomain::Advice
+        );
+        assert!(runs[0].result.is_none());
+        let final_state = h::probe(&f.host.app);
+        assert_eq!(final_state.analyses, before.analyses);
+        assert_eq!(final_state.decodes, before.decodes);
+        assert!(!final_state.worker && !final_state.writer_pending);
+        assert!(final_state.first_loss.is_none());
+        f.preserved();
+        ready(&f.host.app);
+        assert!(f.host.app.send_saved_advice(id, &f.saved).is_err());
+        f.posts(0);
     }
 }

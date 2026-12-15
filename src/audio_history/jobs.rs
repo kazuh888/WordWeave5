@@ -906,7 +906,14 @@ impl HistoryWorker {
                             }
                             Some(RunningAfterCommit)
                         }
-                        HistoryMutation::AddAnalysisRun { .. } => {
+                        HistoryMutation::AddAdviceRun { run, .. }
+                            if run.state == AdviceRunState::Sending =>
+                        {
+                            None
+                        }
+                        HistoryMutation::AddAnalysisRun { .. }
+                        | HistoryMutation::AddAdviceRun { .. }
+                        | HistoryMutation::CompleteAdviceRun { .. } => {
                             if event(TerminalBeforeCommit) {
                                 return Failed(error(HistoryErrorKind::Io)).into();
                             }

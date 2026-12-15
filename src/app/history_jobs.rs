@@ -1,12 +1,18 @@
 //! One owner per WordApp. Only joining a finished worker transfers its output
-//! back to the host. Hiding a view never cancels a worker or a pending write.
+//! back to the host. Hiding a view revokes unclaimed advice confirmation
+//! while keeping accepted sends and pending writes alive.
 use super::{backup_ui::RestoreRuntimeEvidence, controls::Button, *};
 use std::{
+    cell::{Cell, RefCell},
     rc::Rc,
     sync::atomic::AtomicU64,
     thread::{Builder, JoinHandle},
 };
 use wordweave5::audio_history::{jobs::*, *};
+use wordweave5::qwen_reading::{
+    saved::{AdviceClaim, AdviceContext, AdviceControl, PreparedAdvice},
+    PreparedId,
+};
 pub(super) mod ui;
 #[cfg(test)]
 pub(super) use ui::ui_test_support;
@@ -56,6 +62,82 @@ impl Expected {
     }
 }
 
+struct AdviceExpected {
+    run: AdviceRun,
+    active: bool,
+}
+
+impl AdviceExpected {
+    fn accepts(&self, completion: &AdviceCompletion) -> bool {
+        let saved = completion.saved();
+        let sending = AdviceRun {
+            state: AdviceRunState::Sending,
+            send: SendCertainty::NotSent,
+            ended_at: None,
+            result: None,
+            failure: None,
+            ..completion.run().clone()
+        };
+        self.active
+            && saved.trial().trashed_at.is_none()
+            && &self.run.trial == saved.trial_id()
+            && &self.run.audio == saved.audio_hash()
+            && &self.run.reference == saved.reference_hash()
+            && sending == self.run
+    }
+}
+
+// Only HistoryJobs owns this value. The settings editor can briefly upgrade
+// its host's weak reference on the UI thread, never retain a confirmation.
+#[derive(Default)]
+pub(super) struct AdviceConsent {
+    connection: Cell<u64>,
+    prepared: RefCell<Option<PreparedAdvice>>,
+    gate: RefCell<Option<AdviceControl>>,
+}
+
+impl AdviceConsent {
+    fn confirming(&self) -> bool {
+        self.prepared.borrow().is_some()
+    }
+
+    fn stop(&self) {
+        self.prepared.take();
+        if let Some(gate) = &*self.gate.borrow() {
+            gate.cancel();
+        }
+    }
+
+    fn settings_locked(&self) -> bool {
+        self.gate
+            .borrow()
+            .as_ref()
+            .is_some_and(|gate| !gate.started())
+    }
+
+    pub(super) fn next_connection_generation(&self) -> Result<u64, qwen_audio::SafeError> {
+        use qwen_audio::{ErrorCode, SafeError, SendDisposition};
+        if self.settings_locked() {
+            return Err(SafeError::new(ErrorCode::Busy, SendDisposition::NotSent));
+        }
+        let current = self.connection.get();
+        if current == 0 || current >= u64::MAX - 1 {
+            self.connection.set(u64::MAX);
+            self.stop();
+            return Err(SafeError::new(
+                ErrorCode::InvalidState,
+                SendDisposition::NotSent,
+            ));
+        }
+        Ok(current + 1)
+    }
+
+    pub(super) fn connection_saved(&self, next: u64) {
+        self.connection.set(next);
+        self.prepared.take();
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Phase {
     Estimate,
@@ -63,6 +145,10 @@ enum Phase {
     Prepare,
     Measure,
     Terminal,
+    AdvicePrepare,
+    AdviceBegin,
+    AdviceDispatch,
+    AdviceTerminal,
     Recovery,
 }
 
@@ -127,6 +213,11 @@ struct Terminal {
     attempt: Option<SaveAttempt>,
 }
 
+struct AdviceTerminal {
+    completion: AdviceCompletion,
+    attempt: Option<SaveAttempt>,
+}
+
 struct Review {
     trial: TrialId,
     run: RunId,
@@ -141,6 +232,8 @@ enum Write {
     Duplicate(SaveAttempt, DuplicatePrompt, RecordedAt),
     Running(SaveAttempt),
     Terminal(Box<Terminal>),
+    Sending(SaveAttempt),
+    AdviceTerminal(Box<AdviceTerminal>),
     Resolve(TrialId, RunId, InterruptedResolution),
     Recovered(SaveAttempt),
 }
@@ -151,6 +244,14 @@ enum Work {
     Save(Box<Write>),
     Prepare(SavedTrial),
     Measure(StartedLocal, Option<PathBuf>),
+    PrepareAdvice(
+        SavedTrial,
+        AdviceContext,
+        Arc<dyn qwen_audio::CredentialStore>,
+        Option<Arc<dyn qwen_audio::Transport>>,
+    ),
+    BeginAdvice(Box<AdviceClaim>),
+    DispatchAdvice(Box<StartedAdvice>),
     Inspect(TrialId, RunId),
     Interrupted(Option<InterruptedCursor>),
     Confirm(Review, InterruptedChoice, RecordedAt),
@@ -163,6 +264,10 @@ enum Returned {
     Saved(Box<Write>, PersistReport),
     Prepared(Result<StartedLocal, LocalStop>),
     Measured(LocalCompletion),
+    AdvicePrepared(Result<Box<AdvicePreparation>, AdviceStop>),
+    AdviceUnavailable,
+    AdviceBegan(Result<Box<StartedAdvice>, AdviceStop>),
+    AdviceDispatched(Box<AdviceCompletion>),
     Inspected(Result<Review, HistoryError>),
     Page(Result<RecoveryOverview, HistoryError>),
     Interrupted(Result<InterruptedPage, HistoryError>),
@@ -174,6 +279,11 @@ impl Work {
         match self {
             Self::Prepare(saved) => Target::trial(saved.trial_id()),
             Self::Measure(started, _) => Target::run(started.saved().trial_id(), &started.run().id),
+            Self::PrepareAdvice(saved, ..) => Target::trial(saved.trial_id()),
+            Self::BeginAdvice(claim) => Target::trial(claim.saved().trial_id()),
+            Self::DispatchAdvice(started) => {
+                Target::run(started.saved().trial_id(), &started.run().id)
+            }
             Self::Save(write) => write.target(),
             Self::Inspect(trial, run) => Target::run(trial, run),
             Self::Confirm(review, choice, _) => Target {
@@ -199,10 +309,15 @@ impl Work {
                 Write::Draft(_) | Write::Original(_) | Write::Duplicate(..) => Phase::Original,
                 Write::Running(_) => Phase::Prepare,
                 Write::Terminal(_) => Phase::Terminal,
+                Write::Sending(_) => Phase::AdviceBegin,
+                Write::AdviceTerminal(_) => Phase::AdviceTerminal,
                 _ => Phase::Recovery,
             },
             Self::Prepare(_) => Phase::Prepare,
             Self::Measure(..) => Phase::Measure,
+            Self::PrepareAdvice(..) => Phase::AdvicePrepare,
+            Self::BeginAdvice(_) => Phase::AdviceBegin,
+            Self::DispatchAdvice(_) => Phase::AdviceDispatch,
             _ => Phase::Recovery,
         }
     }
@@ -221,6 +336,28 @@ impl Work {
             }
             Self::Measure(started, praat) => {
                 return Returned::Measured(measure_local(started, praat, control));
+            }
+            Self::PrepareAdvice(saved, context, store, transport) => {
+                #[cfg(not(test))]
+                let transport = transport.or_else(|| {
+                    qwen_audio::ReqwestTransport::new()
+                        .ok()
+                        .map(|t| Arc::new(t) as Arc<dyn qwen_audio::Transport>)
+                });
+                let Some(transport) = transport else {
+                    return Returned::AdviceUnavailable;
+                };
+                return Returned::AdvicePrepared(
+                    worker
+                        .prepare_advice(&saved, control, context, store, transport)
+                        .map(Box::new),
+                );
+            }
+            Self::BeginAdvice(claim) => {
+                return Returned::AdviceBegan(worker.begin_advice(*claim, control).map(Box::new))
+            }
+            Self::DispatchAdvice(started) => {
+                return Returned::AdviceDispatched(Box::new(dispatch_advice(*started)))
             }
             Self::Inspect(trial, run) => {
                 let plan = worker.inspect_interrupted(&trial, &run);
@@ -266,6 +403,11 @@ impl Write {
                 operation: t.attempt.as_ref().map(|a| a.operation().clone()),
                 ..Target::run(t.completion.saved().trial_id(), &t.completion.run().id)
             },
+            Self::Sending(attempt) => attempt.identity().into(),
+            Self::AdviceTerminal(t) => Target {
+                operation: Some(t.completion.operation().clone()),
+                ..Target::run(t.completion.saved().trial_id(), &t.completion.run().id)
+            },
             Self::Resolve(trial, run, resolution) => Target {
                 operation: resolution.operation().cloned(),
                 ..Target::run(trial, run)
@@ -290,6 +432,13 @@ impl Write {
                 }
                 return Ok(worker.persist(terminal.attempt.as_ref().unwrap(), flag));
             }
+            Self::AdviceTerminal(terminal) => {
+                if terminal.attempt.is_none() {
+                    terminal.attempt = Some(worker.advice_terminal_attempt(&terminal.completion)?);
+                }
+                return Ok(worker.persist(terminal.attempt.as_ref().unwrap(), flag));
+            }
+            Self::Sending(attempt) => return Ok(worker.persist(attempt, flag)),
             Self::Resolve(trial, run, resolution) => {
                 return Ok(worker.resolve_interrupted(trial, run, resolution, flag));
             }
@@ -344,6 +493,10 @@ pub(super) struct HistoryJobs {
     first_loss: Option<&'static str>,
     active: Option<Active>,
     expected: Option<Expected>,
+    advice: Rc<AdviceConsent>,
+    advice_expected: Option<Box<AdviceExpected>>,
+    advice_result: Option<Box<(AdviceRun, Option<AdviceResult>)>>,
+    advice_error: Option<qwen_audio::ErrorCode>,
     writer_pending: bool,
     deferred_persist: bool,
     unconfirmed: bool,
@@ -377,6 +530,12 @@ impl HistoryJobs {
             scope: Some(evidence.clone()),
             ..Self::default()
         };
+        jobs.advice.connection.set(1);
+        if evidence.advice_owner.borrow().upgrade().is_some() {
+            jobs.lose("Duplicate history advice owner");
+        } else {
+            evidence.advice_owner.replace(Rc::downgrade(&jobs.advice));
+        }
         jobs.advance();
         if id.is_none() {
             jobs.lose("History owner identity exhausted");
@@ -385,6 +544,7 @@ impl HistoryJobs {
     }
 
     fn lose(&mut self, reason: &'static str) {
+        self.advice.stop();
         self.first_loss.get_or_insert(reason);
         if let Some(scope) = &self.scope {
             scope.mark_lost();
@@ -430,7 +590,17 @@ impl HistoryJobs {
             .is_some_and(|scope| Rc::ptr_eq(scope, evidence))
         {
             Some("History owner belongs to a different host")
-        } else if self.epoch == u64::MAX || self.generation == u64::MAX {
+        } else if !evidence
+            .advice_owner
+            .borrow()
+            .upgrade()
+            .is_some_and(|owner| Rc::ptr_eq(&owner, &self.advice))
+        {
+            Some("Unregistered history advice owner")
+        } else if self.epoch == u64::MAX
+            || self.generation == u64::MAX
+            || !(1..u64::MAX).contains(&self.advice.connection.get())
+        {
             Some("History generation unavailable")
         } else {
             None
@@ -445,7 +615,27 @@ impl HistoryJobs {
         self.review = None;
     }
 
+    fn set_advice_saved(&mut self, saved: SavedTrial, progress: &mut Progress) {
+        if self
+            .saved
+            .as_ref()
+            .is_none_or(|shown| shown.trial_id() == saved.trial_id())
+        {
+            self.set_saved(saved, progress);
+        } else {
+            progress.audio_history = Some(saved.root().clone());
+        }
+    }
+
+    pub(super) fn needs_repaint(&self) -> bool {
+        self.active.is_some()
+    }
+
     pub(super) fn restored(&mut self) {
+        self.advice.stop();
+        self.advice_expected = None;
+        self.advice_result = None;
+        self.advice_error = None;
         self.local = ui::LocalView::default();
         self.saved = None;
         self.review = None;
@@ -467,6 +657,8 @@ impl WordApp {
             owner: j.id,
             epoch: j.epoch,
             busy: j.active.is_some()
+                || j.advice.confirming()
+                || j.advice.gate.borrow().is_some()
                 || j.writer_pending
                 || j.unconfirmed
                 || j.review.is_some()
@@ -479,6 +671,10 @@ impl WordApp {
     }
 
     fn allow_history(&self, retry: bool) -> Result<(), String> {
+        self.allow_history_action(retry, false)
+    }
+
+    fn allow_history_action(&self, retry: bool, claiming: bool) -> Result<(), String> {
         let j = &self.history_jobs;
         if self.observe_history_jobs().loss.is_some() {
             return Err(LOST.into());
@@ -495,6 +691,8 @@ impl WordApp {
         }
         if self.backup_confirmation_open()
             || j.active.is_some()
+            || (!claiming && j.advice.confirming())
+            || j.advice.gate.borrow().is_some()
             || (j.exit != Exit::Open && !(retry && j.exit == Exit::Confirm))
             || (!retry && (j.pending.is_some() || j.writer_pending || j.deferred_persist))
         {
@@ -530,6 +728,63 @@ impl WordApp {
 
     pub(super) fn start_analysis(&mut self, saved: SavedTrial) -> Result<(), String> {
         self.begin_history(Work::Prepare(saved), false)
+    }
+
+    pub(super) fn prepare_saved_advice(&mut self, saved: SavedTrial) -> Result<(), String> {
+        self.allow_history(false)?;
+        if self.qwen_settings.is_some() {
+            return Err("接続設定を閉じてから送信内容を確認してください。".into());
+        }
+        let j = &mut self.history_jobs;
+        let context = AdviceContext {
+            input_generation: j.generation.checked_add(1).ok_or(LOST)?,
+            connection_generation: j.advice.connection.get(),
+            editing: false,
+        };
+        j.advice_error = None;
+        #[cfg(test)]
+        let transport = j.hooks.transport.clone();
+        #[cfg(not(test))]
+        let transport = None;
+        self.begin_history(
+            Work::PrepareAdvice(saved, context, self.qwen_store.clone(), transport),
+            false,
+        )
+    }
+
+    pub(super) fn send_saved_advice(
+        &mut self,
+        id: PreparedId,
+        shown: &SavedTrial,
+    ) -> Result<(), String> {
+        self.allow_history_action(false, true)?;
+        let j = &mut self.history_jobs;
+        let context = AdviceContext {
+            input_generation: j.generation,
+            connection_generation: j.advice.connection.get(),
+            editing: self.qwen_settings.is_some(),
+        };
+        let mut pending = j
+            .advice
+            .prepared
+            .take()
+            .ok_or("送信内容を確認し直してください。")?;
+        let claim = match pending.claim_advice(id, shown, context) {
+            Ok(claim) => claim,
+            Err(error) => {
+                if pending.preview().is_some() {
+                    j.advice.prepared.replace(Some(pending));
+                } else {
+                    j.invalidate();
+                }
+                return Err(error.message().into());
+            }
+        };
+        if !j.invalidate() {
+            return Err(LOST.into());
+        }
+        j.advice.gate.replace(Some(claim.control()));
+        self.spawn_history(Work::BeginAdvice(Box::new(claim)), None)
     }
 
     pub(super) fn inspect_interrupted(&mut self, trial: TrialId, run: RunId) -> Result<(), String> {
@@ -598,11 +853,17 @@ impl WordApp {
 
     pub(super) fn cancel_current(&mut self) -> Result<(), String> {
         let j = &mut self.history_jobs;
+        if j.advice.prepared.take().is_some() {
+            j.invalidate();
+            j.status = "送信確認を取り消しました。未送信です。";
+            return Ok(());
+        }
         let Some(a) = j.active.as_mut() else {
             return Err("処理中の履歴がありません。".into());
         };
         if !a.cancelled {
             a.cancelled = true;
+            j.advice.stop();
             a.control.cancel();
             j.continue_analysis = false;
             j.status = "取り消しを要求しました。処理の終了と保存内容を確認しています。";
@@ -617,7 +878,10 @@ impl WordApp {
         let j = &mut self.history_jobs;
         debug_assert!(j.active.is_none());
         let phase = work.phase();
-        j.writer_pending |= phase != Phase::Measure;
+        j.writer_pending |= !matches!(
+            phase,
+            Phase::Measure | Phase::AdvicePrepare | Phase::AdviceDispatch
+        );
         if !j.advance() {
             return self.history_not_started(work);
         }
@@ -633,7 +897,8 @@ impl WordApp {
         let control = shared.unwrap_or_else(|| JobControl::new(j.generation, RETAINED_AUDIO_LIMIT));
         // An already-cancelled prepare may have committed Running just before
         // cancellation. L still needs the original control to finalize it.
-        let cancelled = phase == Phase::Measure && control.save_flag().load(Ordering::Acquire);
+        let cancelled = matches!(phase, Phase::Measure | Phase::AdviceDispatch)
+            && control.save_flag().load(Ordering::Acquire);
         let generation = if cancelled {
             j.generation - 1
         } else {
@@ -642,7 +907,9 @@ impl WordApp {
         let token = control.clone();
         let (tx, rx) = mpsc::channel::<Work>();
         #[cfg(test)]
-        if std::mem::take(&mut j.hooks.fail_spawn) {
+        if std::mem::take(&mut j.hooks.fail_spawn)
+            || (phase == Phase::AdviceDispatch && std::mem::take(&mut j.hooks.fail_dispatch_spawn))
+        {
             return self.history_not_started(work);
         }
         #[cfg(test)]
@@ -651,12 +918,19 @@ impl WordApp {
             #[cfg(all(test, debug_assertions))]
             let _scope = test_support::enter(&hooks);
             let work = rx.recv().expect("registered history work");
+            #[cfg(test)]
+            test_support::starting(&hooks, &work);
             let result = work.run(&mut worker, &token);
             // Include residual objects and intents even after a failed write.
             // An inventory failure cannot undo an independently verified commit.
             let quota = matches!(
                 phase,
-                Phase::Original | Phase::Prepare | Phase::Terminal | Phase::Recovery
+                Phase::Original
+                    | Phase::Prepare
+                    | Phase::Terminal
+                    | Phase::Recovery
+                    | Phase::AdviceBegin
+                    | Phase::AdviceTerminal
             )
             .then(|| worker.quota());
             #[cfg(test)]
@@ -681,6 +955,12 @@ impl WordApp {
             Phase::Prepare => "原音を確認し、解析の実行記録を保存中です。",
             Phase::Measure => "解析中です。",
             Phase::Terminal => "解析結果を保存中です。",
+            Phase::AdvicePrepare => "送信内容の確認に使う保存済みの音声と英文を準備中です。",
+            Phase::AdviceBegin => "Qwen評価の実行記録を保存中です。",
+            Phase::AdviceDispatch => {
+                "Qwen評価を実行中です。取消し後も送信や課金が行われる場合があります。"
+            }
+            Phase::AdviceTerminal => "Qwen評価の結果または実行記録を保存中です。",
             Phase::Recovery => "回復対象を確認中です。",
         };
         if !j.advance() {
@@ -707,6 +987,38 @@ impl WordApp {
         j.status = "処理を開始できませんでした。保存済みの履歴は残っています。";
         match work {
             Work::Save(write) => j.pending = Some(write),
+            Work::BeginAdvice(_) => {
+                j.advice.gate.take();
+                j.advice_expected = None;
+                j.status = "Qwen評価を開始できませんでした。未送信です。";
+            }
+            Work::DispatchAdvice(started) => {
+                // Sending is already durable. The untransferred proof lets us
+                // resolve that exact run without guessing from a disk record.
+                let Ok((completion, control)) = started.into_not_started() else {
+                    j.lose("Missing evidence of advice dispatch refusal");
+                    return Err(LOST.into());
+                };
+                let cancelled = control.save_flag().load(Ordering::Acquire);
+                let generation = completion.generation();
+                if generation.checked_add(u64::from(cancelled)) != Some(j.generation) {
+                    j.lose("Unmatched unstarted advice generation");
+                    return Err(LOST.into());
+                }
+                let next = j.adopt(
+                    Returned::AdviceDispatched(Box::new(completion)),
+                    generation,
+                    control,
+                    cancelled,
+                    &mut self.progress,
+                );
+                if let Some((Work::Save(write), _)) = next {
+                    if j.first_loss.is_none() && self.fatal.is_none() {
+                        return self.spawn_history(Work::Save(write), None);
+                    }
+                    j.pending = Some(write);
+                }
+            }
             Work::Measure(started, _) => {
                 // No engine ran. Preserve the committed Running for explicit resolution.
                 j.set_saved(started.saved().clone(), &mut self.progress);
@@ -822,6 +1134,104 @@ impl HistoryJobs {
                 None
             }
             Returned::Saved(write, report) => self.adopt_write(write, report, cancelled, progress),
+            Returned::AdviceUnavailable => {
+                self.status = "Qwen評価の接続を準備できませんでした。未送信です。";
+                None
+            }
+            Returned::AdvicePrepared(Ok(preparation)) => {
+                self.warning |= preparation.cleanup_warning;
+                let prepared = preparation.prepared;
+                if cancelled || !self.visible {
+                    self.status = "Qwen評価の準備を取り消しました。未送信です。";
+                } else if prepared.context().input_generation != generation {
+                    self.lose("Unmatched history advice preparation");
+                } else if prepared.context().connection_generation != self.advice.connection.get() {
+                    self.status = "接続設定が変わりました。送信内容を確認し直してください。";
+                } else {
+                    self.advice.prepared.replace(Some(prepared));
+                    self.status = "送信前に音声と英文を確認してください。";
+                }
+                None
+            }
+            Returned::AdvicePrepared(Err(stop)) | Returned::AdviceBegan(Err(stop)) => {
+                self.advice.gate.take();
+                self.warning |= stop.cleanup_warning();
+                if !stop.stopped() {
+                    self.lose("History advice decoder stop unknown");
+                    return None;
+                }
+                if let Some(saved) = stop.saved() {
+                    self.set_advice_saved(saved.clone(), progress);
+                }
+                self.unconfirmed = matches!(&stop.cause, AdviceFailure::Unconfirmed(_));
+                self.local.issue = match &stop.cause {
+                    AdviceFailure::History(error) | AdviceFailure::Unconfirmed(error) => {
+                        Some(error.kind)
+                    }
+                    _ => None,
+                };
+                self.status = match &stop.cause {
+                    AdviceFailure::Unconfirmed(_) => "Qwen評価は未送信です。実行記録の確定を確認できません。保存だけ再試行してください。",
+                    AdviceFailure::Qwen(code) => {
+                        self.advice_error = Some(*code);
+                        qwen_audio::SafeError::new(*code, qwen_audio::SendDisposition::NotSent).message()
+                    }
+                    _ if stop.saved().is_some() => "Qwen評価は未送信です。履歴で中断した実行記録を確認してください。",
+                    _ if cancelled => "Qwen評価を取り消しました。未送信です。",
+                    _ => "Qwen評価を開始できませんでした。未送信です。",
+                };
+                if self.unconfirmed || !cancelled {
+                    self.pending = stop
+                        .into_retry()
+                        .map(|attempt| Box::new(Write::Sending(attempt)));
+                }
+                None
+            }
+            Returned::AdviceBegan(Ok(started)) => {
+                self.warning |= started.cleanup_warning();
+                self.set_advice_saved(started.saved().clone(), progress);
+                self.advice_expected = Some(Box::new(AdviceExpected {
+                    run: started.run().clone(),
+                    active: started.saved().trial().trashed_at.is_none(),
+                }));
+                // Even when cancellation raced the commit, the same gate and
+                // control must resolve the verified Sending without a POST.
+                Some((Work::DispatchAdvice(started), Some(control)))
+            }
+            Returned::AdviceDispatched(mut completion) => {
+                let gate = self.advice.gate.take();
+                if !gate.is_some_and(|g| g.started() == completion.started())
+                    || !self
+                        .advice_expected
+                        .take()
+                        .is_some_and(|e| e.accepts(&completion))
+                    || completion.generation() != generation
+                {
+                    self.lose("Unmatched history advice completion");
+                    return None;
+                }
+                if cancelled && completion.result().is_some() {
+                    let Ok(cancelled) = completion.cancelled(&control) else {
+                        self.lose("Cancellation not bound to the original Sending");
+                        return None;
+                    };
+                    *completion = cancelled;
+                }
+                self.advice_error = completion.failure();
+                self.local.issue = completion.storage_error().map(|e| e.kind);
+                let write = Box::new(Write::AdviceTerminal(Box::new(AdviceTerminal {
+                    completion: *completion,
+                    attempt: None,
+                })));
+                // A received result now belongs to the host. Cancelling this
+                // write may defer persistence but cannot revoke that result.
+                if self.local.issue.is_some() {
+                    self.pending = Some(write);
+                    self.status = SAVE_ERROR;
+                    return None;
+                }
+                Some((Work::Save(write), None))
+            }
             Returned::Prepared(Ok(started)) => {
                 self.set_saved(started.saved().clone(), progress);
                 self.expected = Some(Expected {
@@ -981,7 +1391,10 @@ impl HistoryJobs {
         };
         match report.outcome {
             PersistOutcome::Committed(saved) | PersistOutcome::AlreadyTerminal(saved) => {
-                self.local.committed(&saved, &write);
+                let advice = matches!(write.as_ref(), Write::Sending(_) | Write::AdviceTerminal(_));
+                if !advice {
+                    self.local.committed(&saved, &write);
+                }
                 self.unconfirmed = false;
                 self.status = match write.as_ref() {
                     Write::Terminal(t) => match t.completion.run().state {
@@ -998,6 +1411,17 @@ impl HistoryJobs {
                         _ => "原音と解析結果を保存しました。",
                     },
                     Write::Original(_) => "原音と英文を保存しました。",
+                    Write::Sending(_) => "Qwen評価の実行記録を確認しました。自動送信は行いません。中断記録を確認してください。",
+                    Write::AdviceTerminal(t) => {
+                        let run = t.completion.run();
+                        self.advice_result = Some(Box::new((run.clone(), t.completion.result().cloned())));
+                        match run.send {
+                            SendCertainty::NotSent => "Qwen評価は未送信です。実行記録を保存しました。",
+                            SendCertainty::MayHaveBeenSent => "Qwen評価は送信済みの可能性があります。実行記録を保存しました。",
+                            _ if cancelled => "取消し前にQwen評価の保存が確定しました。",
+                            _ => "この試行にQwen評価の結果を保存しました。",
+                        }
+                    }
                     Write::Running(_) => {
                         "実行記録を確認しました。履歴で中断状態を確認してください。"
                     }
@@ -1006,6 +1430,10 @@ impl HistoryJobs {
                 let analyze = std::mem::take(&mut self.continue_analysis)
                     && !cancelled
                     && matches!(write.as_ref(), Write::Original(_));
+                if advice {
+                    self.set_advice_saved(saved, progress);
+                    return None;
+                }
                 self.set_saved(saved.clone(), progress);
                 if analyze {
                     return Some((Work::Prepare(saved), None));
@@ -1043,7 +1471,10 @@ impl HistoryJobs {
             | PersistOutcome::CancelledBeforeCommit
             | PersistOutcome::NeedsDuplicateConfirmation(_) => {
                 self.continue_analysis = false;
-                if cancelled && !self.unconfirmed {
+                if cancelled
+                    && !self.unconfirmed
+                    && !matches!(write.as_ref(), Write::AdviceTerminal(_))
+                {
                     if let Write::Terminal(terminal) = write.as_mut() {
                         if terminal.completion.report().is_some() && self.cancel_report(terminal) {
                             return Some((Work::Save(write), None));
@@ -1082,11 +1513,19 @@ impl HistoryJobs {
         self.pending
             .as_deref()
             .map(Write::target)
+            .or_else(|| {
+                self.advice
+                    .prepared
+                    .borrow()
+                    .as_ref()
+                    .map(|p| Target::trial(p.saved().trial_id()))
+            })
             .unwrap_or_default()
     }
 
     fn exit_risk(&self) -> bool {
         self.active.is_some()
+            || self.advice.confirming()
             || self.pending.is_some()
             || self.writer_pending
             || self.deferred_persist
@@ -1138,9 +1577,23 @@ impl HistoryJobs {
 
     fn hide(&mut self) {
         self.visible = false;
+        if self.advice.prepared.take().is_some() {
+            self.invalidate();
+            self.status = "送信確認を閉じました。未送信です。";
+        }
+        if let Some(active) = self
+            .active
+            .as_mut()
+            .filter(|a| a.phase == Phase::AdvicePrepare && !a.cancelled)
+        {
+            active.cancelled = true;
+            active.control.cancel();
+            self.invalidate();
+        }
     }
 
     pub(super) fn stop_on_exit(&mut self) {
+        self.advice.stop();
         if let Some(active) = &self.active {
             active.control.cancel();
         }
@@ -1203,6 +1656,7 @@ impl WordApp {
                 // A failure during shutdown creates a new pending write and prompt.
                 j.pending = None;
                 j.duplicate = None;
+                j.advice.prepared.take();
                 j.continue_analysis = false;
                 j.exit = Exit::Stopping(current.loss);
                 j.advance();
@@ -1334,6 +1788,12 @@ impl WordApp {
                     );
                 } else if phase == Some(Phase::Estimate) {
                     ui.label("容量の確認を中止します。履歴の保存は開始していません。");
+                } else if phase == Some(Phase::AdvicePrepare) || j.advice.confirming() {
+                    ui.label("送信前の確認を破棄します。未送信です。保存済みの原音と英文は残ります。");
+                } else if matches!(phase, Some(Phase::AdviceBegin | Phase::AdviceDispatch | Phase::AdviceTerminal))
+                    || matches!(j.pending.as_deref(), Some(Write::Sending(_) | Write::AdviceTerminal(_))) {
+                    ui.label("未保存のQwenの助言と実行記録は破棄して終了すると失われます。保存済みの原音と英文、確定済みの結果は残ります。");
+                    ui.label("送信を開始した場合、取り消しても送信や課金を止められないことがあります。");
                 } else if phase == Some(Phase::Recovery)
                     || matches!(j.pending.as_deref(), Some(Write::Recovered(_) | Write::Resolve(..))) {
                     ui.label("回復処理の未保存の内容は失われます。確定済みの履歴は残ります。");
@@ -1398,8 +1858,11 @@ pub(super) mod test_support {
     #[derive(Default)]
     pub(super) struct Hooks {
         pub(super) fail_spawn: bool,
+        pub(super) fail_dispatch_spawn: bool,
         pub(super) worker: Arc<WorkerHooks>,
         pub(super) normal_saves: usize,
+        pub(super) transport: Option<Arc<dyn qwen_audio::Transport>>,
+        posts: Option<Arc<AtomicUsize>>,
     }
 
     #[derive(Default)]
@@ -1451,10 +1914,72 @@ pub(super) mod test_support {
         })
     }
 
+    pub(super) fn starting(hooks: &WorkerHooks, work: &Work) {
+        match work {
+            Work::PrepareAdvice(..) => hooks.reach(TestPhase::AdvicePrepare),
+            Work::BeginAdvice(_) => hooks.reach(TestPhase::AdviceBegin),
+            _ => {}
+        }
+    }
+
     pub(super) fn completed(hooks: &WorkerHooks, result: &Returned) {
-        if matches!(result, Returned::Measured(_)) {
+        if matches!(result, Returned::AdviceBegan(Ok(_))) {
+            hooks.reach(TestPhase::SendingVerified);
+        }
+        if matches!(
+            result,
+            Returned::Measured(_) | Returned::AdviceDispatched(_)
+        ) {
             hooks.reach(TestPhase::CompletionSent);
         }
+    }
+
+    pub(in crate::app) fn install_advice(
+        app: &mut WordApp,
+        store: Arc<dyn qwen_audio::CredentialStore>,
+        transport: Arc<dyn qwen_audio::Transport>,
+    ) {
+        assert!(app.history_jobs.active.is_none() && !app.history_jobs.advice.confirming());
+        struct Counted(Arc<dyn qwen_audio::Transport>, Arc<AtomicUsize>);
+        impl qwen_audio::Transport for Counted {
+            fn send<'a>(
+                &'a self,
+                request: qwen_audio::ProviderRequest,
+            ) -> qwen_audio::TransportFuture<'a> {
+                self.1.fetch_add(1, Ordering::SeqCst);
+                self.0.send(request)
+            }
+        }
+        app.qwen_store = store;
+        let hooks = &mut app.history_jobs.hooks;
+        let count = hooks.posts.get_or_insert_with(Default::default).clone();
+        hooks.transport = Some(Arc::new(Counted(transport, count)));
+    }
+
+    pub(in crate::app) fn preview(
+        app: &WordApp,
+    ) -> Option<wordweave5::qwen_reading::PreparedPreview> {
+        app.history_jobs
+            .advice
+            .prepared
+            .borrow()
+            .as_ref()?
+            .preview()
+            .cloned()
+    }
+
+    pub(in crate::app) fn connection_generation(app: &WordApp) -> u64 {
+        app.history_jobs.advice.connection.get()
+    }
+
+    pub(in crate::app) fn connection_overflow(app: &mut WordApp) {
+        let owner = &app.history_jobs.advice;
+        owner.connection.set(u64::MAX - 1);
+        assert!(owner.next_connection_generation().is_err());
+    }
+
+    pub(in crate::app) fn settings_locked(app: &WordApp) -> bool {
+        app.history_jobs.advice.settings_locked()
     }
 
     pub(in crate::app) fn install(app: &mut WordApp, gate: Option<Gate>, fault: Fault) {
@@ -1464,6 +1989,7 @@ pub(super) mod test_support {
         let hooks = &mut app.history_jobs.hooks;
         *hooks.worker.gate.lock().unwrap() = gate;
         hooks.fail_spawn = matches!(fault, Fault::SpawnOnce);
+        hooks.fail_dispatch_spawn = matches!(fault, Fault::DispatchSpawnOnce);
         hooks
             .worker
             .fail_terminal
@@ -1482,6 +2008,18 @@ pub(super) mod test_support {
         let j = &app.history_jobs;
         let measured = &j.hooks.worker;
         let retained = j.pending.as_deref().and_then(|w| {
+            if let Write::AdviceTerminal(t) = w {
+                let attempt = t.attempt.as_ref()?;
+                let run = t.completion.run();
+                return Some(Retained {
+                    trial: run.trial.as_str().into(),
+                    run: run.id.as_str().into(),
+                    operation: attempt.operation().as_str().into(),
+                    report: serde_json::to_vec(t.completion.result()?).unwrap(),
+                    request: serde_json::to_vec(&(attempt.operation(), attempt.request_hash()))
+                        .unwrap(),
+                });
+            }
             let Write::Terminal(t) = w else { return None };
             let attempt = t.attempt.as_ref()?;
             let run = t.completion.run();
@@ -1516,7 +2054,11 @@ pub(super) mod test_support {
             normal_saves: j.hooks.normal_saves,
             analyses: measured.analyses.load(Ordering::Relaxed),
             decodes: measured.decodes.load(Ordering::Relaxed),
-            posts: None,
+            posts: j
+                .hooks
+                .posts
+                .as_ref()
+                .map(|count| count.load(Ordering::SeqCst)),
             retained,
         }
     }
@@ -1543,6 +2085,19 @@ pub(super) mod test_support {
         let j = &mut app.history_jobs;
         let hash = || Sha256::parse(&"0".repeat(64)).unwrap();
         let id = "00000000-0000-0000-0000-000000000000";
+        if let Some(expected) = &mut j.advice_expected {
+            match fault {
+                Trial => expected.run.trial = TrialId::parse(id).unwrap(),
+                Run => expected.run.id = RunId::parse(id).unwrap(),
+                OriginalHash => expected.run.audio = hash(),
+                ReferenceHash => expected.run.reference = hash(),
+                Inactive => expected.active = false,
+                _ => (),
+            }
+            if matches!(fault, Trial | Run | OriginalHash | ReferenceHash | Inactive) {
+                return;
+            }
+        }
         match fault {
             Unregistered => app.history_owner = None,
             ForeignScope => j.scope = Some(Rc::new(RestoreRuntimeEvidence::new_qwen_scope())),

@@ -435,7 +435,35 @@ impl QwenConnectionEditor {
     pub fn save(&mut self) -> Result<(), SafeError> {
         self.invalidate_probe();
         let next = self.resolve_connection()?;
+        // Save and claim are serialized by the host UI. Once a claim has
+        // entered the transport, changing credentials cannot redirect it.
+        #[cfg(not(feature = "early-trial"))]
+        let change = if self.bound {
+            let owner = self
+                .runtime_evidence
+                .advice_owner
+                .borrow()
+                .upgrade()
+                .ok_or_else(|| {
+                    self.runtime_evidence.mark_lost();
+                    SafeError::new(ErrorCode::InvalidState, SendDisposition::NotSent)
+                })?;
+            let generation = owner.next_connection_generation().map_err(|error| {
+                if error.code() != ErrorCode::Busy {
+                    self.runtime_evidence.mark_lost();
+                }
+                error
+            })?;
+            Some((owner, generation))
+        } else {
+            None
+        };
         self.store.save(&next)?;
+        #[cfg(not(feature = "early-trial"))]
+        if let Some((owner, generation)) = change {
+            owner.connection_saved(generation);
+            self.runtime_evidence.host_transition();
+        }
         self.host = next.host().as_str().to_owned();
         self.baseline = Some(next);
         self.key.clear();

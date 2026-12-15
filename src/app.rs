@@ -3144,7 +3144,12 @@ impl WordApp {
         #[cfg(all(test, not(feature = "early-trial")))]
         history_jobs::ui_test_support::begin_frame(ctx);
         #[cfg(not(feature = "early-trial"))]
-        self.poll_history_jobs();
+        {
+            self.poll_history_jobs();
+            if self.history_jobs.needs_repaint() {
+                ctx.request_repaint_after(Duration::from_millis(50));
+            }
+        }
         if self.backup_confirmation_open() {
             self.backup_confirmation(ctx);
             return;
