@@ -1020,6 +1020,20 @@ fn journey(praat: Option<PathBuf>) {
         Reply::Feedback(wire_fixture::ASSESSED),
         Some(EXAMPLE.into()),
     );
+    // The constructor reconciles the deck in memory and leaves Progress dirty.
+    // Commit that initial state through the normal app path before exercising
+    // history. History writers persist only their own root.
+    let initial_deck_versions = f.app.progress.deck_versions.clone();
+    assert!(!initial_deck_versions.is_empty());
+    let ordinary_saves = h::probe(&f.app).normal_saves;
+    f.app.persist();
+    assert_eq!(h::probe(&f.app).normal_saves, ordinary_saves + 1);
+    assert!(!f.app.dirty && f.app.fatal.is_none());
+    let startup_progress = f.app.storage.as_ref().unwrap().read_progress().unwrap();
+    assert!(
+        startup_progress.deck_versions == initial_deck_versions,
+        "the ordinary startup save must persist the reconciled deck versions"
+    );
     let dedicated = praat.is_some();
     assert!(
         u::selected_praat(&f.app).is_none(),
@@ -1163,6 +1177,11 @@ fn journey(praat: Option<PathBuf>) {
         assert_visible_text(&mut f, "録音先頭からの経過（秒）");
         assert_low_interval_display(&mut f);
     }
+    assert!(
+        !f.app.dirty,
+        "the browsing comparison must begin with ordinary progress already saved"
+    );
+    let normal_saves_before_browsing = h::probe(&f.app).normal_saves;
     let before_browsing = local_records(&f);
     let files_before_browsing = saved_files(&f);
     if let Some(alternate) = &b_alternate {
@@ -1285,7 +1304,41 @@ fn journey(praat: Option<PathBuf>) {
         "restore must be ready after the history reader and playback have joined"
     );
     assert_eq!(local_records(&f), before_browsing);
-    assert_eq!(saved_files(&f), files_before_browsing);
+    let files_after_browsing = saved_files(&f);
+    if files_after_browsing != files_before_browsing {
+        let before = &files_before_browsing.files;
+        let after = &files_after_browsing.files;
+        let missing: Vec<_> = before
+            .keys()
+            .filter(|path| !after.contains_key(*path))
+            .collect();
+        let added: Vec<_> = after
+            .keys()
+            .filter(|path| !before.contains_key(*path))
+            .collect();
+        let changed: Vec<_> = before
+            .iter()
+            .filter_map(|(path, bytes)| {
+                after
+                    .get(path)
+                    .filter(|actual| *actual != bytes)
+                    .map(|_| path)
+            })
+            .collect();
+        panic!(
+            "browsing changed saved files: missing={missing:?}, added={added:?}, changed={changed:?}, lock before={:?}, after={:?}",
+            files_before_browsing.lock_metadata, files_after_browsing.lock_metadata
+        );
+    }
+    assert!(
+        !f.app.dirty,
+        "browsing must not leave ordinary progress unsaved"
+    );
+    assert_eq!(
+        h::probe(&f.app).normal_saves,
+        normal_saves_before_browsing,
+        "browsing must not resave ordinary progress even with identical contents"
+    );
     let browse = b::browse(&f.app);
     assert_eq!(browse.starts, browse.joined_count);
     assert_eq!(f.store.saves.load(Ordering::SeqCst), 0);
