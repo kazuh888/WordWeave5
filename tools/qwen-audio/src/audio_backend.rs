@@ -5,8 +5,9 @@ use crate::{
 };
 use std::{
     ffi::OsString,
+    fs::{self, File, OpenOptions},
     io::{Read, Write},
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
     process::{Command, Stdio},
     sync::atomic::{AtomicBool, Ordering},
     thread,
@@ -19,12 +20,44 @@ pub fn take_audio_cleanup_warning() -> bool {
     CLEANUP_WARNING.swap(false, Ordering::AcqRel)
 }
 
+#[cfg(test)]
+#[path = "../tests/internal/history_decode.rs"]
+pub(crate) mod history_decode;
+
+const PROBE_LIMIT: usize = 64 * 1024;
+const PIPE_CHUNK: usize = 8192;
+const AUDIT_CHUNK: usize = 4096;
+
+pub(crate) struct DecodeJob<'a> {
+    pub(crate) deadline: Instant,
+    pub(crate) work_root: &'a Path,
+    // The caller has already charged the transferred snapshot's capacity.
+    pub(crate) remaining: usize,
+    pub(crate) allow_copy: &'a mut dyn FnMut(u64) -> bool,
+    pub(crate) cleanup_warning: &'a mut bool,
+}
+
+pub(crate) fn checkpoint(
+    cancel: &CancellationToken,
+    deadline: Option<Instant>,
+) -> Result<(), SafeError> {
+    check_cancel(cancel)?;
+    if deadline.is_some_and(|end| Instant::now() >= end) {
+        return Err(err(ErrorCode::AudioDecodeTimeout));
+    }
+    Ok(())
+}
+
 struct Backend {
     probe: PathBuf,
     decode: PathBuf,
 }
 impl Backend {
     fn discover() -> Result<Self, SafeError> {
+        #[cfg(test)]
+        if let Some((probe, decode)) = history_decode::backend() {
+            return Ok(Self { probe, decode });
+        }
         let mut directories = Vec::new();
         if let Ok(exe) = std::env::current_exe() {
             if let Some(parent) = exe.parent() {
@@ -131,10 +164,17 @@ pub(crate) fn decode(
     format: AudioFormat,
     cancel: &CancellationToken,
     trace: &mut DecoderTrace,
+    job: Option<DecodeJob<'_>>,
 ) -> Result<(Vec<u8>, u32, u16), SafeError> {
-    check_cancel(cancel)?;
+    let outer = job.as_ref().map(|job| job.deadline);
+    let remaining = job.as_ref().map_or(usize::MAX, |job| job.remaining);
+    checkpoint(cancel, outer)?;
     let backend = Backend::discover()?;
+    checkpoint(cancel, outer)?;
     if format == AudioFormat::ThreeGp {
+        if let Some(job) = job {
+            return decode_job_copy(&backend, bytes, cancel, trace, job);
+        }
         let temporary = tempfile::Builder::new()
             .prefix("wordweave-audio-")
             .tempdir()
@@ -159,8 +199,15 @@ pub(crate) fn decode(
                 },
                 cancel,
                 trace,
+                outer,
+                remaining,
             )
         })();
+        if !trace.stopped() {
+            let _ = temporary.keep();
+            CLEANUP_WARNING.store(true, Ordering::Release);
+            return Err(err(ErrorCode::AudioDecodeFailed));
+        }
         finish_cleanup(result, || temporary.close(), &CLEANUP_WARNING)
     } else {
         decode_input(
@@ -172,7 +219,279 @@ pub(crate) fn decode(
             },
             cancel,
             trace,
+            outer,
+            remaining,
         )
+    }
+}
+
+fn audio_io(_: std::io::Error) -> SafeError {
+    err(ErrorCode::AudioIo)
+}
+
+// Pin each directory before descending into it. On Windows even rename of
+// an ancestor is denied while the handles are live (no FILE_SHARE_DELETE).
+fn pin_work(path: &Path) -> Result<Vec<File>, SafeError> {
+    if !path.is_absolute() {
+        return Err(err(ErrorCode::AudioIo));
+    }
+    let mut pins = Vec::new();
+    let mut current = PathBuf::new();
+    for component in path.components() {
+        current.push(component.as_os_str());
+        match component {
+            Component::Prefix(_) => continue,
+            Component::RootDir | Component::Normal(_) => {}
+            _ => return Err(err(ErrorCode::AudioIo)),
+        }
+        pins.push(pin_directory(&current)?);
+    }
+    Ok(pins)
+}
+
+fn pin_directory(path: &Path) -> Result<File, SafeError> {
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        // FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT
+        options
+            .share_mode(3)
+            .custom_flags(0x0200_0000 | 0x0020_0000);
+    }
+    let pin = options.open(path).map_err(audio_io)?;
+    check_pin(path, &pin, true)?;
+    Ok(pin)
+}
+
+fn check_work(path: &Path, pins: &[File]) -> Result<(), SafeError> {
+    let mut ancestors = path.ancestors();
+    for pin in pins.iter().rev() {
+        let parent = ancestors.next().ok_or_else(|| err(ErrorCode::AudioIo))?;
+        check_pin(parent, pin, true)?;
+    }
+    Ok(())
+}
+
+fn check_pin(path: &Path, pin: &File, directory: bool) -> Result<(), SafeError> {
+    let named = fs::symlink_metadata(path).map_err(audio_io)?;
+    let held = pin.metadata().map_err(audio_io)?;
+    for meta in [&named, &held] {
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            if meta.file_attributes() & 0x400 != 0 {
+                return Err(err(ErrorCode::AudioIo));
+            }
+        }
+        let expected = if directory {
+            meta.is_dir()
+        } else {
+            meta.is_file()
+        };
+        if meta.file_type().is_symlink() || !expected {
+            return Err(err(ErrorCode::AudioIo));
+        }
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if (held.dev(), held.ino()) != (named.dev(), named.ino()) {
+            return Err(err(ErrorCode::AudioIo));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn remove_owned(path: &Path, pin: File, directory: bool) -> Result<(), SafeError> {
+    use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
+
+    #[repr(C)]
+    #[derive(Default, PartialEq, Eq)]
+    struct FileId {
+        volume: u64,
+        id: [u8; 16],
+    }
+    const _: () = assert!(std::mem::size_of::<FileId>() == 24);
+    const _: () = assert!(std::mem::align_of::<FileId>() == 8);
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetFileInformationByHandleEx(
+            handle: *mut std::ffi::c_void,
+            class: i32,
+            buffer: *mut std::ffi::c_void,
+            size: u32,
+        ) -> i32;
+        fn SetFileInformationByHandle(
+            handle: *mut std::ffi::c_void,
+            class: i32,
+            buffer: *mut std::ffi::c_void,
+            size: u32,
+        ) -> i32;
+    }
+
+    fn identity(file: &File) -> Result<FileId, SafeError> {
+        let mut id = FileId::default();
+        // SAFETY: the live handle and ABI-checked FILE_ID_INFO storage remain
+        // valid for this synchronous FileIdInfo query.
+        let ok = unsafe {
+            GetFileInformationByHandleEx(
+                file.as_raw_handle(),
+                18,
+                (&mut id as *mut FileId).cast(),
+                std::mem::size_of::<FileId>() as u32,
+            )
+        };
+        if ok == 0 || id.id == [0; 16] {
+            return Err(err(ErrorCode::AudioIo));
+        }
+        Ok(id)
+    }
+
+    const FILE_READ_ATTRIBUTES: u32 = 0x80;
+    const DELETE: u32 = 0x0001_0000;
+    const OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    const BACKUP_SEMANTICS: u32 = 0x0200_0000;
+    let flags = OPEN_REPARSE_POINT | if directory { BACKUP_SEMANTICS } else { 0 };
+    let expected = identity(&pin)?;
+    // The original pin denies DELETE. Keep a second handle to the same object
+    // alive across the handoff so its ID cannot be recycled after unlink.
+    let witness = OpenOptions::new()
+        .access_mode(FILE_READ_ATTRIBUTES)
+        .share_mode(7)
+        .custom_flags(flags)
+        .open(path)
+        .map_err(audio_io)?;
+    if identity(&witness)? != expected {
+        return Err(err(ErrorCode::AudioIo));
+    }
+    drop(pin);
+    #[cfg(test)]
+    history_decode::point(if directory {
+        history_decode::Point::DirectoryUnpinned
+    } else {
+        history_decode::Point::CopyUnpinned
+    });
+
+    let target = OpenOptions::new()
+        .access_mode(FILE_READ_ATTRIBUTES | DELETE)
+        .share_mode(1)
+        .custom_flags(flags)
+        .open(path)
+        .map_err(audio_io)?;
+    check_pin(path, &target, directory)?;
+    if identity(&target)? != expected {
+        return Err(err(ErrorCode::AudioIo));
+    }
+    drop(witness);
+    let mut delete = 1u8;
+    // SAFETY: target owns the checked DELETE handle. FileDispositionInfo
+    // takes one Windows BOOLEAN, valid throughout this synchronous call.
+    let ok = unsafe {
+        SetFileInformationByHandle(
+            target.as_raw_handle(),
+            4,
+            (&mut delete as *mut u8).cast(),
+            1,
+        )
+    };
+    if ok == 0 {
+        return Err(err(ErrorCode::AudioIo));
+    }
+    drop(target);
+    match fs::symlink_metadata(path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        _ => Err(err(ErrorCode::AudioIo)),
+    }
+}
+
+#[cfg(not(windows))]
+fn remove_owned(path: &Path, pin: File, directory: bool) -> Result<(), SafeError> {
+    check_pin(path, &pin, directory)?;
+    if directory {
+        fs::remove_dir(path).map_err(audio_io)
+    } else {
+        fs::remove_file(path).map_err(audio_io)
+    }
+}
+
+fn decode_job_copy(
+    backend: &Backend,
+    bytes: &[u8],
+    cancel: &CancellationToken,
+    trace: &mut DecoderTrace,
+    job: DecodeJob<'_>,
+) -> Result<(Vec<u8>, u32, u16), SafeError> {
+    let outer = Some(job.deadline);
+    let parents = pin_work(job.work_root)?;
+    checkpoint(cancel, outer)?;
+    // Never recursively delete by name, especially on unwind or lost wait proof.
+    let directory = tempfile::Builder::new()
+        .prefix("wordweave-audio-")
+        .tempdir_in(job.work_root)
+        .map_err(audio_io)?
+        .keep();
+    *job.cleanup_warning = true;
+    let pin = pin_directory(&directory)?;
+    let path = directory.join("input.3gp");
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        options.read(true).share_mode(1); // Also query FileIdInfo on this exact handle.
+    }
+    let mut copy = None;
+    let result = (|| {
+        checkpoint(cancel, outer)?;
+        let file = copy.insert(options.open(&path).map_err(audio_io)?);
+        checkpoint(cancel, outer)?;
+        if !(job.allow_copy)(bytes.len() as u64) {
+            return Err(err(ErrorCode::AudioIo));
+        }
+        checkpoint(cancel, outer)?;
+        check_work(job.work_root, &parents)?;
+        check_pin(&directory, &pin, true)?;
+        check_pin(&path, file, false)?;
+        checkpoint(cancel, outer)?;
+        file.write_all(bytes).map_err(audio_io)?;
+        #[cfg(test)]
+        history_decode::point(history_decode::Point::Copied);
+        checkpoint(cancel, outer)?;
+        check_work(job.work_root, &parents)?;
+        check_pin(&directory, &pin, true)?;
+        check_pin(&path, file, false)?;
+        decode_input(
+            backend,
+            &Input {
+                bytes,
+                path: Some(path.clone()),
+                format: AudioFormat::ThreeGp,
+            },
+            cancel,
+            trace,
+            outer,
+            job.remaining,
+        )
+    })();
+    if !trace.stopped() {
+        return Err(err(ErrorCode::AudioDecodeFailed));
+    }
+    let cleanup = (|| {
+        check_work(job.work_root, &parents)?;
+        check_pin(&directory, &pin, true)?;
+        if let Some(file) = copy {
+            remove_owned(&path, file, false)?;
+        }
+        remove_owned(&directory, pin, true)
+    })();
+    *job.cleanup_warning = cleanup.is_err();
+    checkpoint(cancel, outer)?;
+    match result {
+        Ok(_) if *job.cleanup_warning => Err(err(ErrorCode::AudioCleanup)),
+        other => other,
     }
 }
 
@@ -194,8 +513,12 @@ fn decode_input(
     input: &Input<'_>,
     cancel: &CancellationToken,
     trace: &mut DecoderTrace,
+    outer: Option<Instant>,
+    remaining: usize,
 ) -> Result<(Vec<u8>, u32, u16), SafeError> {
-    let deadline = Instant::now() + Duration::from_secs(15);
+    let local = Instant::now() + Duration::from_secs(15);
+    let deadline = outer.map_or(local, |end| end.min(local));
+    check_pipe_budget(remaining, PROBE_LIMIT, false)?;
     let mut args: Vec<OsString> = [
         "-v",
         "error",
@@ -212,13 +535,27 @@ fn decode_input(
         &backend.probe,
         &args,
         input,
-        64 * 1024,
+        PROBE_LIMIT,
         None,
         deadline,
         cancel,
         trace,
     )?;
+    #[cfg(test)]
+    history_decode::point(history_decode::Point::ProbeDone);
+    checkpoint(cancel, Some(deadline))?;
+    // The pipe chunk has gone out of scope. Allow scratch for escaped JSON
+    // keys and skipped fields, including both sides of an allocator growth.
+    if json
+        .len()
+        .checked_mul(4)
+        .and_then(|scratch| json.capacity().checked_add(scratch))
+        .is_none_or(|peak| peak > remaining)
+    {
+        return Err(err(ErrorCode::AudioTooLarge));
+    }
     let (rate, channels, wideband) = probe_info(&json, input.format)?;
+    drop(json);
     // AAC can signal decoded attributes in-band (e.g. SBR), beyond its ADTS header.
     let audit =
         matches!(input.format, AudioFormat::ThreeGp | AudioFormat::Aac).then_some((rate, channels));
@@ -257,6 +594,7 @@ fn decode_input(
     );
     let align = usize::from(channels) * 2;
     let maximum = rate as usize * align * 60;
+    check_pipe_budget(remaining, maximum + align, audit.is_some())?;
     let pcm = run(
         &backend.decode,
         &args,
@@ -267,6 +605,9 @@ fn decode_input(
         cancel,
         trace,
     )?;
+    #[cfg(test)]
+    history_decode::point(history_decode::Point::DecodeDone);
+    checkpoint(cancel, Some(deadline))?;
     if pcm.len() > maximum {
         return Err(err(ErrorCode::AudioTooLong));
     }
@@ -279,17 +620,73 @@ fn decode_input(
     Ok((pcm, rate, channels))
 }
 
-fn probe_info(bytes: &[u8], format: AudioFormat) -> Result<(u32, u16, bool), SafeError> {
-    let value: serde_json::Value =
-        serde_json::from_slice(bytes).map_err(|_| err(ErrorCode::AudioDecodeFailed))?;
-    let streams = value["streams"]
-        .as_array()
-        .ok_or_else(|| err(ErrorCode::AudioDecodeFailed))?;
-    if streams.len() != 1 {
-        return Err(err(ErrorCode::AudioUnsupported));
+fn check_pipe_budget(remaining: usize, limit: usize, audit: bool) -> Result<(), SafeError> {
+    // A single fixed-capacity output allocation, reader scratch and (when
+    // enabled) exactly two fixed-size arrays in the frame auditor.
+    let scratch = PIPE_CHUNK + if audit { 2 * AUDIT_CHUNK } else { 0 };
+    if limit
+        .checked_add(scratch)
+        .is_none_or(|needed| needed > remaining)
+    {
+        return Err(err(ErrorCode::AudioTooLarge));
     }
-    let stream = &streams[0];
-    let codec = stream["codec_name"].as_str().unwrap_or("");
+    Ok(())
+}
+
+// Serde's struct visitor also accepts positional sequences. Delegate only
+// maps so JSON arrays cannot stand in for the root or an individual stream.
+struct JsonObject<T>(T);
+
+impl<'de, T: serde::Deserialize<'de>> serde::Deserialize<'de> for JsonObject<T> {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct ObjectVisitor<T>(std::marker::PhantomData<T>);
+
+        impl<'de, T: serde::Deserialize<'de>> serde::de::Visitor<'de> for ObjectVisitor<T> {
+            type Value = JsonObject<T>;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a JSON object")
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                map: A,
+            ) -> Result<Self::Value, A::Error> {
+                T::deserialize(serde::de::value::MapAccessDeserializer::new(map)).map(JsonObject)
+            }
+        }
+        deserializer.deserialize_map(ObjectVisitor(std::marker::PhantomData))
+    }
+}
+
+fn probe_info(bytes: &[u8], format: AudioFormat) -> Result<(u32, u16, bool), SafeError> {
+    // Borrow the four requested ASCII fields. Never materialize an arbitrary
+    // JSON tree or a list of streams alongside the probe's output allocation.
+    #[derive(serde::Deserialize)]
+    struct Probe<'a> {
+        #[serde(borrow)]
+        streams: [JsonObject<Stream<'a>>; 1],
+    }
+    #[derive(serde::Deserialize)]
+    struct Stream<'a> {
+        #[serde(borrow)]
+        codec_name: Option<&'a str>,
+        #[serde(borrow)]
+        codec_type: Option<&'a str>,
+        #[serde(borrow)]
+        sample_rate: Option<&'a str>,
+        channels: Option<u64>,
+    }
+    let JsonObject(probe): JsonObject<Probe<'_>> =
+        serde_json::from_slice(bytes).map_err(|error| {
+            err(if error.is_data() {
+                ErrorCode::AudioUnsupported
+            } else {
+                ErrorCode::AudioDecodeFailed
+            })
+        })?;
+    let [JsonObject(stream)] = probe.streams;
+    let codec = stream.codec_name.unwrap_or("");
     let allowed = match format {
         AudioFormat::Mp3 => codec == "mp3",
         AudioFormat::Aac => codec == "aac",
@@ -297,15 +694,15 @@ fn probe_info(bytes: &[u8], format: AudioFormat) -> Result<(u32, u16, bool), Saf
         AudioFormat::ThreeGp => ["aac", "amr_nb", "amr_wb"].contains(&codec),
         AudioFormat::Wav => false,
     };
-    if stream["codec_type"] != "audio" || !allowed {
+    if stream.codec_type != Some("audio") || !allowed {
         return Err(err(ErrorCode::AudioUnsupported));
     }
-    let rate = stream["sample_rate"]
-        .as_str()
+    let rate = stream
+        .sample_rate
         .and_then(|s| s.parse::<u32>().ok())
         .ok_or_else(|| err(ErrorCode::AudioCorrupt))?;
-    let channels = stream["channels"]
-        .as_u64()
+    let channels = stream
+        .channels
         .and_then(|n| u16::try_from(n).ok())
         .ok_or_else(|| err(ErrorCode::AudioCorrupt))?;
     if !(8000..=48000).contains(&rate) || !(1..=2).contains(&channels) {
@@ -324,10 +721,57 @@ fn run(
     cancel: &CancellationToken,
     trace: &mut DecoderTrace,
 ) -> Result<Vec<u8>, SafeError> {
-    check_cancel(cancel)?;
-    if Instant::now() >= deadline {
-        return Err(err(ErrorCode::AudioDecodeTimeout));
-    }
+    run_impl(
+        program,
+        args,
+        input,
+        limit,
+        audit,
+        deadline,
+        cancel,
+        trace,
+        #[cfg(test)]
+        None,
+    )
+}
+
+#[cfg(test)]
+fn run_observed(
+    program: &Path,
+    args: &[OsString],
+    input: &Input<'_>,
+    limit: usize,
+    audit: Option<(u32, u16)>,
+    deadline: Instant,
+    cancel: &CancellationToken,
+    trace: &mut DecoderTrace,
+    probe: &history_decode::RunProbe<'_>,
+) -> Result<Vec<u8>, SafeError> {
+    run_impl(
+        program,
+        args,
+        input,
+        limit,
+        audit,
+        deadline,
+        cancel,
+        trace,
+        Some(probe),
+    )
+}
+
+fn run_impl(
+    program: &Path,
+    args: &[OsString],
+    input: &Input<'_>,
+    limit: usize,
+    audit: Option<(u32, u16)>,
+    deadline: Instant,
+    cancel: &CancellationToken,
+    trace: &mut DecoderTrace,
+    #[cfg(test)] probe: Option<&history_decode::RunProbe<'_>>,
+) -> Result<Vec<u8>, SafeError> {
+    checkpoint(cancel, Some(deadline))?;
     let mut command = Command::new(program);
     // A host-level FFREPORT must not create a diagnostic copy of private input metadata.
     command
@@ -352,6 +796,13 @@ fn run(
         use std::os::windows::process::CommandExt;
         command.creation_flags(0x08000000); // CREATE_NO_WINDOW
     }
+    #[cfg(test)]
+    history_decode::command(&mut command, limit == PROBE_LIMIT, deadline);
+    #[cfg(test)]
+    if let Some(probe) = probe {
+        (probe.before_spawn)();
+    }
+    checkpoint(cancel, Some(deadline))?;
     supervise_tracked(command, input, limit, audit, deadline, cancel, || {}, trace)
 }
 
@@ -391,6 +842,8 @@ fn supervise_tracked(
         .spawn()
         .map_err(|_| err(ErrorCode::AudioBackendUnavailable))?;
     trace.spawned();
+    #[cfg(test)]
+    history_decode::point(history_decode::Point::Spawned);
     let stdin = child.stdin.take();
     let stdout = child.stdout.take().expect("piped stdout");
     let stderr = child.stderr.take();
@@ -447,6 +900,8 @@ fn supervise_tracked(
             let _ = child.kill();
         }
         let waited = child.wait().is_ok();
+        #[cfg(test)]
+        let waited = history_decode::waited(waited);
         trace.waited(waited);
         if !waited {
             result = Err(err(ErrorCode::AudioDecodeFailed));
@@ -454,7 +909,7 @@ fn supervise_tracked(
         let wrote = writer.join();
         let read = reader.join();
         let audited = auditor.join();
-        check_cancel(cancel)?;
+        checkpoint(cancel, Some(deadline))?;
         if result
             .as_ref()
             .is_err_and(|e| e.code() == ErrorCode::AudioDecodeTimeout)
@@ -465,18 +920,20 @@ fn supervise_tracked(
         let bytes = read
             .map_err(|_| err(ErrorCode::AudioDecodeFailed))?
             .map_err(|error| {
-                if limit == 64 * 1024 && error.code() == ErrorCode::AudioTooLong {
+                if limit == PROBE_LIMIT && error.code() == ErrorCode::AudioTooLong {
                     err(ErrorCode::AudioDecodeFailed)
                 } else {
                     error
                 }
             })?;
+        #[cfg(test)]
+        history_decode::point(history_decode::Point::OutputCapacity(bytes.capacity()));
         audited.map_err(|_| err(ErrorCode::AudioDecodeFailed))??;
         result?;
         if let Err(error) = wrote.map_err(|_| err(ErrorCode::AudioDecodeFailed))? {
             // Stream probing may finish after a prefix. The full framing scan and decode
             // remain mandatory; a successful probe need not consume the entire pipe.
-            if !(limit == 64 * 1024 && error.kind() == std::io::ErrorKind::BrokenPipe) {
+            if !(limit == PROBE_LIMIT && error.kind() == std::io::ErrorKind::BrokenPipe) {
                 return Err(err(ErrorCode::AudioDecodeFailed));
             }
         }
@@ -495,8 +952,12 @@ fn read_bounded(
     maximum: usize,
     fault: &AtomicBool,
 ) -> Result<Vec<u8>, SafeError> {
-    let mut bytes = Vec::new();
-    let mut chunk = [0; 8192];
+    let mut bytes = Vec::with_capacity(maximum);
+    if bytes.capacity() != maximum {
+        fault.store(true, Ordering::Release);
+        return Err(err(ErrorCode::AudioTooLarge));
+    }
+    let mut chunk = [0; PIPE_CHUNK];
     loop {
         let n = stream.read(&mut chunk).map_err(|_| {
             fault.store(true, Ordering::Release);
@@ -513,15 +974,16 @@ fn read_bounded(
     }
 }
 
-// Only 3GP needs decoded-frame attribute auditing. No raw diagnostic is retained or exposed.
+// No raw diagnostic is retained or exposed.
 fn audit_frames(
     mut stream: impl Read,
     expected: (u32, u16),
     fault: &AtomicBool,
 ) -> Result<(), SafeError> {
     let result = (|| {
-        let mut line = Vec::new();
-        let mut chunk = [0; 4096];
+        let mut line = [0; AUDIT_CHUNK];
+        let mut used = 0;
+        let mut chunk = [0; AUDIT_CHUNK];
         let mut total = 0usize;
         let mut frames = 0usize;
         loop {
@@ -537,17 +999,18 @@ fn audit_frames(
             }
             for byte in &chunk[..n] {
                 if *byte == b'\n' || *byte == b'\r' {
-                    frames += usize::from(audit_line(&line, expected)?);
-                    line.clear();
+                    frames += usize::from(audit_line(&line[..used], expected)?);
+                    used = 0;
                 } else {
-                    if line.len() >= 4096 {
+                    if used >= line.len() {
                         return Err(err(ErrorCode::AudioDecodeFailed));
                     }
-                    line.push(*byte);
+                    line[used] = *byte;
+                    used += 1;
                 }
             }
         }
-        frames += usize::from(audit_line(&line, expected)?);
+        frames += usize::from(audit_line(&line[..used], expected)?);
         if frames == 0 {
             return Err(err(ErrorCode::AudioDecodeFailed));
         }

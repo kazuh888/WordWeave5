@@ -1,5 +1,6 @@
+use crate::audio_backend::{self, checkpoint, DecodeJob, DecoderTrace};
 use crate::{error::err, ErrorCode, SafeError, MAX_AUDIO_BYTES, MAX_REFERENCE_SCALARS};
-use std::{io::Read, path::Path, sync::Arc};
+use std::{io::Read, ops::Range, path::Path, sync::Arc, time::Instant};
 use tokio_util::sync::CancellationToken;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -49,6 +50,10 @@ pub struct AudioInput {
     format: AudioFormat,
     playback_wav: Arc<[u8]>,
 }
+enum Pcm {
+    WaveData(Range<usize>),
+    Decoded(Vec<u8>),
+}
 impl std::fmt::Debug for AudioInput {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("AudioInput")
@@ -57,13 +62,33 @@ impl std::fmt::Debug for AudioInput {
     }
 }
 impl AudioInput {
+    /// Version of this decoder crate, independent of external tool versions.
+    pub const DECODER_VERSION: &'static str = env!("CARGO_PKG_VERSION");
+
     pub fn parse(bytes: Vec<u8>) -> Result<Self, SafeError> {
+        Self::check_size(&bytes)?;
+        let (info, _) = Self::wave_info(&bytes)?;
+        Ok(Self::wave_input(bytes, info))
+    }
+    fn wave_input(bytes: Vec<u8>, info: AudioInfo) -> Self {
+        let bytes: Arc<[u8]> = bytes.into();
+        Self {
+            playback_wav: bytes.clone(),
+            bytes,
+            info,
+            format: AudioFormat::Wav,
+        }
+    }
+    fn check_size(bytes: &[u8]) -> Result<(), SafeError> {
         if bytes.len() > MAX_AUDIO_BYTES {
             return Err(err(ErrorCode::AudioTooLarge));
         }
         if bytes.is_empty() {
             return Err(err(ErrorCode::AudioEmpty));
         }
+        Ok(())
+    }
+    fn wave_info(bytes: &[u8]) -> Result<(AudioInfo, Range<usize>), SafeError> {
         let corrupt = || err(ErrorCode::AudioCorrupt);
         if bytes.len() < 12
             || &bytes[..4] != b"RIFF"
@@ -97,14 +122,15 @@ impl AudioInput {
                     if data.is_some() {
                         return Err(corrupt());
                     }
-                    data = Some(size);
+                    data = Some(start..end);
                 }
                 _ => {}
             }
             pos = next;
         }
         let fmt = format.ok_or_else(corrupt)?;
-        let size = data.ok_or_else(corrupt)?;
+        let data = data.ok_or_else(corrupt)?;
+        let size = data.len();
         let u16at = |i| u16::from_le_bytes(fmt[i..i + 2].try_into().unwrap());
         let u32at = |i| u32::from_le_bytes(fmt[i..i + 4].try_into().unwrap());
         let channels = u16at(2);
@@ -137,40 +163,96 @@ impl AudioInput {
             frames,
             duration_seconds: frames as f64 / rate as f64,
         };
-        let bytes: Arc<[u8]> = bytes.into();
-        Ok(Self {
-            playback_wav: bytes.clone(),
-            bytes,
-            info,
-            format: AudioFormat::Wav,
-        })
+        Ok((info, data))
     }
     /// Validate original bytes and decode a separate PCM preview. Run off the UI thread.
     pub fn decode(bytes: Vec<u8>, cancel: &CancellationToken) -> Result<Self, SafeError> {
-        Self::decode_tracked(
-            bytes,
-            cancel,
-            &mut crate::audio_backend::DecoderTrace::default(),
-        )
+        Self::decode_tracked(bytes, cancel, &mut DecoderTrace::default())
     }
     fn decode_tracked(
         bytes: Vec<u8>,
         cancel: &CancellationToken,
-        trace: &mut crate::audio_backend::DecoderTrace,
+        trace: &mut DecoderTrace,
     ) -> Result<Self, SafeError> {
-        check_cancel(cancel)?;
-        if bytes.len() > MAX_AUDIO_BYTES {
-            return Err(err(ErrorCode::AudioTooLarge));
-        }
-        if bytes.is_empty() {
-            return Err(err(ErrorCode::AudioEmpty));
-        }
+        let (info, format, pcm) = Self::decode_parts(&bytes, cancel, trace, None)?;
+        let Pcm::Decoded(pcm) = pcm else {
+            return Ok(Self::wave_input(bytes, info));
+        };
+        let playback_wav = pcm_wav(&pcm, info.sample_rate, info.channels).into();
+        Ok(Self {
+            bytes: bytes.into(),
+            info,
+            format,
+            playback_wav,
+        })
+    }
+
+    /// Decode a saved snapshot off the UI thread. The two status flags report
+    /// confirmed child termination and a job-local cleanup warning, even on error.
+    pub fn decode_observed(
+        mut bytes: Vec<u8>,
+        cancel: &CancellationToken,
+        deadline: Instant,
+        work_root: &Path,
+        buffer_budget: usize,
+        allow_copy: &mut dyn FnMut(u64) -> bool,
+    ) -> (
+        Result<(AudioInfo, &'static str, Vec<u8>), SafeError>,
+        bool,
+        bool,
+    ) {
+        let mut trace = DecoderTrace::default();
+        let mut cleanup_warning = false;
+        let result = (|| {
+            checkpoint(cancel, Some(deadline))?;
+            let remaining = buffer_budget
+                .min(64 * 1024 * 1024)
+                .checked_sub(bytes.capacity())
+                .ok_or_else(|| err(ErrorCode::AudioTooLarge))?;
+            let job = DecodeJob {
+                deadline,
+                work_root,
+                remaining,
+                allow_copy,
+                cleanup_warning: &mut cleanup_warning,
+            };
+            let (info, format, pcm) = Self::decode_parts(&bytes, cancel, &mut trace, Some(job))?;
+            let pcm = match pcm {
+                Pcm::WaveData(range) => {
+                    let len = range.len();
+                    bytes.copy_within(range, 0);
+                    bytes.truncate(len);
+                    #[cfg(test)]
+                    audio_backend::history_decode::point(
+                        audio_backend::history_decode::Point::Riff,
+                    );
+                    bytes
+                }
+                Pcm::Decoded(pcm) => pcm,
+            };
+            checkpoint(cancel, Some(deadline))?;
+            Ok((info, format.wire(), pcm))
+        })();
+        (result, trace.stopped(), cleanup_warning)
+    }
+
+    fn decode_parts(
+        bytes: &[u8],
+        cancel: &CancellationToken,
+        trace: &mut DecoderTrace,
+        job: Option<DecodeJob<'_>>,
+    ) -> Result<(AudioInfo, AudioFormat, Pcm), SafeError> {
+        let deadline = job.as_ref().map(|job| job.deadline);
+        checkpoint(cancel, deadline)?;
+        Self::check_size(bytes)?;
         if bytes.starts_with(b"RIFF") {
-            return Self::parse(bytes);
+            let (info, range) = Self::wave_info(bytes)?;
+            checkpoint(cancel, deadline)?;
+            return Ok((info, AudioFormat::Wav, Pcm::WaveData(range)));
         }
-        let format = crate::audio_parser::validate(&bytes)?;
-        let (pcm, rate, channels) = crate::audio_backend::decode(&bytes, format, cancel, trace)?;
-        check_cancel(cancel)?;
+        let format = crate::audio_parser::validate(bytes)?;
+        let (pcm, rate, channels) = audio_backend::decode(bytes, format, cancel, trace, job)?;
+        checkpoint(cancel, deadline)?;
         let frames = (pcm.len() / (usize::from(channels) * 2)) as u64;
         let info = AudioInfo {
             byte_len: bytes.len(),
@@ -179,13 +261,7 @@ impl AudioInput {
             frames,
             duration_seconds: frames as f64 / rate as f64,
         };
-        let playback_wav = pcm_wav(&pcm, rate, channels).into();
-        Ok(Self {
-            bytes: bytes.into(),
-            info,
-            format,
-            playback_wav,
-        })
+        Ok((info, format, Pcm::Decoded(pcm)))
     }
     pub fn playback_wav(&self) -> &[u8] {
         &self.playback_wav

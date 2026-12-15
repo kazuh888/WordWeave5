@@ -12,6 +12,10 @@ use crate::{
     PitchTrack,
 };
 
+#[cfg(all(test, windows))]
+#[path = "../tests/support/history_stop_unit.rs"]
+mod history_stop;
+
 pub struct PraatConfig {
     pub executable: PathBuf,
     pub work_root: PathBuf,
@@ -181,6 +185,11 @@ impl PitchBackend for PraatBackend {
 
 pub fn take_praat_cleanup_warning() -> bool {
     CLEANUP_WARNING.swap(false, Ordering::AcqRel)
+}
+
+/// Sticky process-stop evidence. Reading it never consumes a cleanup warning.
+pub fn reap_unconfirmed() -> bool {
+    crate::process::reap_unconfirmed()
 }
 
 #[cfg(windows)]

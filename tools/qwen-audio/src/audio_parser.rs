@@ -177,40 +177,63 @@ struct BoxRef<'a> {
     kind: &'a [u8],
     body: &'a [u8],
 }
-fn boxes(mut bytes: &[u8]) -> Result<Vec<BoxRef<'_>>, SafeError> {
-    let mut result = Vec::new();
-    while !bytes.is_empty() {
-        if bytes.len() < 8 {
-            return Err(corrupt());
-        }
-        let length = u32::from_be_bytes(bytes[..4].try_into().unwrap());
-        let (length, header) = match length {
-            0 => (bytes.len(), 8),
-            1 => {
-                if bytes.len() < 16 {
-                    return Err(corrupt());
-                }
-                (
-                    usize::try_from(u64::from_be_bytes(bytes[8..16].try_into().unwrap()))
-                        .map_err(|_| corrupt())?,
-                    16,
-                )
-            }
-            n => (n as usize, 8),
-        };
-        if length < header || length > bytes.len() {
-            return Err(corrupt());
-        }
-        result.push(BoxRef {
-            kind: &bytes[4..8],
-            body: &bytes[header..length],
-        });
-        bytes = &bytes[length..];
-    }
-    Ok(result)
+// Keep only a borrowed slice and a count. Tiny boxes can otherwise grow a
+// Vec of slice pairs to several times the size of the entire recording.
+struct Boxes<'a> {
+    bytes: &'a [u8],
+    count: usize,
 }
 
-fn one<'a>(list: &'a [BoxRef<'a>], kind: &[u8]) -> Result<&'a [u8], SafeError> {
+fn take_box<'a>(bytes: &mut &'a [u8]) -> Result<BoxRef<'a>, SafeError> {
+    if bytes.len() < 8 {
+        return Err(corrupt());
+    }
+    let length = u32::from_be_bytes(bytes[..4].try_into().unwrap());
+    let (length, header) = match length {
+        0 => (bytes.len(), 8),
+        1 => {
+            if bytes.len() < 16 {
+                return Err(corrupt());
+            }
+            (
+                usize::try_from(u64::from_be_bytes(bytes[8..16].try_into().unwrap()))
+                    .map_err(|_| corrupt())?,
+                16,
+            )
+        }
+        n => (n as usize, 8),
+    };
+    if length < header || length > bytes.len() {
+        return Err(corrupt());
+    }
+    let (current, rest) = bytes.split_at(length);
+    *bytes = rest;
+    Ok(BoxRef {
+        kind: &current[4..8],
+        body: &current[header..],
+    })
+}
+
+fn boxes(bytes: &[u8]) -> Result<Boxes<'_>, SafeError> {
+    // Validate the entire level before interpreting any child, including
+    // trailing boxes after a match, just as in the original eager parser.
+    let mut rest = bytes;
+    let mut count = 0;
+    while !rest.is_empty() {
+        take_box(&mut rest)?;
+        count += 1;
+    }
+    Ok(Boxes { bytes, count })
+}
+
+impl<'a> Boxes<'a> {
+    fn iter(&self) -> impl Iterator<Item = BoxRef<'a>> {
+        let mut bytes = self.bytes;
+        (0..self.count).map(move |_| take_box(&mut bytes).expect("immutable validated box list"))
+    }
+}
+
+fn one<'a>(list: &Boxes<'a>, kind: &[u8]) -> Result<&'a [u8], SafeError> {
     let mut matching = list.iter().filter(|b| b.kind == kind);
     let b = matching.next().ok_or_else(corrupt)?;
     if matching.next().is_some() {
@@ -249,12 +272,12 @@ fn three_gp(bytes: &[u8]) -> Result<(), SafeError> {
         return Err(corrupt());
     }
     let references = boxes(&dref[8..])?;
-    if u32::from_be_bytes(dref[4..8].try_into().unwrap()) as usize != references.len()
-        || references.is_empty()
+    if u32::from_be_bytes(dref[4..8].try_into().unwrap()) as usize != references.count
+        || references.count == 0
     {
         return Err(corrupt());
     }
-    for reference in &references {
+    for reference in references.iter() {
         if reference.kind != b"url " || reference.body != [0, 0, 0, 1] {
             return Err(unsupported());
         }
@@ -265,10 +288,10 @@ fn three_gp(bytes: &[u8]) -> Result<(), SafeError> {
         return Err(unsupported());
     }
     let descriptions = boxes(&stsd[8..])?;
-    if descriptions.len() != 1 {
+    if descriptions.count != 1 {
         return Err(unsupported());
     }
-    let sample = &descriptions[0];
+    let sample = descriptions.iter().next().ok_or_else(unsupported)?;
     if ![b"mp4a".as_slice(), b"samr", b"sawb"].contains(&sample.kind) {
         return Err(unsupported());
     }
@@ -276,7 +299,7 @@ fn three_gp(bytes: &[u8]) -> Result<(), SafeError> {
         return Err(corrupt());
     }
     let reference = usize::from(u16::from_be_bytes(sample.body[6..8].try_into().unwrap()));
-    if reference == 0 || reference > references.len() {
+    if reference == 0 || reference > references.count {
         return Err(corrupt());
     }
     // stsc may not switch to an undeclared sample description halfway through.
