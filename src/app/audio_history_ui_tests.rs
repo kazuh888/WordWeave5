@@ -2017,3 +2017,432 @@ fn u_post3_restarted_confirmation_duplicate_decline_preserves_all_trials() {
 fn u_post3_restarted_confirmation_duplicate_approval_updates_only_target() {
     restarted_duplicate_confirmation(true);
 }
+
+// AH-S6-01/02/03/09: real UI events and local persisted history, no live audio/API.
+mod stage6_goal_tests {
+    use super::*;
+
+    fn goal_control(f: &Fixture, key: &str) -> (egui::Id, egui::Rect, egui::Rect, bool) {
+        if let Some(c) = u::controls(&f.ctx).into_iter().find(|c| c.key == key) {
+            (c.id, c.rect, c.clip, c.enabled)
+        } else {
+            let matches: Vec<_> = b::controls(&f.ctx)
+                .into_iter()
+                .filter(|c| c.key == key)
+                .collect();
+            assert_eq!(matches.len(), 1, "missing/ambiguous {key}: {}", f.text);
+            let c = &matches[0];
+            (c.id, c.rect, c.clip_rect, c.enabled)
+        }
+    }
+
+    fn press(f: &mut Fixture, key: &str) -> egui::FullOutput {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut previous = None;
+        loop {
+            f.frame(vec![]);
+            let (id, rect, clip, enabled) = goal_control(f, key);
+            assert!(enabled, "disabled {key}: {}", f.text);
+            let browser = b::browse(&f.app);
+            let joined = !h::probe(&f.app).worker
+                && !browser.outstanding
+                && browser.starts == browser.joined_count;
+            let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, f.size);
+            let visible = rect.is_positive()
+                && rect.is_finite()
+                && clip.contains_rect(rect)
+                && screen.contains_rect(rect);
+            if joined && visible && previous == Some((id, rect, clip)) {
+                return click_rect(f, rect);
+            }
+            assert!(
+                Instant::now() < deadline,
+                "unstable control {key}: {}",
+                f.text
+            );
+            previous = (joined && visible).then_some((id, rect, clip));
+            if !visible {
+                let delta = if rect.bottom() > clip.intersect(screen).bottom() {
+                    -80.
+                } else {
+                    80.
+                };
+                f.frame(vec![
+                    egui::Event::PointerMoved(clip.intersect(screen).center()),
+                    egui::Event::MouseWheel {
+                        unit: egui::MouseWheelUnit::Point,
+                        delta: egui::vec2(0., delta),
+                        modifiers: Default::default(),
+                    },
+                ]);
+            }
+            thread::yield_now();
+        }
+    }
+
+    fn enter_goal(f: &mut Fixture, text: &str) {
+        press(f, "history-input-goal");
+        for pressed in [true, false] {
+            f.frame(vec![egui::Event::Key {
+                key: egui::Key::A,
+                physical_key: None,
+                pressed,
+                repeat: false,
+                modifiers: egui::Modifiers {
+                    ctrl: true,
+                    command: true,
+                    ..Default::default()
+                },
+            }]);
+        }
+        f.frame(vec![egui::Event::Text(text.into())]);
+        f.frame(vec![]);
+    }
+
+    fn preparation(f: &mut Fixture) {
+        let entry = f.app.deck.first().unwrap().clone();
+        f.app.open_qwen_reading(&entry);
+        f.frame(vec![]);
+    }
+
+    fn save(f: &mut Fixture, tag: i16) -> SavedTrial {
+        // Goal editing can start an estimate for the previous selection. The
+        // actual file-selection handler refuses replacement while it is busy.
+        f.settle();
+        f.frame(vec![]);
+        f.choose(&input::wav(tag));
+        f.wait(|f| u::quota(&f.app).is_some() && f.control("history-save").enabled);
+        press(f, "history-save");
+        f.settle();
+        let disk = f.trials();
+        let item = disk
+            .iter()
+            .find(|t| t.original == input::wav(tag))
+            .expect("actual save missing");
+        HistoryWorker::for_store(f.app.storage.as_ref().unwrap())
+            .unwrap()
+            .load_saved(&TrialId::parse(&item.id).unwrap())
+            .unwrap()
+    }
+
+    fn expect_goal(saved: &SavedTrial, text: Option<&str>) {
+        match (saved.trial().input.goal.as_ref(), text) {
+            (None, None) => {}
+            (Some(goal), Some(text)) => {
+                assert_eq!(goal.text, text);
+                assert_eq!(goal.version, hash_goal(text).unwrap());
+            }
+            _ => panic!("persisted goal differs from real input"),
+        }
+    }
+
+    #[test]
+    fn actual_multiline_scalar_boundary_rejects_without_truncating() {
+        let mut f = Fixture::with_reference(false, false, Some(input::EXAMPLE.into()));
+        f.size = egui::vec2(1280., 2200.);
+        f.choose(&input::wav(1));
+        let valid = format!("日本\n{}", "😀".repeat(997));
+        assert_eq!(valid.chars().count(), 1000);
+        enter_goal(&mut f, &format!("{valid}終"));
+        assert!(!f.control("history-save").enabled);
+        assert!(!f.control("history-save-analyze").enabled);
+        assert!(
+            f.text.contains("1,000") || f.text.contains("1000"),
+            "missing length explanation: {}",
+            f.text
+        );
+        assert!(f.trials().is_empty());
+        // Select-all is unnecessary: remove exactly one scalar to prove no silent truncation.
+        for pressed in [true, false] {
+            f.frame(vec![key_event(egui::Key::Backspace, pressed, false)]);
+        }
+        f.wait(|f| u::quota(&f.app).is_some() && f.control("history-save").enabled);
+        press(&mut f, "history-save");
+        f.settle();
+        let disk = f.trials();
+        assert_eq!(disk.len(), 1);
+        assert_eq!(disk[0].document["input"]["goal"]["text"], valid);
+        assert_eq!(disk[0].original, input::wav(1));
+        f.no_post();
+    }
+
+    #[test]
+    fn actual_clear_and_changed_goal_preserve_past_trial() {
+        let mut f = Fixture::with_reference(false, false, Some(input::EXAMPLE.into()));
+        f.size = egui::vec2(1280., 2200.);
+        enter_goal(&mut f, " 目標A\n😀 ");
+        let a = save(&mut f, 1);
+        expect_goal(&a, Some(" 目標A\n😀 "));
+        enter_goal(&mut f, "目標B");
+        let b = save(&mut f, 2);
+        expect_goal(&b, Some("目標B"));
+        enter_goal(&mut f, "解除する目標");
+        press(&mut f, "history-goal-clear");
+        let c = save(&mut f, 3);
+        expect_goal(&c, None);
+        let reader = HistoryWorker::for_store(f.app.storage.as_ref().unwrap()).unwrap();
+        assert_eq!(reader.load_saved(a.trial_id()).unwrap().trial(), a.trial());
+        assert_eq!(reader.load_saved(b.trial_id()).unwrap().trial(), b.trial());
+        f.no_post();
+    }
+
+    #[test]
+    fn actual_failed_save_retry_keeps_goal_without_analysis_or_send() {
+        let mut f = Fixture::with_reference(true, false, Some(input::EXAMPLE.into()));
+        f.size = egui::vec2(1280., 2200.);
+        enter_goal(&mut f, "失敗でも固定\n😀");
+        f.choose(&input::wav(1));
+        h::install(&mut f.app, None, Fault::SpawnOnce);
+        press(&mut f, "history-save-analyze");
+        f.settle();
+        assert!(f.trials().is_empty());
+        press(&mut f, "history-show");
+        press(&mut f, "history-retry-save");
+        f.settle();
+        let disk = f.trials();
+        assert_eq!(disk.len(), 1);
+        assert_eq!(
+            disk[0].document["input"]["goal"]["text"],
+            "失敗でも固定\n😀"
+        );
+        assert_eq!(disk[0].original, input::wav(1));
+        assert!(disk[0].runs.is_empty());
+        assert_eq!(h::probe(&f.app).analyses, 0);
+        f.no_post();
+    }
+
+    #[test]
+    fn actual_unsaved_goal_blocks_restore_and_exit_cancel_preserves_input() {
+        let mut f = Fixture::with_reference(false, false, Some(input::EXAMPLE.into()));
+        f.size = egui::vec2(1280., 2200.);
+        f.frame(vec![]); // let initial automatic progress publication finish
+        enter_goal(&mut f, "未保存目標");
+        let before = snapshot(&f);
+        assert!(matches!(
+            f.app.observe_restore_runtime().decision(),
+            Decision::Blocked
+        ));
+        let out = harness_tests::frame(&f.ctx, &mut f.app, true);
+        assert!(!closes(&out));
+        assert!(h::probe(&f.app).exit_confirmation);
+        let out = press(&mut f, "history-exit-cancel");
+        assert!(!closes(&out));
+        assert_eq!(snapshot(&f), before);
+        let saved = save(&mut f, 1);
+        expect_goal(&saved, Some("未保存目標"));
+        f.no_post();
+    }
+
+    #[test]
+    fn actual_reuse_cancel_replace_and_restarted_saved_goal() {
+        let mut f = Fixture::with_reference(false, false, Some(input::EXAMPLE.into()));
+        f.size = egui::vec2(1280., 2200.);
+        enter_goal(&mut f, "保存済み目標\n😀");
+        let a = save(&mut f, 1);
+        enter_goal(&mut f, "保持する下書き");
+        u::close_reading(&mut f.app).unwrap();
+        open_detail(&mut f, a.trial_id());
+        press(&mut f, "history-goal-reuse");
+        f.frame(vec![]); // the release dispatch creates the confirmation for the next frame
+        assert!(f.text.contains("保持する下書き") && f.text.contains("保存済み目標"));
+        press(&mut f, "history-goal-cancel");
+        press(&mut f, "history-hide");
+        preparation(&mut f);
+        let b = save(&mut f, 2);
+        expect_goal(&b, Some("保持する下書き"));
+        enter_goal(&mut f, "置換する下書き");
+        u::close_reading(&mut f.app).unwrap();
+        open_detail(&mut f, a.trial_id());
+        press(&mut f, "history-goal-reuse");
+        press(&mut f, "history-goal-replace");
+        press(&mut f, "history-hide");
+        preparation(&mut f);
+        let c = save(&mut f, 3);
+        assert_eq!(c.trial().input.goal, a.trial().input.goal);
+        assert_eq!(c.trial().input.capture, b.trial().input.capture);
+        f.release_owner();
+        f.app = OwnedTestApp(Some(WordApp::new_with_storage(
+            &f.ctx,
+            wordweave5::store::Storage::at(f.root.join("data")),
+        )));
+        f.owner_released = false;
+        u::install_open(&mut f.app, f.store.clone(), Ok(f.wire.clone()));
+        open_detail(&mut f, a.trial_id());
+        press(&mut f, "history-goal-reuse");
+        press(&mut f, "history-hide");
+        preparation(&mut f);
+        let d = save(&mut f, 4);
+        assert_eq!(d.trial().input.goal, a.trial().input.goal);
+        assert_eq!(
+            HistoryWorker::for_store(f.app.storage.as_ref().unwrap())
+                .unwrap()
+                .load_saved(a.trial_id())
+                .unwrap()
+                .trial(),
+            a.trial()
+        );
+        f.no_post();
+    }
+
+    #[test]
+    fn goal_edit_before_estimate_collection_discards_old_quote() {
+        let mut f = Fixture::with_reference(false, false, Some(input::EXAMPLE.into()));
+        f.size = egui::vec2(1280., 2200.);
+        f.choose(&input::wav(1));
+        f.settle();
+        // No UI polling between spawning the real estimate and changing its
+        // input: even a completed OS thread still has an uncollected result.
+        f.app
+            .history_jobs
+            .set_goal("古い容量見積の目標".into())
+            .unwrap();
+        f.app.update_local_input(None);
+        assert!(h::probe(&f.app).worker);
+        assert!(
+            f.app.local_input_permission().is_ok(),
+            "an outstanding estimate must permit real goal editing"
+        );
+        f.app.history_jobs.set_goal("新しい目標😀".into()).unwrap();
+        assert!(u::quota(&f.app).is_none());
+        f.wait(|f| !h::probe(&f.app).worker && u::quota(&f.app).is_some());
+        press(&mut f, "history-save");
+        f.settle();
+        let trials = f.trials();
+        assert_eq!(trials.len(), 1);
+        assert_eq!(trials[0].document["input"]["goal"]["text"], "新しい目標😀");
+        assert_eq!(trials[0].original, input::wav(1));
+        f.no_post();
+    }
+
+    #[test]
+    fn duplicate_confirmation_disables_goal_edit_until_explicit_choice() {
+        for approve in [false, true] {
+            let mut f = Fixture::with_reference(false, false, Some(input::EXAMPLE.into()));
+            f.size = egui::vec2(1280., 2200.);
+            enter_goal(&mut f, "元の目標");
+            let a = save(&mut f, 1);
+            enter_goal(&mut f, "重複保存時の目標");
+            f.settle();
+            f.frame(vec![]);
+            f.choose(&input::wav(1));
+            press(&mut f, "history-save");
+            f.settle();
+            f.frame(vec![]);
+            assert!(!goal_control(&f, "history-input-goal").3);
+            assert!(!goal_control(&f, "history-goal-clear").3);
+            assert_eq!(f.trials().len(), 1);
+            press(
+                &mut f,
+                if approve {
+                    "history-duplicate-confirm"
+                } else {
+                    "history-duplicate-cancel"
+                },
+            );
+            f.settle();
+            f.frame(vec![]);
+            if approve {
+                let trials = f.trials();
+                assert_eq!(trials.len(), 2);
+                let other = trials
+                    .iter()
+                    .find(|t| t.id != a.trial_id().as_str())
+                    .unwrap();
+                assert_eq!(other.document["input"]["goal"]["text"], "重複保存時の目標");
+            } else {
+                assert_eq!(f.trials().len(), 1);
+                let b = save(&mut f, 2);
+                expect_goal(&b, Some("重複保存時の目標"));
+            }
+            assert_eq!(
+                HistoryWorker::for_store(f.app.storage.as_ref().unwrap())
+                    .unwrap()
+                    .load_saved(a.trial_id())
+                    .unwrap()
+                    .trial(),
+                a.trial()
+            );
+            f.no_post();
+        }
+    }
+
+    #[test]
+    fn ready_goal_edit_clear_advances_evidence_and_exit_discard_is_explicit() {
+        let mut f = Fixture::with_reference(false, false, Some(input::EXAMPLE.into()));
+        f.size = egui::vec2(1280., 2200.);
+        // An open Qwen preparation owns volatile controller state. Compare
+        // Ready with the same closed-dialog lifecycle on both sides.
+        u::close_reading(&mut f.app).unwrap();
+        f.wait(|f| matches!(f.app.observe_restore_runtime().decision(), Decision::Ready));
+        assert!(matches!(
+            f.app.observe_restore_runtime().decision(),
+            Decision::Ready
+        ));
+        let ready_epoch = h::probe(&f.app).epoch;
+        preparation(&mut f);
+        enter_goal(&mut f, "Ready後の目標");
+        u::close_reading(&mut f.app).unwrap();
+        f.settle();
+        f.frame(vec![]);
+        assert!(matches!(
+            f.app.observe_restore_runtime().decision(),
+            Decision::Blocked
+        ));
+        assert_eq!(f.app.history_jobs.goal(), "Ready後の目標");
+        preparation(&mut f);
+        press(&mut f, "history-goal-clear");
+        u::close_reading(&mut f.app).unwrap();
+        f.wait(|f| matches!(f.app.observe_restore_runtime().decision(), Decision::Ready));
+        assert!(matches!(
+            f.app.observe_restore_runtime().decision(),
+            Decision::Ready
+        ));
+        assert_ne!(
+            h::probe(&f.app).epoch,
+            ready_epoch,
+            "returning to empty must not reuse old Ready evidence"
+        );
+        preparation(&mut f);
+        enter_goal(&mut f, "明示破棄する目標");
+        u::close_reading(&mut f.app).unwrap();
+        f.settle();
+        f.frame(vec![]);
+        let before = snapshot(&f);
+        assert!(!closes(&harness_tests::frame(&f.ctx, &mut f.app, true)));
+        let mut out = press(&mut f, "history-exit-discard");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !closes(&out) {
+            assert!(Instant::now() < deadline, "explicit discard did not finish");
+            out = f.frame_capture(vec![]);
+            thread::yield_now();
+        }
+        assert_eq!(snapshot(&f), before);
+        assert!(f.trials().is_empty());
+        f.no_post();
+    }
+
+    #[test]
+    fn actual_goal_keyboard_reach_and_blank_validation() {
+        let mut f = Fixture::with_reference(false, false, Some(input::EXAMPLE.into()));
+        f.size = egui::vec2(820., 1000.);
+        f.zoom = 1.25;
+        f.frame(vec![]);
+        f.choose(&input::wav(1));
+        f.tab_to("history-input-goal");
+        f.frame(vec![egui::Event::Text(" \n　".into())]);
+        assert!(!f.control("history-save").enabled);
+        assert!(
+            f.text.contains("空白"),
+            "missing blank explanation: {}",
+            f.text
+        );
+        f.tab_to("history-goal-clear");
+        f.frame(vec![key_event(egui::Key::Enter, true, false)]);
+        f.frame(vec![key_event(egui::Key::Enter, false, false)]);
+        f.wait(|f| u::quota(&f.app).is_some() && f.control("history-save").enabled);
+        press(&mut f, "history-save");
+        f.settle();
+        assert!(f.trials()[0].document["input"]["goal"].is_null());
+        f.no_post();
+    }
+}

@@ -71,6 +71,7 @@ pub(super) struct Browser {
     requested_offset_minutes: i16,
     applied_period: Option<(HistoryPeriod, i16)>,
     pub(super) draft: Option<ConfirmationDraft>,
+    goal_replacement: Option<GoalReplacement>,
     pub(super) notice: Option<String>,
     focus: Option<FocusTarget>,
     #[cfg(test)]
@@ -144,6 +145,7 @@ impl Browser {
     fn invalidate_display(&mut self) -> Result<(), &'static str> {
         self.cancel_reader();
         Self::next(&mut self.display_generation)?;
+        self.goal_replacement = None;
         self.pending = None;
         self.detail_key = None;
         self.detail = None;
@@ -158,6 +160,7 @@ impl Browser {
     fn queue(&mut self, request: Request) -> Result<(), &'static str> {
         self.cancel_reader();
         Self::next(&mut self.serial)?;
+        self.goal_replacement = None;
         self.pending = Some(request);
         Ok(())
     }
@@ -177,6 +180,31 @@ impl Browser {
             display_generation: self.display_generation,
             serial: self.serial,
         }
+    }
+
+    fn reusable_goal(&self, stamp: &ViewStamp, key: &DetailKey) -> Option<&str> {
+        if self.read_pending()
+            || !self.accepts(stamp, key)
+            || self.wanted.as_ref() != Some(&key.target.id)
+        {
+            return None;
+        }
+        let view = self.view.as_ref()?;
+        let row = view.rows.get(&key.target.id)?;
+        let detail = self.detail.as_ref()?;
+        if view.root.as_ref() != Some(&key.root)
+            || row.target != key.target
+            || row.summary.trashed
+            || detail.key != *key
+        {
+            return None;
+        }
+        detail
+            .trial
+            .input
+            .goal
+            .as_ref()
+            .map(|goal| goal.text.as_str())
     }
 
     pub(super) fn accepts(&self, stamp: &ViewStamp, key: &DetailKey) -> bool {
@@ -618,7 +646,18 @@ fn show_detail(
             input.audio.rate, input.audio.channels
         ));
         if let Some(goal) = &detail.trial.input.goal {
-            ui.label(format!("目標　{}", goal.text));
+            ui.strong("音読の目標（保存時）");
+            ui.add(egui::Label::new(goal.text.as_str()).wrap().selectable(true));
+            if button(
+                ui,
+                "history-goal-reuse",
+                "今回の音読の目標に使う",
+                eligibility.can_prepare && !row.summary.trashed,
+                Some(id),
+                None,
+            ) {
+                *action = Some(Action::ReuseGoal(eligibility.stamp.clone(), key.clone()));
+            }
         }
         let capture = &detail.trial.input.capture;
         ui.label(match capture.confirmed_at {
@@ -1657,6 +1696,17 @@ pub(super) enum Action {
     Practice(DetailKey),
     Match(DetailKey),
     SavedAction(DetailKey, SavedTrialAction),
+    ReuseGoal(ViewStamp, DetailKey),
+    ReplaceGoal,
+    CancelGoalReplacement,
+}
+
+struct GoalReplacement {
+    stamp: ViewStamp,
+    key: DetailKey,
+    before: String,
+    after: String,
+    reveal: bool,
 }
 
 struct DetailActions {
@@ -1710,6 +1760,41 @@ impl WordApp {
 
     fn do_audio_history_action(&mut self, action: Action) -> Result<(), String> {
         match action {
+            Action::ReuseGoal(stamp, key) => {
+                let after = self.checked_reusable_goal(&stamp, &key)?.to_owned();
+                let before = self.history_jobs.goal();
+                if !before.is_empty() && before != after {
+                    self.history_jobs.browser.goal_replacement = Some(GoalReplacement {
+                        stamp,
+                        key,
+                        before: before.to_owned(),
+                        after,
+                        reveal: true,
+                    });
+                    Ok(())
+                } else {
+                    self.use_history_goal(after)
+                }
+            }
+            Action::ReplaceGoal => {
+                let replacement = self
+                    .history_jobs
+                    .browser
+                    .goal_replacement
+                    .take()
+                    .ok_or_else(|| history_error(HistoryErrorKind::Conflict).to_owned())?;
+                if self.history_jobs.goal() != replacement.before
+                    || self.checked_reusable_goal(&replacement.stamp, &replacement.key)?
+                        != replacement.after
+                {
+                    return Err(history_error(HistoryErrorKind::Conflict).into());
+                }
+                self.use_history_goal(replacement.after)
+            }
+            Action::CancelGoalReplacement => {
+                self.history_jobs.browser.goal_replacement = None;
+                Ok(())
+            }
             Action::Play(key) => {
                 if self.progress.audio_history.as_ref() != Some(&key.root) {
                     return Err(history_error(HistoryErrorKind::Conflict).into());
@@ -1884,6 +1969,24 @@ impl WordApp {
         self.finish_history_browse_transition(Ok(()));
         Ok(())
     }
+
+    fn checked_reusable_goal(&self, stamp: &ViewStamp, key: &DetailKey) -> Result<&str, String> {
+        self.local_input_permission()?;
+        if self.progress.audio_history.as_ref() != Some(&key.root) {
+            return Err(history_error(HistoryErrorKind::Conflict).into());
+        }
+        self.history_jobs
+            .browser
+            .reusable_goal(stamp, key)
+            .ok_or_else(|| history_error(HistoryErrorKind::Conflict).into())
+    }
+
+    fn use_history_goal(&mut self, text: String) -> Result<(), String> {
+        self.history_jobs.set_goal(text)?;
+        self.history_jobs.browser.goal_replacement = None;
+        self.history_jobs.browser.notice = Some("今回の音読準備に目標を設定しました。".into());
+        Ok(())
+    }
 }
 
 fn draw_browser(
@@ -1904,6 +2007,44 @@ fn draw_browser(
         browser.applied_period.map(|(_, offset)| offset),
         &mut browser.notice,
     );
+    if let Some(replacement) = &mut browser.goal_replacement {
+        let heading = ui.strong("今回の音読の未保存目標を置き換えますか？");
+        if std::mem::take(&mut replacement.reveal) {
+            heading.scroll_to_me_animation(
+                Some(egui::Align::Min),
+                egui::style::ScrollAnimation::none(),
+            );
+        }
+        ui.label("現在の未保存目標");
+        ui.add(
+            egui::Label::new(replacement.before.as_str())
+                .wrap()
+                .selectable(true),
+        );
+        ui.label("保存済みの目標");
+        ui.add(
+            egui::Label::new(replacement.after.as_str())
+                .wrap()
+                .selectable(true),
+        );
+        ui.label("置換した目標は今回の音読準備で使用します。");
+        ui.horizontal_wrapped(|ui| {
+            let id = Some(&replacement.key.target.id);
+            if button(
+                ui,
+                "history-goal-replace",
+                "目標を置き換える",
+                eligibility.can_prepare,
+                id,
+                None,
+            ) {
+                action = Some(Action::ReplaceGoal);
+            }
+            if button(ui, "history-goal-cancel", "取り消す", true, id, None) {
+                action = Some(Action::CancelGoalReplacement);
+            }
+        });
+    }
     if let Some(view) = &browser.view {
         if view.session_budget_exhausted {
             ui.strong("読取りの上限に達しました。確認できた分を表示しています。");

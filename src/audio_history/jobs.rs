@@ -204,6 +204,7 @@ pub struct DraftMetadata {
 pub struct SaveDraft {
     audio: AudioInput,
     metadata: DraftMetadata,
+    goal: Option<String>,
 }
 
 impl SaveDraft {
@@ -231,7 +232,24 @@ impl SaveDraft {
         {
             return Err(error(HistoryErrorKind::InvalidDocument));
         }
-        Ok(Self { audio, metadata })
+        Ok(Self {
+            audio,
+            metadata,
+            goal: None,
+        })
+    }
+
+    pub fn with_goal(mut self, goal: Option<String>) -> Result<Self, HistoryError> {
+        self.goal = goal.filter(|text| !text.is_empty());
+        if let Some(text) = &self.goal {
+            if text.chars().take(1_001).count() > 1_000 {
+                return Err(error(HistoryErrorKind::LimitExceeded));
+            }
+            if text.trim().is_empty() {
+                return Err(error(HistoryErrorKind::InvalidDocument));
+            }
+        }
+        Ok(self)
     }
 }
 
@@ -406,7 +424,11 @@ impl HistoryWorker {
     }
 
     pub fn freeze(&self, draft: SaveDraft) -> Result<SaveAttempt, HistoryError> {
-        let SaveDraft { audio, metadata } = draft;
+        let SaveDraft {
+            audio,
+            metadata,
+            goal,
+        } = draft;
         let info = audio.info();
         let format = match audio.wire_format() {
             "wav" => AudioFormat::Wav,
@@ -417,6 +439,13 @@ impl HistoryWorker {
             _ => return Err(error(HistoryErrorKind::InvalidDocument)),
         };
         related(info.byte_len == audio.bytes().len())?;
+        let goal = match goal {
+            Some(text) => Some(GoalSnapshot {
+                version: hash_goal(&text)?,
+                text,
+            }),
+            None => None,
+        };
         let input = FrozenInput {
             audio: AudioSnapshot {
                 original: BlobRef {
@@ -436,7 +465,7 @@ impl HistoryWorker {
                 source: Some(metadata.source),
             },
             capture: metadata.capture,
-            goal: None,
+            goal,
         };
         let (id, operation) = ids()?;
         // FrozenHistoryRequest validates the complete trial, including capture.version.

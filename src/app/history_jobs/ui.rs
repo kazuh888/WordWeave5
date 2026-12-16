@@ -33,7 +33,7 @@ impl Selection {
         self.partial.then_some(PARTIAL)
     }
 
-    fn draft(&self, version: &[u8], fields: &Fields) -> Result<InputDraft, String> {
+    fn draft(&self, version: &[u8], fields: &Fields, goal: &str) -> Result<InputDraft, String> {
         let version = wordweave5::assets::sha256(version).map_err(|_| STALE)?;
         let capture = CaptureProfile {
             device: field(&fields.device),
@@ -67,6 +67,7 @@ impl Selection {
             key: self.key,
             audio: self.audio.clone(),
             metadata,
+            goal: goal.to_owned(),
         })
     }
 }
@@ -190,11 +191,13 @@ pub(super) struct InputDraft {
     key: Key,
     audio: qwen_audio::AudioInput,
     metadata: DraftMetadata,
+    goal: String,
 }
 
 pub(super) struct Quote {
     key: Key,
     metadata: DraftMetadata,
+    goal: String,
     before: QuotaLedger,
     additional: Result<Option<u64>, HistoryErrorKind>,
 }
@@ -207,11 +210,13 @@ pub(super) fn estimate(
         key,
         audio,
         mut metadata,
+        goal,
     } = input;
     metadata.capture.version = hash_capture(&metadata.capture)?;
     // Keep only reviewed metadata. In particular a quotation cannot keep
     // the selected recording or decoded playback alive after dialog close.
-    let attempt = worker.freeze(SaveDraft::new(audio, metadata.clone())?)?;
+    let attempt =
+        worker.freeze(SaveDraft::new(audio, metadata.clone())?.with_goal(Some(goal.clone()))?)?;
     let (before, additional) = match worker.estimate(&attempt) {
         Ok(Some(plan)) => {
             let extra = plan.projected_bytes - plan.before.retained_bytes;
@@ -223,6 +228,7 @@ pub(super) fn estimate(
     Ok(Quote {
         key,
         metadata,
+        goal,
         before,
         additional,
     })
@@ -230,6 +236,23 @@ pub(super) fn estimate(
 
 fn projected_warning(retained: u64, additional: u64, limit: u64) -> bool {
     (u128::from(retained) + u128::from(additional)) * 5 >= u128::from(limit) * 4
+}
+
+fn goal_issue(text: &str) -> Option<&'static str> {
+    if text.chars().take(1_001).count() > 1_000 {
+        Some("目標は1,000文字までです。入力を短くしてください。")
+    } else if !text.is_empty() && text.trim().is_empty() {
+        Some("空白だけの目標は保存できません。未設定にするには目標を解除してください。")
+    } else {
+        None
+    }
+}
+
+struct Submission {
+    key: Key,
+    entry: String,
+    version: String,
+    goal: String,
 }
 
 #[derive(Default)]
@@ -240,6 +263,7 @@ pub(super) struct LocalView {
     pub(super) issue: Option<HistoryErrorKind>,
     input: Option<Key>,
     fields: Fields,
+    goal: String,
     quote: Option<Result<Quote, String>>,
     estimating: bool,
     invalidated: bool,
@@ -248,12 +272,21 @@ pub(super) struct LocalView {
     restore_history_entry_focus: bool,
     notice: Option<String>,
     summary: Option<(RunId, String)>,
-    submitted: Option<(Key, String, String)>,
+    submitted: Option<Submission>,
     saved_input: Option<(Key, TrialId)>,
     pub(super) reveal_confirmation_duplicate: Cell<bool>,
 }
 
 impl LocalView {
+    pub(super) fn goal(&self) -> &str {
+        &self.goal
+    }
+
+    pub(super) fn discard_goal(&mut self) {
+        self.goal.clear();
+        self.invalidate();
+    }
+
     pub(super) fn clear_advice_playback(&mut self, prepared: PreparedId) {
         if self.advice_playback == Some(prepared) {
             self.advice_playback = None;
@@ -306,10 +339,18 @@ impl LocalView {
     pub(super) fn committed(&mut self, saved: &SavedTrial, write: &Write) {
         self.invalidate();
         if matches!(write, Write::Original(_)) {
-            self.saved_input = self
-                .submitted
-                .as_ref()
-                .map(|(key, _, _)| (*key, saved.trial_id().clone()));
+            self.saved_input = self.submitted.take().map(|submission| {
+                let saved_goal = saved
+                    .trial()
+                    .input
+                    .goal
+                    .as_ref()
+                    .map_or("", |goal| goal.text.as_str());
+                if self.goal == submission.goal && saved_goal == submission.goal {
+                    self.goal.clear();
+                }
+                (submission.key, saved.trial_id().clone())
+            });
         }
         self.summary = match write {
             Write::Terminal(t) if saved.trial_id() == &t.completion.run().trial => t
@@ -534,6 +575,22 @@ fn inspect_button(
 }
 
 impl HistoryJobs {
+    pub(in crate::app) fn goal(&self) -> &str {
+        self.local.goal()
+    }
+
+    pub(in crate::app) fn set_goal(&mut self, goal: String) -> Result<(), String> {
+        if self.local.goal != goal {
+            if !self.advance() {
+                return Err(LOST.into());
+            }
+            self.local.goal = goal;
+            self.local.invalidate();
+            self.local.saved_input = None;
+        }
+        Ok(())
+    }
+
     pub(in crate::app) fn showing_details(&self) -> bool {
         self.local.detail
     }
@@ -556,7 +613,7 @@ impl HistoryJobs {
         }
         let mut action = None;
         let selected = dialog.local_selection();
-        let ready = permission.is_ok() && dialog.local_ready();
+        let ready = permission.is_ok() && !self.local.estimating && dialog.local_ready();
         ui.separator();
         ui.strong("音声履歴（保存と解析は端末内）");
         if let Some(s) = selected {
@@ -628,6 +685,41 @@ impl HistoryJobs {
                 ui.label(warning);
             }
         }
+        let goal_label = ui.label("今回保存する音読の目標（任意）");
+        let mut goal = self.local.goal.clone();
+        let response = ui
+            .add_enabled(
+                permission.is_ok(),
+                egui::TextEdit::multiline(&mut goal)
+                    .id_salt("history-input-goal")
+                    .desired_rows(2)
+                    .desired_width(ui.available_width()),
+            )
+            .labelled_by(goal_label.id);
+        if response.gained_focus() {
+            response.scroll_to_me_animation(
+                Some(egui::Align::Min),
+                egui::style::ScrollAnimation::none(),
+            );
+        }
+        #[cfg(test)]
+        ui_test_support::record(ui, "history-input-goal", &response);
+        let clear = button(
+            ui,
+            "history-goal-clear",
+            "今回の目標を解除",
+            permission.is_ok() && !goal.is_empty(),
+        );
+        if clear || response.changed() {
+            if clear {
+                goal.clear();
+            }
+            self.local.notice = self.set_goal(goal).err();
+        }
+        let goal_issue = goal_issue(self.local.goal());
+        if let Some(issue) = goal_issue {
+            ui.strong(issue);
+        }
         let local = &mut self.local;
         let valid = selected.is_some_and(|s| local.input == Some(s.key));
         if valid {
@@ -660,8 +752,12 @@ impl HistoryJobs {
                 if button(ui, "history-refresh", "容量を再確認", ready) {
                     action = Some(Action::Refresh);
                 }
-            } else if local.estimating {
-                ui.label("容量を確認中です。");
+            } else if local.estimating && goal_issue.is_none() {
+                ui.label(if local.invalidated {
+                    "入力が変更されました。容量を再確認します。"
+                } else {
+                    "容量を確認中です。"
+                });
             }
             let edited = ui
                 .add_enabled_ui(permission.is_ok() || local.estimating, |ui| {
@@ -702,7 +798,7 @@ impl HistoryJobs {
         if button(ui, "history-praat-select", "Praatを選択", ready) {
             action = Some(Action::Choose);
         }
-        let can_save = ready && valid && self.local.allowed();
+        let can_save = ready && valid && goal_issue.is_none() && self.local.allowed();
         ui.horizontal_wrapped(|ui| {
             for (key, label, analyze) in [
                 ("history-save", "保存", false),
@@ -722,8 +818,8 @@ impl HistoryJobs {
             if let Some(trial) = target.trial {
                 ui.label(format!("試行　{}", trial.as_str()));
             } else if a.phase == Phase::Original {
-                if let Some((_, entry, _)) = &self.local.submitted {
-                    ui.label(format!("保存対象の教材　{entry}"));
+                if let Some(submission) = &self.local.submitted {
+                    ui.label(format!("保存対象の教材　{}", submission.entry));
                 }
             }
             if let Some(run) = target.run {
@@ -1089,7 +1185,7 @@ impl WordApp {
     }
 
     pub(in crate::app) fn local_input_permission(&self) -> Result<(), String> {
-        self.allow_history(false)
+        self.allow_history_goal_edit()
     }
 
     fn selection(&self) -> Option<&Selection> {
@@ -1140,13 +1236,15 @@ impl WordApp {
         let Some(key) = key else { return };
         if self.history_jobs.local.estimating
             || self.history_jobs.local.quote.is_some()
-            || self.local_input_permission().is_err()
+            || goal_issue(self.history_jobs.local.goal()).is_some()
+            || self.allow_history(false).is_err()
         {
             return;
         }
-        let draft = self
-            .checked_selection(key)
-            .and_then(|(input, version)| input.draft(version, &self.history_jobs.local.fields));
+        let draft = self.checked_selection(key).and_then(|(input, version)| {
+            let view = &self.history_jobs.local;
+            input.draft(version, &view.fields, view.goal())
+        });
         let local = &mut self.history_jobs.local;
         local.destination = self
             .storage
@@ -1213,19 +1311,28 @@ impl WordApp {
                     return Err(STALE.into());
                 }
                 let (selection, version) = self.checked_selection(key)?;
-                let mut current = selection.draft(version, &view.fields)?;
+                let mut current = selection.draft(version, &view.fields, view.goal())?;
                 let quote = self.history_jobs.local.quote.take().ok_or(STALE)??;
                 // The capture digest was computed on the worker. Compare
                 // every source field before accepting that digest again.
                 current.metadata.capture.version = quote.metadata.capture.version.clone();
-                if current.key != quote.key || current.metadata != quote.metadata {
+                if current.key != quote.key
+                    || current.metadata != quote.metadata
+                    || current.goal != quote.goal
+                {
                     return Err(STALE.into());
                 }
                 let entry = quote.metadata.source.id.clone();
-                let hash = quote.metadata.source.version.clone();
-                let draft =
-                    SaveDraft::new(current.audio, quote.metadata).map_err(|e| explain(e.kind))?;
-                self.history_jobs.local.submitted = Some((key, entry, hash));
+                let version = quote.metadata.source.version.clone();
+                let draft = SaveDraft::new(current.audio, quote.metadata)
+                    .and_then(|draft| draft.with_goal(Some(current.goal.clone())))
+                    .map_err(|e| explain(e.kind))?;
+                self.history_jobs.local.submitted = Some(Submission {
+                    key,
+                    entry,
+                    version,
+                    goal: current.goal,
+                });
                 self.start_save(draft, analyze)
             }
             Action::Refresh => {
@@ -1254,13 +1361,17 @@ impl WordApp {
                 ) {
                     return self.confirm_history_duplicate(now());
                 }
-                let (key, entry, version) =
-                    self.history_jobs.local.submitted.as_ref().ok_or(STALE)?;
-                let e = self.deck.iter().find(|e| &e.id == entry).ok_or(STALE)?;
+                let submission = self.history_jobs.local.submitted.as_ref().ok_or(STALE)?;
+                let e = self
+                    .deck
+                    .iter()
+                    .find(|e| e.id == submission.entry)
+                    .ok_or(STALE)?;
                 if wordweave5::assets::sha256(&serde_json::to_vec(e).map_err(|_| STALE)?)
                     .map_err(|_| STALE)?
-                    != *version
-                    || (self.qwen_dialog.is_some() && self.selection().map(|s| s.key) != Some(*key))
+                    != submission.version
+                    || (self.qwen_dialog.is_some()
+                        && self.selection().map(|s| s.key) != Some(submission.key))
                 {
                     return Err(STALE.into());
                 }

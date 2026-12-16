@@ -2118,3 +2118,173 @@ pub(super) fn history_author_quota<T>(limit_bytes: u64, body: impl FnOnce() -> T
     )
     .0
 }
+
+// AH-S6-01/02/03: independently authored against the approved stage 6 contract.
+mod stage6_goal_tests {
+    use super::*;
+
+    fn assert_goal(saved: &SavedTrial, text: Option<&str>) {
+        match (saved.trial().input.goal.as_ref(), text) {
+            (None, None) => {}
+            (Some(goal), Some(text)) => {
+                assert_eq!(goal.text, text);
+                // Independent SHA-256 bytes oracle; no goal normalization helper.
+                assert_eq!(goal.version, digest(text.as_bytes()));
+            }
+            _ => panic!("saved optional goal differs from requested goal"),
+        }
+        assert_eq!(saved.trial().input.reference.text, REFERENCE);
+    }
+
+    #[test]
+    fn optional_empty_goal_is_unset() {
+        for goal in [None, Some(String::new())] {
+            let temp = Temp::new();
+            let store = storage(&temp);
+            let mut worker = HistoryWorker::for_store(&store).unwrap();
+            let attempt = worker.freeze(draft(51).with_goal(goal).unwrap()).unwrap();
+            let saved = committed(worker.persist(&attempt, &AtomicBool::new(false)));
+            assert_goal(&saved, None);
+            assert_eq!(
+                HistoryReader::new(&store)
+                    .read_original(&saved.trial().input.audio.original)
+                    .unwrap(),
+                pcm_wav(51)
+            );
+        }
+    }
+
+    #[test]
+    fn scalar_boundaries_preserve_multiline_original() {
+        for count in [999, 1000] {
+            let text = format!(" \n日本😀{}\n ", "𠮷".repeat(count - 7));
+            assert_eq!(text.chars().count(), count);
+            let temp = Temp::new();
+            let store = storage(&temp);
+            let mut worker = HistoryWorker::for_store(&store).unwrap();
+            let attempt = worker
+                .freeze(draft(52).with_goal(Some(text.clone())).unwrap())
+                .unwrap();
+            let saved = committed(worker.persist(&attempt, &AtomicBool::new(false)));
+            assert_goal(&saved, Some(&text));
+        }
+    }
+
+    #[test]
+    fn invalid_goal_rejects_without_writing_and_length_takes_priority() {
+        let temp = Temp::new();
+        let store = storage(&temp);
+        let before = tree(&temp.root);
+        for (text, kind) in [
+            ("😀".repeat(1001), HistoryErrorKind::LimitExceeded),
+            (" ".repeat(1001), HistoryErrorKind::LimitExceeded),
+            (" \n\t　".into(), HistoryErrorKind::InvalidDocument),
+        ] {
+            let error = match draft(53).with_goal(Some(text)) {
+                Ok(_) => panic!("invalid goal accepted"),
+                Err(error) => error,
+            };
+            assert_eq!(error.kind, kind);
+        }
+        assert_eq!(tree(&temp.root), before);
+        assert!(view(&store).trials.is_empty());
+    }
+
+    #[test]
+    fn freeze_and_reopen_keep_each_goal_and_all_originals() {
+        let temp = Temp::new();
+        let store = storage(&temp);
+        let mut worker = HistoryWorker::for_store(&store).unwrap();
+        let a = worker
+            .freeze(draft(54).with_goal(Some(" 目標A\n原文 ".into())).unwrap())
+            .unwrap();
+        let b_draft = draft(55).with_goal(Some("目標B".into())).unwrap();
+        let a = committed(worker.persist(&a, &AtomicBool::new(false)));
+        let b = worker.freeze(b_draft).unwrap();
+        let b = committed(worker.persist(&b, &AtomicBool::new(false)));
+        assert_goal(&a, Some(" 目標A\n原文 "));
+        assert_goal(&b, Some("目標B"));
+        assert_ne!(a.trial().input.goal, b.trial().input.goal);
+        drop(worker);
+        drop(store);
+        let store = Storage::at(temp.root.join("host")).unwrap();
+        let worker = HistoryWorker::for_store(&store).unwrap();
+        for (expected, sample) in [(&a, 54), (&b, 55)] {
+            let reopened = worker.load_saved(expected.trial_id()).unwrap();
+            assert_eq!(reopened.trial(), expected.trial());
+            assert_eq!(
+                HistoryReader::new(&store)
+                    .read_original(&reopened.trial().input.audio.original)
+                    .unwrap(),
+                pcm_wav(sample)
+            );
+        }
+        assert_eq!(
+            store.read_progress().unwrap().study_seconds["2026-12-15"],
+            31
+        );
+    }
+
+    #[test]
+    fn failed_save_retries_same_frozen_goal_and_operation_once() {
+        for point in [
+            HistoryCheckpoint::BeforeIntent,
+            HistoryCheckpoint::AfterIntent,
+            HistoryCheckpoint::BeforeClosure,
+        ] {
+            let temp = Temp::new();
+            let store = storage(&temp);
+            let mut worker = HistoryWorker::for_store(&store).unwrap();
+            let attempt = worker
+                .freeze(draft(56).with_goal(Some("固定目標\n😀".into())).unwrap())
+                .unwrap();
+            let operation = attempt.operation().clone();
+            let hash = attempt.request_hash().clone();
+            let (failed, hooks) = hooked(
+                TestHooks {
+                    fail_history: Some(point),
+                    ..Default::default()
+                },
+                || worker.persist(&attempt, &AtomicBool::new(false)),
+            );
+            assert!(hooks.seen_history.contains(&point));
+            assert!(matches!(failed.outcome, PersistOutcome::Failed(_)));
+            let _next = draft(57).with_goal(Some("次の目標".into())).unwrap();
+            let saved = committed(worker.persist(&attempt, &AtomicBool::new(false)));
+            let again = committed(worker.persist(&attempt, &AtomicBool::new(false)));
+            assert_goal(&saved, Some("固定目標\n😀"));
+            assert_eq!(again.trial(), saved.trial());
+            assert_eq!(attempt.operation(), &operation);
+            assert_eq!(attempt.request_hash(), &hash);
+            let final_view = view(&store);
+            assert_eq!(final_view.trials.len(), 1);
+            assert_eq!(final_view.root.unwrap().receipts.len(), 1);
+        }
+    }
+
+    #[test]
+    fn cancellation_preserves_previous_trial_and_retry_goal() {
+        let temp = Temp::new();
+        let store = storage(&temp);
+        let mut worker = HistoryWorker::for_store(&store).unwrap();
+        let prior = worker
+            .freeze(draft(58).with_goal(Some("前の目標".into())).unwrap())
+            .unwrap();
+        let prior = committed(worker.persist(&prior, &AtomicBool::new(false)));
+        let attempt = worker
+            .freeze(draft(59).with_goal(Some("取消し後も保持".into())).unwrap())
+            .unwrap();
+        let cancelled = worker.persist(&attempt, &AtomicBool::new(true));
+        assert!(matches!(
+            cancelled.outcome,
+            PersistOutcome::CancelledBeforeCommit
+        ));
+        assert_eq!(only_trial(&store), *prior.trial());
+        let saved = committed(worker.persist(&attempt, &AtomicBool::new(false)));
+        assert_goal(&saved, Some("取消し後も保持"));
+        assert_eq!(
+            worker.load_saved(prior.trial_id()).unwrap().trial(),
+            prior.trial()
+        );
+    }
+}

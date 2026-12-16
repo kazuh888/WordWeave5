@@ -747,6 +747,7 @@ struct ExitDisclosure {
     epoch: u64,
     target: Target,
     loss: ExitLoss,
+    unsaved_goal: bool,
 }
 
 #[derive(Default, PartialEq, Eq)]
@@ -975,7 +976,8 @@ impl WordApp {
             unsaved: j.pending.is_some()
                 || j.deferred_persist
                 || j.progress_failed
-                || j.browser.unsaved(),
+                || j.browser.unsaved()
+                || !j.local.goal().is_empty(),
             loss: self
                 .history_playback
                 .loss
@@ -1043,6 +1045,23 @@ impl WordApp {
     }
 
     fn allow_history_action(&self, retry: bool, claiming: bool) -> Result<(), String> {
+        self.check_history_action(retry, claiming, false)
+    }
+
+    fn allow_history_goal_edit(&self) -> Result<(), String> {
+        let j = &self.history_jobs;
+        if j.unconfirmed || j.duplicate.is_some() {
+            return Err(BUSY.into());
+        }
+        self.check_history_action(false, false, true)
+    }
+
+    fn check_history_action(
+        &self,
+        retry: bool,
+        claiming: bool,
+        allow_estimate: bool,
+    ) -> Result<(), String> {
         let j = &self.history_jobs;
         if self.observe_history_jobs().loss.is_some() {
             return Err(LOST.into());
@@ -1057,13 +1076,20 @@ impl WordApp {
         if self.fatal.is_some() || self.storage.is_none() {
             return Err("書き込みを停止しています。保存先を確認してください。".into());
         }
+        let editing_during_estimate = allow_estimate
+            && j.active
+                .as_ref()
+                .is_some_and(|a| a.phase == Phase::Estimate);
         if self.backup_confirmation_open()
             || self.history_playback.busy()
-            || j.active.is_some()
+            || (j.active.is_some() && !editing_during_estimate)
             || (!claiming && j.advice.confirming())
             || j.advice.gate.borrow().is_some()
             || (j.exit != Exit::Open && !(retry && j.exit == Exit::Confirm))
-            || (!retry && (j.pending.is_some() || j.writer_pending || j.deferred_persist))
+            || (!retry
+                && (j.pending.is_some()
+                    || (j.writer_pending && !editing_during_estimate)
+                    || j.deferred_persist))
         {
             return Err(BUSY.into());
         }
@@ -1959,6 +1985,7 @@ impl HistoryJobs {
         self.active.is_some()
             || self.browser.outstanding()
             || self.browser.unsaved()
+            || !self.local.goal().is_empty()
             || self.advice.confirming()
             || self.pending.is_some()
             || self.writer_pending
@@ -2053,6 +2080,7 @@ impl WordApp {
         ExitDisclosure {
             epoch: j.epoch,
             target: j.target(),
+            unsaved_goal: !j.local.goal().is_empty(),
             loss: ExitLoss {
                 progress_failed: j.progress_failed,
                 study_audio: self.wav.is_some(),
@@ -2094,6 +2122,7 @@ impl WordApp {
                 // A failure during shutdown creates a new pending write and prompt.
                 j.pending = None;
                 j.browser.discard_draft();
+                j.local.discard_goal();
                 j.browser.cancel_inflight();
                 j.duplicate = None;
                 j.advice.prepared.take();
@@ -2144,6 +2173,7 @@ impl WordApp {
             };
             if !acknowledged
                 || j.browser.unsaved()
+                || disclosure.unsaved_goal
                 || !j.can_discard()
                 || j.writer_pending
                 || j.pending.is_some()
@@ -2194,6 +2224,9 @@ impl WordApp {
                 ui.label(j.status);
                 if j.browser.unsaved() {
                     ui.label("未保存の本人・練習日時の確認入力があります。破棄して終了すると失われます。");
+                }
+                if disclosure.unsaved_goal {
+                    ui.label("未保存の音読目標があります。破棄して終了すると失われます。");
                 }
                 if let Some(fatal) = &self.fatal {
                     ui.colored_label(Color32::DARK_RED, fatal);
